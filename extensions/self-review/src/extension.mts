@@ -509,6 +509,23 @@ const actions: CanvasAction[] = [
         }),
     },
     {
+        name: "begin_agent_review_launch",
+        description: "Root review sub-session only: call immediately before each create_session for a reviewer (with its model) or the consensus sub-session. A refusal means create no session.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                reviewId: reviewIdProp, runId: { type: "string" }, role: { type: "string", enum: ["reviewer", "consensus"] },
+                model: { type: "string", minLength: 1, maxLength: 120 },
+            },
+            required: ["runId", "role"],
+            additionalProperties: false,
+        },
+        handler: guarded(async (ctx) => {
+            const input = inputOf(ctx);
+            return agentReview.beginLaunch(await reviewIdFor(ctx, input), input);
+        }),
+    },
+    {
         name: "record_agent_review_session",
         description: "Root review sub-session only: record the session ID of a reviewer (with its model) or the consensus sub-session you created.",
         inputSchema: {
@@ -536,17 +553,29 @@ const actions: CanvasAction[] = [
     },
     {
         name: "complete_agent_review_stop",
-        description: "Acknowledge a stop request only after every reviewer from that run has stopped and no further reviewer work can be dispatched. For a sub-session run, archive its review sub-sessions first.",
+        description: "Acknowledge a stop request only after every reviewer from that run has stopped and no further reviewer work can be dispatched. For a sub-session run, archive its review sub-sessions first; the provider confirms only once they have shut down.",
         inputSchema: {
             type: "object",
-            properties: { reviewId: reviewIdProp, runId: { type: "string" } },
+            properties: {
+                reviewId: reviewIdProp, runId: { type: "string" },
+                notCreated: {
+                    type: "array", maxItems: 21,
+                    description: "Root review sub-session only: each launch you began whose create_session created no session.",
+                    items: {
+                        type: "object",
+                        properties: { role: { type: "string", enum: ["reviewer", "consensus"] }, model: { type: "string", minLength: 1, maxLength: 120 } },
+                        required: ["role"],
+                        additionalProperties: false,
+                    },
+                },
+            },
             required: ["runId"],
             additionalProperties: false,
         },
         handler: guarded(async (ctx) => {
             const input = inputOf(ctx);
             if (typeof input.runId !== "string") throw new ReviewError("invalid_input", "runId is required.");
-            return agentReview.acknowledgeStop(await reviewIdFor(ctx, input), input.runId);
+            return agentReview.acknowledgeStop(await reviewIdFor(ctx, input), input.runId, { notCreated: input.notCreated });
         }),
     },
     {

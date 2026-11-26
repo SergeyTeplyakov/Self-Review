@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
     AgentReview, Delivery, FUSION_REVIEWER, ReviewService, ReviewSkills, SUGGESTED_REVIEWERS,
-    SettingsService, Store, buildCommentPrompt, git, parseUnifiedDiff, readSessionUsage, renderPinnedDiff, sessionEventsFile, startReviewServer,
+    SettingsService, Store, buildCommentPrompt, git, parseUnifiedDiff, readSessionStopped, readSessionUsage, renderPinnedDiff, sessionEventsFile, startReviewServer,
 } from "./modules.mjs";
 import type { SendOptions } from "../src/lib/delivery.mjs";
 import type { Review, ReviewService as ReviewServiceType } from "../src/lib/review-service.mjs";
@@ -101,6 +101,7 @@ interface FixtureOptions {
     owner?: string;
     send?: (options: SendOptions) => Promise<string>;
     sessionUsage?: (sessionId: string) => Promise<{ status: "complete" | "partial" | "unavailable"; totalNanoAiu?: number }>;
+    sessionStopped?: (sessionId: string) => Promise<boolean>;
 }
 
 async function fixture(t: TestContext, options: FixtureOptions = {}) {
@@ -134,6 +135,7 @@ async function fixture(t: TestContext, options: FixtureOptions = {}) {
         send: async (o) => { sent.push(o); return options.send ? options.send(o) : `transport-${sent.length}`; },
         isSessionBusy: options.isSessionBusy,
         sessionUsage: options.sessionUsage,
+        sessionStopped: options.sessionStopped,
         log: (...args) => { log.push(args); },
     });
     return { root, store, service, snapshot, agent, settings, reviewSkills, sent, log };
@@ -1530,8 +1532,8 @@ function rootKickoff(prompt: string | undefined) {
 }
 
 async function sessionsFixture(t: TestContext, triageMode?: string, options: FixtureOptions = {}) {
-    // Sub-session usage defaults to unavailable so tests never read the real session-state folder.
-    const opts: FixtureOptions = { sessionUsage: async () => ({ status: "unavailable" }), ...options, owner: "main-session" };
+    // Sub-session usage defaults to unavailable, and sessions to still running, so tests never read the real session-state folder.
+    const opts: FixtureOptions = { sessionUsage: async () => ({ status: "unavailable" }), sessionStopped: async () => false, ...options, owner: "main-session" };
     const f = await fixture(t, opts);
     const run = await f.agent.start("review", { ...sessionsInput, ...(triageMode ? { triageMode } : {}) }, "canvas");
     return { ...f, run, kickoff: rootKickoff(f.sent.at(-1)?.prompt), as: (session: string) => { opts.owner = session; } };
@@ -1580,6 +1582,8 @@ test("only the granted root joins a sub-session run, and only once", async t => 
         assert.equal(reviewer.createSession.kickoff.model, reviewer.model);
     }
     assert.equal(joined.steps.length, 7);
+    assert.match(joined.steps.join("\n"), /begin_agent_review_launch[^]*create_session[^]*record_agent_review_session/, "the root begins each launch before creating it");
+    assert.equal((f.kickoff.args as { notify_on_idle?: string }).notify_on_idle, "once", "main hears when the root goes idle");
     assert.deepEqual((await f.agent.join("review", f.kickoff)).run.sessions, joined.run.sessions, "the root may repeat its join");
     f.as("root-2");
     await assert.rejects(f.agent.join("review", f.kickoff), /Another session already coordinates/);
@@ -1728,6 +1732,12 @@ test("each review sub-session's AI-credit use is read from its own session log",
     const collected = required((await f.service.getReview("review")).agentReviews?.[0]);
     assert.deepEqual(collected.sessionUsage?.["cons-1"], { role: "consensus", status: "unavailable" }, "an unreadable log is unavailable, not zero");
     assert.deepEqual(collected.reviewerUsage?.[models[1]], { status: "complete", totalNanoAiu: 750_000_000 });
+    delete readings["rev-a"];
+    await f.agent.collectSessionUsage("review");
+    const reread = required((await f.service.getReview("review")).agentReviews?.[0]);
+    assert.deepEqual(reread.sessionUsage?.["rev-a"], { role: "reviewer", model: models[0], status: "complete", totalNanoAiu: 2_000_000_000 },
+        "a log that cannot be read now keeps the cost already read from it");
+    assert.deepEqual(reread.reviewerUsage?.[models[0]], { status: "complete", totalNanoAiu: 2_000_000_000 });
 });
 
 test("session usage counts each usage record once and reports partial or missing logs", async t => {
@@ -1747,6 +1757,28 @@ test("session usage counts each usage record once and reports partial or missing
     await appendFile(file, `${record("u3", 100_000_000, "partial")}\n`);
     assert.deepEqual(await readSessionUsage(file), { status: "partial", totalNanoAiu: 600_000_000 });
     assert.deepEqual(await readSessionUsage(path.join(root, "missing", "events.jsonl")), { status: "unavailable" });
+    const unpricedFile = sessionEventsFile("session-2", root);
+    await mkdir(path.dirname(unpricedFile), { recursive: true });
+    const unpriced = (usageId: string) => JSON.stringify({ type: "session.usage_record", data: { usage: { aiCreditsStatus: "complete", accounting: { usageId } } } });
+    await writeFile(unpricedFile, `${unpriced("n1")}\n`);
+    assert.deepEqual(await readSessionUsage(unpricedFile), { status: "unavailable" }, "records without an amount are not a zero cost");
+    await appendFile(unpricedFile, `${record("n2", 0)}\n`);
+    assert.deepEqual(await readSessionUsage(unpricedFile), { status: "partial", totalNanoAiu: 0 }, "an explicit zero counts, and the unpriced record keeps it partial");
+});
+
+test("a session counts as stopped only when its log's latest lifecycle event is a shutdown", async t => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "mr-session-stopped-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const file = sessionEventsFile("session-1", root);
+    const event = (type: string, data: unknown = {}) => `${JSON.stringify({ type, data })}\n`;
+    assert.equal(await readSessionStopped(file), false, "a missing log proves nothing");
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, event("session.start") + event("user.message", { content: "{\"type\":\"session.shutdown\"}" }) + event("assistant.turn_start"));
+    assert.equal(await readSessionStopped(file), false, "a running session, even when a message quotes a shutdown event");
+    await appendFile(file, event("hook.start") + event("hook.end") + event("session.shutdown"));
+    assert.equal(await readSessionStopped(file), true);
+    await appendFile(file, event("session.resume") + event("session.usage_checkpoint"));
+    assert.equal(await readSessionStopped(file), false, "a resumed session is running again");
 });
 
 test("Stop of a sub-session run goes through its root, and only the root or owner confirms it", async t => {
@@ -1773,4 +1805,62 @@ test("Stop of a sub-session run goes through its root, and only the root or owne
     const stopped = await f.agent.acknowledgeStop("review", second.runId);
     assert.equal(stopped.state, "stopped");
     assert.ok(stopped.finishedAt);
+});
+
+test("the root begins each sub-session launch, and Stop is confirmed only once every launch is settled and every sub-session has shut down", async t => {
+    const shutDown = new Set<string>();
+    const f = await sessionsFixture(t, undefined, { sessionStopped: async id => shutDown.has(id) });
+    f.as("root-1");
+    await f.agent.join("review", f.kickoff);
+    const runId = f.run.runId;
+    await assert.rejects(f.agent.beginLaunch("review", { runId, role: "consensus" }), /after every reviewer reports/);
+    const begun = await f.agent.beginLaunch("review", { runId, role: "reviewer", model: models[0] });
+    const startedAt = required(begun.launches?.[`reviewer:${models[0]}`]?.startedAt);
+    assert.deepEqual(begun.launches?.[`reviewer:${models[0]}`], { startedAt, pending: true });
+    assert.equal((await f.agent.beginLaunch("review", { runId, role: "reviewer", model: models[0] })).launches?.[`reviewer:${models[0]}`]?.startedAt, startedAt,
+        "a repeated begin keeps the original start");
+    await f.agent.beginLaunch("review", { runId, role: "reviewer", model: models[1] });
+
+    f.as("main-session");
+    await f.agent.stop("review", runId);
+    f.as("root-1");
+    await assert.rejects(f.agent.beginLaunch("review", { runId, role: "reviewer", model: models[1] }), /stopping; create no more review sub-sessions/);
+    await assert.rejects(f.agent.acknowledgeStop("review", runId), new RegExp(`launches are not settled: reviewer:${models[0]}, reviewer:${models[1]}`));
+    await f.agent.recordSession("review", { runId, role: "reviewer", model: models[0], sessionId: "rev-a" });
+    assert.deepEqual(required((await f.service.getReview("review")).agentReviews?.[0]).launches?.[`reviewer:${models[0]}`], { startedAt },
+        "recording a session settles its launch and keeps its start time");
+    await assert.rejects(f.agent.acknowledgeStop("review", runId, { notCreated: [{ role: "reviewer", model: models[1] }] }),
+        new RegExp(`still running: the ${models[0]} sub-session rev-a\\. Archive them`));
+    assert.equal(required((await f.service.getReview("review")).agentReviews?.[0]).launches?.[`reviewer:${models[1]}`]?.pending, undefined,
+        "a launch the root reports as not created stays settled after a refused confirmation");
+    shutDown.add("rev-a");
+    assert.equal((await f.agent.acknowledgeStop("review", runId)).state, "stopped");
+});
+
+test("the owning conversation confirms a sub-session Stop only once the root and its sub-sessions have shut down", async t => {
+    const shutDown = new Set<string>();
+    const f = await sessionsFixture(t, undefined, { sessionStopped: async id => shutDown.has(id) });
+    f.as("root-1");
+    await f.agent.join("review", f.kickoff);
+    await f.agent.beginLaunch("review", { runId: f.run.runId, role: "reviewer", model: models[0] });
+    await f.agent.recordSession("review", { runId: f.run.runId, role: "reviewer", model: models[0], sessionId: "rev-a" });
+    await f.agent.beginLaunch("review", { runId: f.run.runId, role: "reviewer", model: models[1] });
+    f.as("main-session");
+    await f.agent.stop("review", f.run.runId);
+    await assert.rejects(f.agent.acknowledgeStop("review", f.run.runId, { notCreated: [] }), /Only the root sub-session reports launches/);
+    await assert.rejects(f.agent.acknowledgeStop("review", f.run.runId), /still running: the root sub-session root-1, the .* sub-session rev-a/);
+    shutDown.add("root-1");
+    await assert.rejects(f.agent.acknowledgeStop("review", f.run.runId), /still running: the .* sub-session rev-a\./);
+    shutDown.add("rev-a");
+    assert.equal((await f.agent.acknowledgeStop("review", f.run.runId)).state, "stopped", "a pending launch cannot complete once the root has shut down");
+});
+
+test("a reviewer reported as failed settles its launch", async t => {
+    const f = await sessionsFixture(t);
+    f.as("root-1");
+    await f.agent.join("review", f.kickoff);
+    await f.agent.beginLaunch("review", { runId: f.run.runId, role: "reviewer", model: models[0] });
+    const failed = await f.agent.report("review", { runId: f.run.runId, model: models[0], error: "create_session was refused." });
+    assert.equal(failed.launches?.[`reviewer:${models[0]}`]?.pending, undefined);
+    await assert.rejects(f.agent.beginLaunch("review", { runId: f.run.runId, role: "reviewer", model: models[0] }), /already reported/);
 });

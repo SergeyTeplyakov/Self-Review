@@ -1,5 +1,5 @@
-// Reads the AI-credit usage the host records in a session's own event log, so review sub-sessions
-// can be costed whether or not they load this extension.
+// Reads what the host records in a session's own event log (AI-credit usage, and whether its process
+// has shut down), so review sub-sessions can be costed and verified whether or not they load this extension.
 import { createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
 import os from "node:os";
@@ -18,10 +18,10 @@ export function sessionEventsFile(sessionId: string, root = sessionStateRoot()) 
 }
 
 // Each record is counted once by its usage ID. A record without a complete, numeric AI-credit total
-// makes the result partial; a missing log or one without records is unavailable.
+// makes the result partial; a missing log, or one without any numeric amount, is unavailable.
 export async function readSessionUsage(file: string): Promise<ReviewerUsage> {
     const seen = new Set<string>();
-    let records = 0;
+    let amounts = 0;
     let total = 0;
     let complete = true;
     try {
@@ -42,17 +42,48 @@ export async function readSessionUsage(file: string): Promise<ReviewerUsage> {
                 if (seen.has(id)) continue;
                 seen.add(id);
             }
-            records++;
             const nano = usage.copilotUsage?.totalNanoAiu;
-            if (typeof nano === "number" && Number.isFinite(nano) && nano >= 0) total += nano;
-            else complete = false;
+            if (typeof nano === "number" && Number.isFinite(nano) && nano >= 0) {
+                total += nano;
+                amounts++;
+            } else {
+                complete = false;
+            }
             if (usage.aiCreditsStatus !== "complete") complete = false;
         }
     } catch (error) {
-        if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return { status: "unavailable" };
+        if (missing(error)) return { status: "unavailable" };
         throw error;
     }
-    return records ? { totalNanoAiu: total, status: complete ? "complete" : "partial" } : { status: "unavailable" };
+    return amounts ? { totalNanoAiu: total, status: complete ? "complete" : "partial" } : { status: "unavailable" };
+}
+
+// Events that show the session's process is running, or was started or resumed after an earlier shutdown.
+const ACTIVITY_EVENTS = new Set(["session.start", "session.resume", "user.message", "assistant.turn_start", "tool.execution_start"]);
+
+// The host appends session.shutdown when a session's process ends, for example when it is archived.
+// A session is stopped only when that is its latest lifecycle event; a missing log proves nothing.
+export async function readSessionStopped(file: string): Promise<boolean> {
+    let stopped = false;
+    try {
+        const lines = createInterface({ input: createReadStream(file, { encoding: "utf8" }), crlfDelay: Infinity });
+        for await (const line of lines) {
+            if (!line.includes('"session.') && !line.includes('"user.message"') && !line.includes('"assistant.turn_start"') && !line.includes('"tool.execution_start"')) continue;
+            let type: unknown;
+            try { type = (JSON.parse(line) as { type?: unknown }).type; }
+            catch { continue; }
+            if (type === "session.shutdown") stopped = true;
+            else if (typeof type === "string" && ACTIVITY_EVENTS.has(type)) stopped = false;
+        }
+    } catch (error) {
+        if (missing(error)) return false;
+        throw error;
+    }
+    return stopped;
+}
+
+function missing(error: unknown) {
+    return Boolean(error && typeof error === "object" && "code" in error && error.code === "ENOENT");
 }
 
 interface UsageRecord {

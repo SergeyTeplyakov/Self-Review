@@ -174,6 +174,8 @@ type AgentReviewRun = {
     keepSessions?: boolean;
     sessions?: { root?: string; reviewers: Record<string, string>; consensus?: string };
     sessionUsage?: Record<string, SessionUsage>;
+    // When the root started each sub-session launch, keyed "reviewer:<model>" or "consensus".
+    launches?: Record<string, { startedAt: string; pending?: boolean }>;
     transportState?: string;
     state: string;
     focus: string;
@@ -523,6 +525,8 @@ function isAgentReviewRun(value: unknown): value is AgentReviewRun {
         || !isRecord(value.sessions.reviewers) || !Object.values(value.sessions.reviewers).every((id) => typeof id === "string"))) return false;
     if (value.sessionUsage !== undefined && (!isRecord(value.sessionUsage) || !Object.values(value.sessionUsage).every((usage) =>
         isRecord(usage) && ["root", "reviewer", "consensus"].includes(String(usage.role)) && isOptionalString(usage.model) && isReviewerUsage(usage)))) return false;
+    if (value.launches !== undefined && (!isRecord(value.launches) || !Object.values(value.launches).every((launch) =>
+        isRecord(launch) && typeof launch.startedAt === "string" && (launch.pending === undefined || typeof launch.pending === "boolean")))) return false;
     return value.results.every((result) => {
         if (!isRecord(result) || typeof result.model !== "string" || !Array.isArray(result.threadIds)
             || !result.threadIds.every((id) => typeof id === "string")
@@ -2246,10 +2250,18 @@ function durationBetween(from: string | null | undefined, to: string | null | un
     return start === null || end === null || end < start ? "" : formatDuration(end - start);
 }
 
-// Direct runs start every reviewer when the run is recorded, so the time to a model's report is known.
-// Conversation-mediated runs can wait in a queue first, so their per-model time is not.
+// Direct runs start every reviewer when the run is recorded; sub-session runs record when the root started each
+// reviewer's sub-session. Other conversation-mediated runs can wait in a queue first, so their per-model time is not known.
 function reviewerTime(run: AgentReviewRun, model: string): string {
-    return run.workers ? durationBetween(run.createdAt, run.results.find((x) => x.model === model)?.finishedAt) : "";
+    const finishedAt = run.results.find((x) => x.model === model)?.finishedAt;
+    if (run.workers) return durationBetween(run.createdAt, finishedAt);
+    return run.transport === "sessions" ? durationBetween(run.launches?.[`reviewer:${model}`]?.startedAt, finishedAt) : "";
+}
+
+function reviewerTimeTitle(run: AgentReviewRun): string {
+    return run.transport === "sessions"
+        ? "Time from starting this reviewer's sub-session to its report. Discussion and voting are not timed per model."
+        : "Time from the run start to this model's report. Discussion and voting are not timed per model.";
 }
 
 function reviewerUsageHtml(run: AgentReviewRun, model: string): string {
@@ -2292,6 +2304,12 @@ type SessionRole = "root" | "consensus";
 function sessionRoleActivity(run: AgentReviewRun, role: SessionRole): AgentActivity {
     const id = run.sessions?.[role];
     const active = isActiveAgentRun(run);
+    if (run.state === "stopping" && (id || role === "root")) {
+        return { phase: "stopping", status: "Stopping…", detail: role === "root"
+            ? "Waiting for the root to archive the review sub-sessions and confirm the stop."
+            : "Waiting for this sub-session to be archived." };
+    }
+    if (run.state === "stopping") return { phase: "incomplete", status: "Not started", detail: "The run is stopping, so consensus will not start." };
     if (role === "root") {
         if (id) return active ? { phase: "reviewing", status: "Coordinating", detail: "Starts the reviewer and consensus sub-sessions and records their results." }
             : { phase: "completed", status: "Finished", detail: "Coordinated the reviewer and consensus sub-sessions." };
@@ -2434,6 +2452,7 @@ function agentActivityRuns(review: Review | null = state.review): AgentReviewRun
 }
 
 function agentRunSummary(run: AgentReviewRun): string {
+    if (run.state === "stopping") return `Stopping · waiting for ${run.transport === "sessions" ? "the review sub-sessions" : "reviewers"} to stop`;
     if (run.transport === "sessions" && !run.sessions?.root) return "Active · starting the root sub-session";
     if (run.workers && run.state === "sending") return "Active · starting reviewers";
     if (run.state === "sending" || run.state === "queued") return "Active · queued";
@@ -2455,7 +2474,7 @@ function agentActivityRowHtml(run: AgentReviewRun, model: string, details = ""):
         + `<span class="agent-activity-label" title="${esc(`${model}${child ? ` (${kind})` : ""}`)}">`
         + `<span class="mono">${esc(model)}</span>${child ? `<span class="muted"> (${kind})</span>` : ""}</span>`
         + `<span class="agent-activity-status" title="${esc(activity.detail)}">${esc(activity.status)}</span>`
-        + (time ? `<span class="agent-activity-time" title="Time from the run start to this model's report. Discussion and voting are not timed per model.">${esc(time)}</span>` : "")
+        + (time ? `<span class="agent-activity-time" title="${esc(reviewerTimeTitle(run))}">${esc(time)}</span>` : "")
         + reviewerUsageHtml(run, model)
         + (details ? `<div class="agent-activity-result">${details}</div>` : "") + `</li>`;
 }
@@ -2621,7 +2640,7 @@ function agentReviewCategoriesHtml(findings: Array<ReviewThread & { agentReview:
 
 function agentReviewSeverityHtml(findings: Array<ReviewThread & { agentReview: FindingReport }>): string {
     const dispositions: Array<[ThreadStatus, string]> = [
-        ["active", "open"], ["resolved", "fixed"], ["wontfix", "won't fix"], ["closed", "closed"],
+        ["active", "open"], ["resolved", "resolved"], ["wontfix", "won't fix"], ["closed", "closed"],
     ];
     const summaries = Object.keys(FINDING_SEVERITIES).flatMap((severity) => {
         const group = findings.filter((thread) => thread.agentReview.severity === severity);

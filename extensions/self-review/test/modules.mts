@@ -29,7 +29,7 @@ const sessionUsageModule = await loadModule<typeof import("../src/lib/session-us
 
 export const relocate = anchors.relocate;
 export const { AgentReview, FUSION_REVIEWER, SUGGESTED_REVIEWERS, renderPinnedDiff } = agentReview;
-export const { readSessionUsage, sessionEventsFile } = sessionUsageModule;
+export const { readSessionStopped, readSessionUsage, sessionEventsFile } = sessionUsageModule;
 export const { Delivery } = delivery;
 export const { parseUnifiedDiff, synthesizeAddedFile, hunkAnchorRange, selectedLines, hunkExcerpt } = diff;
 export const git = gitModule;

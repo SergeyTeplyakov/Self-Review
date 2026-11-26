@@ -1693,7 +1693,7 @@ test("completed run cards show rated quality, severity dispositions, and per-mod
     const html = app.run("agentReviewsHtml()");
     const findingsHtml = app.run("state.review.threads.map(threadHtml).join('')");
     assert.match(html, /Review complete<\/strong> <span class="pill">3 findings<\/span> <span class="muted agent-review-categories">2 bugs · 1 simplification<\/span> <span class="agent-review-quality" tabindex="0" title="Older run: no reviewer votes were recorded · 1 useful · 1 not useful · 1 not rated">Quality: 1\/2 useful<\/span>/);
-    assert.match(html, /Required: 1 open, 1 fixed · Optional: 1 open/);
+    assert.match(html, /Required: 1 open, 1 resolved · Optional: 1 open/);
     assert.match(html, /Review focus: Bugs \+ simplifications/);
     assert.match(html, /0\.875 AI credits/);
     assert.match(findingsHtml, /data-action="rate-finding" data-thread="required-fixed" data-usefulness="useful" aria-pressed="true"/);
@@ -1741,6 +1741,14 @@ test("sub-session runs total the root, reviewer, and consensus sessions and show
     assert.equal(app.run<{ status: string }>(`modelActivity(${JSON.stringify(active)}, "a")`).status, "Reviewing");
     assert.equal(app.run<{ status: string }>(`modelActivity(${JSON.stringify(active)}, "b")`).status, "Starting");
     assert.equal(app.run(`agentRunSummary(${JSON.stringify({ ...active, sessions: { reviewers: {} } })})`), "Active · starting the root sub-session");
+    const timed = { ...run, launches: { "reviewer:a": { startedAt: "2026-01-01T00:00:30Z" } } };
+    assert.equal(app.run(`reviewerTime(${JSON.stringify(timed)}, "a")`), "1m 30s", "from starting the reviewer's sub-session to its report");
+    assert.equal(app.run(`reviewerTime(${JSON.stringify(timed)}, "b")`), "", "an unrecorded start is not timed from the run start");
+    const stopping = { ...active, state: "stopping" };
+    assert.equal(app.run(`agentRunSummary(${JSON.stringify(stopping)})`), "Stopping · waiting for the review sub-sessions to stop");
+    assert.equal(app.run<{ status: string }>(`sessionRoleActivity(${JSON.stringify(stopping)}, "root")`).status, "Stopping…");
+    assert.equal(app.run<{ status: string }>(`sessionRoleActivity(${JSON.stringify(stopping)}, "consensus")`).status, "Not started");
+    assert.equal(app.run<{ status: string }>(`sessionRoleActivity(${JSON.stringify({ ...stopping, sessions: { ...stopping.sessions, consensus: "con-1" } })}, "consensus")`).status, "Stopping…");
     assert.equal(app.run(`isAgentReviewRun(${JSON.stringify({ ...run, sessionUsage: { x: { role: "main", status: "complete" } } })})`), false);
 });
 
