@@ -25,9 +25,11 @@ const reviewCommands = await loadModule<typeof import("../src/web/review-command
 const completionGuidance = await loadModule<typeof import("../src/lib/completion-guidance.mjs")>("../dist/lib/completion-guidance.mjs");
 const reviewWatcher = await loadModule<typeof import("../src/lib/review-watcher.mjs")>("../dist/lib/review-watcher.mjs");
 const revealFileModule = await loadModule<typeof import("../src/lib/reveal-file.mjs")>("../dist/lib/reveal-file.mjs");
+const sessionUsageModule = await loadModule<typeof import("../src/lib/session-usage.mjs")>("../dist/lib/session-usage.mjs");
 
 export const relocate = anchors.relocate;
-export const { AgentReview, FUSION_REVIEWER, SUGGESTED_REVIEWERS } = agentReview;
+export const { AgentReview, FUSION_REVIEWER, SUGGESTED_REVIEWERS, renderPinnedDiff } = agentReview;
+export const { readSessionUsage, sessionEventsFile } = sessionUsageModule;
 export const { Delivery } = delivery;
 export const { parseUnifiedDiff, synthesizeAddedFile, hunkAnchorRange, selectedLines, hunkExcerpt } = diff;
 export const git = gitModule;

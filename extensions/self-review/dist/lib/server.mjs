@@ -184,6 +184,43 @@ export async function startReviewServer({ instanceId, getReviewId, service, deli
     catch (error) {
         log(`self-review: asset watcher unavailable: ${errorMessage(error)}`, "warning");
     }
+    // Another provider process (a review sub-session's root) can write this review; watch its
+    // review.json so the canvas and the automatic-fix policy see those writes.
+    let storeWatcher;
+    let storeTimer;
+    let storeSignature = "";
+    let watchedReviewId = "";
+    const reviewSignature = (reviewId) => stat(service.store.reviewFile(reviewId)).then((s) => `${s.mtimeMs}:${s.size}`, () => "missing");
+    const watchStore = async (reviewId) => {
+        if (reviewId === watchedReviewId && storeWatcher)
+            return;
+        storeWatcher?.close();
+        storeWatcher = undefined;
+        clearTimeout(storeTimer);
+        watchedReviewId = reviewId;
+        storeSignature = await reviewSignature(reviewId);
+        try {
+            storeWatcher = watch(service.store.reviewDir(reviewId), { persistent: false }, () => {
+                clearTimeout(storeTimer);
+                storeTimer = setTimeout(async () => {
+                    const next = await reviewSignature(reviewId);
+                    if (next === storeSignature || watchedReviewId !== reviewId)
+                        return;
+                    storeSignature = next;
+                    service.changed(reviewId, "store");
+                }, ASSET_DEBOUNCE_MS);
+                storeTimer.unref?.();
+            });
+            storeWatcher.on("error", (error) => log(`self-review: review store watcher stopped: ${error.message}`, "warning"));
+        }
+        catch (error) {
+            log(`self-review: review store watcher unavailable: ${errorMessage(error)}`, "warning");
+        }
+    };
+    const setReview = async (reviewId) => {
+        await reviewWatcher.setReview(reviewId);
+        await watchStore(reviewId);
+    };
     const deliverAsync = (reviewId, threadId, messageId) => {
         delivery.deliver(reviewId, threadId, messageId, instanceId).catch((err) => {
             log(`self-review: delivery error for ${messageId}: ${errorMessage(err)}`, "warning");
@@ -410,8 +447,9 @@ export async function startReviewServer({ instanceId, getReviewId, service, deli
                 const { oneClick: _oneClick, ...input } = body;
                 return send(res, 200, await agentReview.start(reviewId, input, instanceId));
             }
-            if (parts.length === 3 && parts[2] === "close")
-                return send(res, 200, await agentReview.close(reviewId, parts[1]));
+            if (parts.length === 3 && (parts[2] === "stop" || parts[2] === "close")) {
+                return send(res, 200, await agentReview.stop(reviewId, parts[1]));
+            }
         }
         if (parts[0] === "threads" && parts.length === 3 && parts[2] === "approve") {
             if (!agentReview)
@@ -443,6 +481,12 @@ export async function startReviewServer({ instanceId, getReviewId, service, deli
         if (parts[0] === "threads" && parts.length === 3 && parts[2] === "status") {
             const thread = await service.setThreadStatus(reviewId, parts[1], body.status);
             return send(res, 200, { threadId: thread.threadId, status: thread.status });
+        }
+        if (parts[0] === "threads" && parts.length === 3 && parts[2] === "usefulness") {
+            if (!agentReview)
+                throw new HttpError(501, "unsupported", "Agent review is not available. Reload the extension.");
+            await agentReview.rateFinding(reviewId, parts[1], body.usefulness);
+            return send(res, 200, { threadId: parts[1], usefulness: body.usefulness });
         }
         if (parts[0] === "follow-up" && parts.length === 1) {
             if (pageReview !== reviewId)
@@ -506,7 +550,7 @@ export async function startReviewServer({ instanceId, getReviewId, service, deli
             const nextId = await service.openSibling(reviewId, body.scope);
             if (nextId !== reviewId) {
                 await onReviewChange(nextId);
-                await reviewWatcher.setReview(nextId);
+                await setReview(nextId);
                 service.changed(nextId, "scope");
             }
             return send(res, 200, { reviewId: nextId, scope: body.scope });
@@ -551,16 +595,18 @@ export async function startReviewServer({ instanceId, getReviewId, service, deli
     if (!address || typeof address === "string")
         throw new Error("Review server did not bind to a TCP address.");
     port = address.port;
-    await reviewWatcher.setReview(getReviewId());
+    await setReview(getReviewId());
     return {
         url: `http://127.0.0.1:${port}/?t=${token}`,
         notify: broadcast,
-        watchReview: (reviewId) => reviewWatcher.setReview(reviewId),
+        watchReview: setReview,
         async close() {
             await reviewWatcher.close();
             clearInterval(heartbeat);
             clearTimeout(assetTimer);
+            clearTimeout(storeTimer);
             watcher?.close();
+            storeWatcher?.close();
             service.off("changed", onChanged);
             delivery.off("session", onSession);
             for (const res of clients)

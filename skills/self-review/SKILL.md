@@ -7,8 +7,8 @@ description: "Human-led review of local Git changes in a PR-style diff canvas wi
 
 An action-loop skill for reviewing changes together. The human chooses what to
 discuss or fix; the agent preserves the review context and responds in the same
-thread. Optional agent reviews propose findings for the human to approve or
-discuss; they never authorize automatic fixes.
+thread. Agent reviewers stay read-only. The fix policy selected for an explicit
+run governs a separate, post-review child discussion and any implementation.
 
 ## Prerequisites and capability gate
 
@@ -96,7 +96,14 @@ choices. On an explicit review request, use saved defaults with
 `run_agent_review` and `useDefaults: true` without asking again unless the user
 requests different choices. Ask only when neither saved defaults nor explicit
 choices exist. The canvas's built-in suggestions are not saved choices or consent.
-`copilot-fusion` is not a subagent model: follow the queued review prompt to run
+Runs use review sub-sessions by default (`transport: "sessions"`). The owning
+conversation follows the queued kickoff exactly: it creates one root sub-session
+with the given `create_session` arguments, then waits; it does not review,
+report, or finalize, and does not apply fixes the provider delivers. When the
+root reports back, summarize the outcome and ask the user each question it lists.
+A root sub-session joins with `join_agent_review` and follows the returned steps.
+In a background run (`transport: "background"`), `copilot-fusion` is not a
+subagent model: follow the queued review prompt to run
 it in one coordinated child session with Auto and a Fusion tier. Wait for the
 child to finish, reconcile its provisional replies, then report once, possibly
 in a later turn; the saved result is immutable. Never substitute a
@@ -117,12 +124,25 @@ Follow the queued run's read-only policy and reporting contract. Its pinned inpu
 includes the comparison commits, diff hunks, and paged full-file context;
 unavailable or stale content must be reported as a verification limit.
 
-The selected models review independently. The owning conversation checks their
+The selected models review independently. In a background run the owning
+conversation checks their
 candidate findings against the pinned change, baseline, and relevant callers,
-guards, tests, and requirements before reporting them. Do not spawn another
+guards, tests, and requirements before reporting them; in a sub-session run the
+reviewers and the consensus sub-session do this. Do not spawn another
 validator model. Preserve model attribution and disagreement rather than using
 agreement as a confidence score. Report the actual coverage and verification
 limits even when no findings remain.
+
+For a request **only to review**, pass `triageMode: "off"` (also valid with
+`useDefaults: true`). For a full review-and-fix workflow use the configured
+policy: `"auto"` queues eligible fixes, `"ask"` requires human approval.
+On a child-discussion handoff, follow the run's pinned scope and instance.
+Create one coordinated child chat, register its actual ID with
+`record_review_triage`, then relay that child's decisions once. If a child is
+already registered, use it instead of creating another. If unavailable, record
+the error. Ask the human about `ask` decisions; never manufacture a child vote.
+Queued fixes use the normal thread delivery loop. Human usefulness votes are
+independent of, and take precedence over, the child's recommendation.
 
 The canvas records evidence and assessments separately from thread status.
 Confirmed, actionable findings can be approved for implementation; pre-existing,
@@ -130,6 +150,23 @@ rejected, unverified, and informational findings remain discussable. Approval is
 not proof that a suggestion is correct: recheck it before editing. Discuss opens
 conversation, not permission to fix. Use the normal posted-comment loop for
 either interaction.
+
+### Commit review fixes separately
+
+When committing is authorized, put fixes for agent-review findings in their own
+commit, apart from the feature work and from fixes for other reviews such as PR
+review comments. Name the run's revision in the subject, for example
+`Address agentic review findings (r23)`. In the body, list each fixed finding
+with its severity and the models that reported it, taken from the finding's
+model attribution:
+
+```text
+- Retire idle reviewer tasks (required; mai-code-2, gpt-6.2-sol)
+- Test Stop during discussion (optional; gpt-6.2-astra)
+```
+
+Mention findings you skipped or deferred, with the reason. Keeping review fixes
+separate shows in the history what each review caught.
 
 ### Bundled review skills
 

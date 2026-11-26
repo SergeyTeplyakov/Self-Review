@@ -184,7 +184,9 @@ function threadContext(lines: string[], { review, thread, message, excerpt, sele
         lines.push("", `${level} Model suggestion`,
             `Reviewer model: ${JSON.stringify(thread.agentReview.model)}; category: ${thread.agentReview.category}; reviewed revision: ${thread.agentReview.revisionId}.`,
             `Reported assessment: ${thread.agentReview.assessment ?? "unverified"}; severity: ${thread.agentReview.severity ?? "not reported"}. These are agent assessments, not independently attested facts.`,
-            message.reviewIntent === "approve"
+            message.reviewIntent === "auto-approve"
+                ? "The user selected automatic fixes for this run. Child triage recommended this finding; re-check the current code, evidence and scope before editing. Ask the user if the fix needs a judgment call."
+                : message.reviewIntent === "approve"
                 ? "The user clicked Approve and requested implementation of this suggestion. Re-check the evidence before editing; a model's suggestion is not proof of correctness."
                 : "This is discussion of a model suggestion, not automatic approval. Answer the user's question without implementing the suggestion unless they explicitly request a change.");
         if (finding) {

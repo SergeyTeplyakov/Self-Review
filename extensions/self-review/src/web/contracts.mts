@@ -87,7 +87,19 @@ export function reviewOptions(input: unknown): AgentReviewOptions {
         || new Set(input.skillNames).size !== input.skillNames.length)) {
         throw new ReviewError("invalid_input", "skillNames must contain up to three distinct bundled review skill names.");
     }
+    if (input.triageMode !== undefined && input.triageMode !== "auto" && input.triageMode !== "ask" && input.triageMode !== "off") {
+        throw new ReviewError("invalid_input", "triageMode must be auto, ask, or off.");
+    }
+    if (input.transport !== undefined && input.transport !== "sessions" && input.transport !== "background") {
+        throw new ReviewError("invalid_input", "transport must be sessions or background.");
+    }
+    if (input.keepSessions !== undefined && typeof input.keepSessions !== "boolean") {
+        throw new ReviewError("invalid_input", "keepSessions must be true or false.");
+    }
     return { models: [...models], focus: input.focus, intent: typeof input.intent === "string" ? input.intent.trim() : "",
+        ...(input.triageMode !== undefined ? { triageMode: input.triageMode } : {}),
+        ...(input.transport !== undefined ? { transport: input.transport } : {}),
+        ...(input.keepSessions !== undefined ? { keepSessions: input.keepSessions } : {}),
         ...(input.skillNames !== undefined ? { skillNames: [...input.skillNames] } : {}) };
 }
 

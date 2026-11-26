@@ -1,12 +1,12 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { cp, mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
+import { appendFile, cp, mkdir, mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
     AgentReview, Delivery, FUSION_REVIEWER, ReviewService, ReviewSkills, SUGGESTED_REVIEWERS,
-    SettingsService, Store, buildCommentPrompt, git, parseUnifiedDiff, startReviewServer,
+    SettingsService, Store, buildCommentPrompt, git, parseUnifiedDiff, readSessionUsage, renderPinnedDiff, sessionEventsFile, startReviewServer,
 } from "./modules.mjs";
 import type { SendOptions } from "../src/lib/delivery.mjs";
 import type { Review, ReviewService as ReviewServiceType } from "../src/lib/review-service.mjs";
@@ -14,21 +14,23 @@ import type { Snapshot } from "../src/lib/git.mjs";
 import type { Log } from "../types/contracts.js";
 import type { AgentReview as AgentReviewType } from "../src/lib/agent-review.mjs";
 import type { ReviewSkills as ReviewSkillsType } from "../src/lib/review-skills.mjs";
-import type { AgentFileContent, ConsensusGroup, ConsensusVote } from "../src/lib/agent-review.mjs";
+import type { AgentFileContent, ConsensusGroup, ConsensusVote, ReviewerUsage } from "../src/lib/agent-review.mjs";
+import type { ReviewerTasks } from "../src/lib/reviewer-tasks.mjs";
+import type { SessionEventPayload } from "@github/copilot-sdk";
 
 const models: string[] = ["gpt-review-test", "mai-review-test"];
-const input = { models, focus: "both", revisionId: "r1" };
+const input = { models, focus: "both", revisionId: "r1", transport: "background" };
 const summary = "Read the pinned diff and both versions of notes.md. Source inspection only; no tests run and no external skills used.";
-const agreed = (reviewers: string[]): ConsensusVote[] => reviewers.map((model) => ({
-    model, decision: "agree", discussion: "Reviewed the candidate and evidence.", rationale: "The recommendation is useful and supported.",
+const agreed = (reviewers: string[], severity = "required"): ConsensusVote[] => reviewers.map((model) => ({
+    model, decision: "agree", severity, discussion: "Reviewed the candidate and evidence.", rationale: "The recommendation is useful and supported.",
 }));
 const participants = (reviewers: string[]) => reviewers.map((model) => ({ model, response: "Discussed all candidates." }));
 
 async function finalizeAll(agent: AgentReviewType, reviewId: string, runId: string, groups?: ConsensusGroup[]) {
     const run = (await agent.input(reviewId, { runId })).run;
     const all = groups ?? run.results.flatMap((result) => [
-        ...(result.candidates ?? []).map((_, index) => ({
-            kind: "finding" as const, sources: [{ model: result.model, index }], votes: agreed(run.models),
+        ...(result.candidates ?? []).map((candidate, index) => ({
+            kind: "finding" as const, sources: [{ model: result.model, index }], votes: agreed(run.models, candidate.agentReview?.severity),
         })),
         ...(result.ponytail?.benefits ?? []).map((_, index) => ({
             kind: "ponytail" as const, sources: [{ model: result.model, index }], votes: agreed(run.models),
@@ -79,7 +81,7 @@ test("legacy host skill names map to bundled skills, invalid choices are rejecte
     assert.equal(f.sent.length, 0);
 });
 const finding = {
-    kind: "line", category: "issue", path: "notes.md", side: "new", startLine: 1,
+    kind: "line", category: "bug", path: "notes.md", side: "new", startLine: 1,
     body: "The changed statement contradicts the preceding requirement. Keep the original constraint.",
     severity: "required", assessment: "confirmed",
     evidence: {
@@ -90,9 +92,15 @@ const finding = {
 };
 
 interface FixtureOptions {
+    tasks?: () => ReviewerTasks;
+    subscribeUsage?: (handler: (event: SessionEventPayload<"assistant.usage">) => void) => () => void;
+    withdrawQueued?: (messageId: string) => Promise<boolean>;
+    wasKickoffConsumed?: (messageId: string) => Promise<boolean>;
     isProcessAlive?: (pid: number) => boolean;
+    isSessionBusy?: () => boolean;
     owner?: string;
     send?: (options: SendOptions) => Promise<string>;
+    sessionUsage?: (sessionId: string) => Promise<{ status: "complete" | "partial" | "unavailable"; totalNanoAiu?: number }>;
 }
 
 async function fixture(t: TestContext, options: FixtureOptions = {}) {
@@ -121,11 +129,274 @@ async function fixture(t: TestContext, options: FixtureOptions = {}) {
     const settings = new SettingsService({ store });
     const reviewSkills = new ReviewSkills({ store });
     const agent = new AgentReview({
+        tasks: options.tasks, subscribeUsage: options.subscribeUsage, withdrawQueued: options.withdrawQueued, wasKickoffConsumed: options.wasKickoffConsumed,
         service, settings, sessionId: () => options.owner ?? "session-a",
-        send: async (o) => { sent.push(o); return options.send ? options.send(o) : "transport-1"; },
+        send: async (o) => { sent.push(o); return options.send ? options.send(o) : `transport-${sent.length}`; },
+        isSessionBusy: options.isSessionBusy,
+        sessionUsage: options.sessionUsage,
         log: (...args) => { log.push(args); },
     });
     return { root, store, service, snapshot, agent, settings, reviewSkills, sent, log };
+}
+
+test("Stop withdraws only the acknowledged legacy kickoff without waiting for an idle turn", async t => {
+    const withdrawn: string[] = [];
+    const f = await fixture(t, { isSessionBusy: () => true, withdrawQueued: async id => { withdrawn.push(id); return true; } });
+    const run = await f.agent.start("review", input, "canvas");
+    assert.equal((await f.agent.stop("review", run.runId)).state, "stopped");
+    assert.deepEqual(withdrawn, [run.transportId]);
+    assert.equal(f.sent.length, 1);
+});
+
+function fakeReviewTasks(emitUsage?: (agentId: string, phase: "initial" | "discussion" | "vote") => void) {
+    type Task = Extract<Awaited<ReturnType<ReviewerTasks["list"]>>["tasks"][number], { type: "agent" }>;
+    const tasks = new Map<string, Task>();
+    const turn = (prompt: string) => /turn:"([^"]+)"/.exec(prompt)?.[1];
+    const rpc: ReviewerTasks = {
+        startAgent: async ({ name, model, prompt, agentType }) => {
+            const id = `task-${model}`;
+            emitUsage?.(id, "initial");
+            tasks.set(id, { type: "agent", id, displayName: name, model, prompt, agentType, toolCallId: id,
+                description: name, status: "idle", startedAt: new Date().toISOString(),
+                latestResponse: JSON.stringify({ turn: turn(prompt), summary, findings: [finding] }) });
+            return { agentId: id };
+        },
+        list: async () => ({ tasks: [...tasks.values()] }),
+        sendMessage: async ({ id, message }) => {
+            const task = required(tasks.get(id));
+            emitUsage?.(id, message.startsWith("Discuss") ? "discussion" : "vote");
+            task.latestResponse = JSON.stringify(message.startsWith("Discuss") ? { turn: turn(message), response: "Checked baseline and caller.", merges: [[0, 1]] }
+                : { turn: turn(message), votes: [{ decision: "agree", severity: "required", rationale: "Confirmed against pinned lines.", discussion: "Same issue and remedy." }] });
+            return { sent: true };
+        },
+        cancel: async ({ id }) => { required(tasks.get(id)).status = "cancelled"; return { cancelled: true }; },
+    };
+    return { rpc, tasks };
+}
+
+test("direct review stores server-reported AI credits by reviewer, including discussion and voting", async t => {
+    const listeners = new Set<(event: SessionEventPayload<"assistant.usage">) => void>();
+    let eventId = 0;
+    const usage = (agentId: string, phase: "initial" | "discussion" | "vote"): SessionEventPayload<"assistant.usage"> => {
+        const partial = agentId === `task-${models[0]}` && phase === "discussion";
+        const amount = phase === "initial" ? 500_000_000 : phase === "discussion" ? 125_000_000 : 250_000_000;
+        return {
+            agentId, data: { model: agentId.slice("task-".length), copilotUsage: { totalNanoAiu: amount }, aiCreditsStatus: partial ? "partial" : "complete" },
+            ephemeral: true, id: `usage-${++eventId}`, parentId: null, timestamp: new Date().toISOString(), type: "assistant.usage",
+        };
+    };
+    const { rpc } = fakeReviewTasks((agentId, phase) => {
+        for (const listener of listeners) listener(usage(agentId, phase));
+    });
+    const f = await fixture(t, {
+        tasks: () => rpc,
+        subscribeUsage: handler => {
+            listeners.add(handler);
+            return () => { listeners.delete(handler); };
+        },
+    });
+    const run = await f.agent.start("review", input, "canvas");
+    for (let n = 0; n < 300; n++) {
+        if ((await f.service.getReview("review")).agentReviews?.[0]?.reviewerUsage) break;
+        await new Promise(r => setTimeout(r, 10));
+    }
+    const completed = required((await f.service.getReview("review")).agentReviews?.[0]);
+    assert.deepEqual(completed.reviewerUsage, {
+        [models[0]]: { totalNanoAiu: 875_000_000, status: "partial" },
+        [models[1]]: { totalNanoAiu: 875_000_000, status: "complete" },
+    });
+    assert.equal(completed.runId, run.runId);
+    assert.equal(listeners.size, 0, "usage listener is removed after the run");
+});
+
+test("published findings accept explicit usefulness feedback independently of thread status", async t => {
+    const f = await fixture(t);
+    const run = await f.agent.start("review", input, "canvas");
+    for (const model of models) {
+        await f.agent.report("review", { runId: run.runId, model, findings: [finding], summary });
+    }
+    await finalizeAll(f.agent, "review", run.runId, [{
+        kind: "finding", sources: models.map(model => ({ model, index: 0 })), votes: agreed(models),
+    }]);
+    const thread = required((await f.service.getReview("review")).threads.find(item => item.agentReview));
+    assert.equal(thread.status, "active");
+    await f.agent.rateFinding("review", thread.threadId, "useful");
+    assert.equal((await f.service.getReview("review")).threads[0]?.agentReview?.usefulness, "useful");
+    await f.agent.rateFinding("review", thread.threadId, "not-useful");
+    assert.equal((await f.service.getReview("review")).threads[0]?.agentReview?.usefulness, "not-useful");
+    await assert.rejects(f.agent.rateFinding("review", thread.threadId, "maybe"), /Usefulness must be useful or not-useful/);
+});
+
+for (const triageMode of ["auto", "ask"] as const) {
+    test(`child discussion (${triageMode}) binds decisions to one child and enforces the fix policy`, async t => {
+        const f = await fixture(t);
+        const run = await f.agent.start("review", { ...input, triageMode }, "canvas");
+        for (const model of models) await f.agent.report("review", { runId: run.runId, model, findings: [finding], summary });
+        const groups = [{ kind: "finding" as const, sources: models.map(model => ({ model, index: 0 })), votes: agreed(models) }];
+        await finalizeAll(f.agent, "review", run.runId, groups);
+        await finalizeAll(f.agent, "review", run.runId, groups);
+        assert.equal(f.sent.length, 2, "one reviewer kickoff and one child handoff, even on replay");
+        assert.match(f.sent[1]!.prompt, /create_session.*ONE separate child/);
+        const threadId = required((await f.service.getReview("review")).threads[0]).threadId;
+        const inputTriage = { runId: run.runId, childSessionId: "real-child" };
+        const decisions = [{ threadId, decision: "fix", reason: "Confirmed against the pinned baseline." }];
+        await assert.rejects(f.agent.recordTriage("review", { ...inputTriage, decisions }), /Register the child/);
+        await f.agent.recordTriage("review", inputTriage);
+        await assert.rejects(f.agent.recordTriage("review", { ...inputTriage, childSessionId: "other", decisions }), /registered child/);
+        await assert.rejects(f.agent.recordTriage("review", { ...inputTriage, decisions: [] }), /each published finding/);
+        const { fixes } = await f.agent.recordTriage("review", { ...inputTriage, decisions });
+        assert.deepEqual(fixes, triageMode === "auto" ? [threadId] : []);
+        const approve = () => f.agent.approve("review", threadId, run.revisionId, true);
+        if (triageMode === "auto") {
+            const approved = await approve();
+            assert.deepEqual(await approve(), approved);
+            const message = (await f.service.getReview("review")).threads[0]?.messages.at(-1);
+            assert.equal(message?.reviewIntent, "auto-approve");
+        } else {
+            await assert.rejects(approve(), /no automatic approval/);
+        }
+        await f.agent.rateFinding("review", threadId, "not-useful");
+        const metadata = (await f.service.getReview("review")).threads[0]?.agentReview;
+        assert.equal(metadata?.triage?.decision, "fix");
+        assert.equal(metadata?.usefulness, "not-useful");
+        await assert.rejects(approve(), /no automatic approval/);
+    });
+}
+
+test("direct review uses the same background tasks for discussion and votes, without a conversation send", async t => {
+    const { rpc, tasks } = fakeReviewTasks();
+    const f = await fixture(t, { tasks: () => rpc });
+    const run = await f.agent.start("review", input, "canvas");
+    await t.waitFor(async () => assert.ok((await f.service.getReview("review")).agentReviews?.[0]?.reviewerUsage));
+    const review = await f.service.getReview("review");
+    const done = required(review.agentReviews?.[0]);
+    assert.equal(done.state, "completed", done.error);
+    assert.deepEqual(Object.values(done.workers ?? {}).sort(), models.map(m => `task-${m}`).sort());
+    assert.equal(review.threads[0]?.agentReview?.contributions?.length, 2);
+    assert.deepEqual([...tasks.values()].map(t => t.model), models);
+    assert.deepEqual([...tasks.values()].map(t => t.status), ["cancelled", "cancelled"]);
+    assert.equal(f.sent.length, 0);
+    assert.equal(done.runId, run.runId);
+});
+
+test("Stop waits for in-flight starts and cancels returned task IDs before permitting restart", async t => {
+    const { rpc, tasks } = fakeReviewTasks();
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    let began!: () => void;
+    const started = new Promise<void>(r => { began = r; });
+    const realStart = rpc.startAgent;
+    rpc.startAgent = async input => { began(); await gate; return realStart(input); };
+    const f = await fixture(t, { tasks: () => rpc });
+    const run = await f.agent.start("review", input, "canvas");
+    await started;
+    const stopping = f.agent.stop("review", run.runId);
+    try { await assert.rejects(f.agent.start("review", input, "canvas"), /active agent review/); }
+    finally { release(); }
+    assert.equal((await stopping).state, "stopped");
+    assert.deepEqual([...tasks.values()].map(t => t.status), ["cancelled", "cancelled"]);
+    assert.equal(f.sent.length, 0);
+});
+
+for (const phase of ["discussion", "voting"] as const) {
+    test(`Stop during ${phase} waits for late replies without publishing or launching another phase`, async t => {
+        const { rpc, tasks } = fakeReviewTasks();
+        const send = rpc.sendMessage;
+        let release!: () => void;
+        const gate = new Promise<void>(resolve => { release = resolve; });
+        const followups: string[] = [];
+        rpc.sendMessage = async args => {
+            const step = args.message.startsWith("Discuss") ? "discussion" : "voting";
+            followups.push(step);
+            if (step === phase) await gate;
+            return send(args);
+        };
+        const f = await fixture(t, { tasks: () => rpc });
+        const run = await f.agent.start("review", input, "canvas");
+        await t.waitFor(() => assert.equal(followups.filter(step => step === phase).length, models.length));
+        const stopping = f.agent.stop("review", run.runId);
+        try {
+            await t.waitFor(async () => assert.equal((await f.service.getReview("review")).agentReviews?.[0]?.state, "stopping"));
+            await assert.rejects(f.agent.start("review", input, "canvas"), /active agent review/);
+        } finally { release(); }
+        const stopped = await stopping;
+        assert.equal(stopped.state, "stopped");
+        assert.equal(stopped.results.length, models.length);
+        assert.equal(stopped.consensus, undefined);
+        assert.deepEqual((await f.service.getReview("review")).threads, []);
+        assert.equal(followups.filter(step => step === "voting").length, phase === "discussion" ? 0 : models.length);
+        assert.deepEqual([...tasks.values()].map(task => task.status), ["cancelled", "cancelled"]);
+        const next = await f.agent.start("review", input, "canvas");
+        assert.notEqual(next.runId, run.runId);
+        await f.agent.stop("review", next.runId);
+    });
+}
+
+test("direct reports appear independently and a bad pinned path cannot discard a sibling's report or publish findings", async t => {
+    const { rpc, tasks } = fakeReviewTasks();
+    const start = rpc.startAgent;
+    const f = await fixture(t, { tasks: () => rpc });
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    rpc.startAgent = async args => {
+        if (args.model === models[0]) await held;
+        const result = await start(args);
+        const task = required(tasks.get(required(result.agentId)));
+        const location = args.model === models[0] ? path.join(path.dirname(f.root), finding.path) : path.join(f.root, finding.path);
+        task.latestResponse = JSON.stringify({ turn: /turn:"([^"]+)"/.exec(args.prompt)?.[1],
+            findings: [{ ...finding, path: location }], summary: { spec: "Checked notes.", standards: "Checked baseline." } });
+        return result;
+    };
+    rpc.sendMessage = async () => assert.fail("No discussion or votes after a reviewer failed");
+    const run = await f.agent.start("review", input, "canvas");
+    const saved = async () => required((await f.service.getReview("review")).agentReviews?.[0]);
+    try {
+        await t.waitFor(async () => assert.equal((await saved()).results.length, 1));
+        const current = await saved();
+        assert.equal(current.state, "running");
+        assert.equal(current.results[0]?.model, models[1]);
+        assert.equal(current.results[0]?.candidates?.[0]?.anchor?.path, "notes.md");
+        assert.match(current.results[0]?.summary ?? "", /spec: Checked notes/);
+    } finally {
+        release();
+        await t.waitFor(async () => assert.ok((await saved()).reviewerUsage));
+    }
+    const done = await saved();
+    assert.equal(done.runId, run.runId);
+    assert.equal(done.state, "partial");
+    assert.match(done.results.find(r => r.model === models[0])?.error ?? "", /pinned snapshot/);
+    assert.equal(done.results.find(r => r.model === models[1])?.state, "completed");
+    assert.deepEqual((await f.service.getReview("review")).threads, []);
+    assert.deepEqual([...tasks.values()].map(task => task.status), ["cancelled", "cancelled"]);
+});
+
+test("an idle initial reply without a turn ID fails that reviewer rather than leaving the run active", async t => {
+    const { rpc, tasks } = fakeReviewTasks();
+    const start = rpc.startAgent;
+    rpc.startAgent = async args => {
+        const result = await start(args);
+        if (args.model === models[0]) required(tasks.get(required(result.agentId))).latestResponse = JSON.stringify({ summary, findings: [] });
+        return result;
+    };
+    const f = await fixture(t, { tasks: () => rpc });
+    const run = await f.agent.start("review", input, "canvas");
+    try {
+        await t.waitFor(async () => {
+            const current = required((await f.service.getReview("review")).agentReviews?.[0]);
+            assert.equal(current.state, "partial");
+            assert.match(current.results.find(r => r.model === models[0])?.error ?? "", /missing response/);
+            assert.ok(current.reviewerUsage);
+        });
+    } finally { await f.agent.stop("review", run.runId); }
+});
+
+async function stopAndConfirm(f: Awaited<ReturnType<typeof fixture>>, runId: string) {
+    await f.agent.stop("review", runId);
+    const run = first(required((await f.service.getReview("review")).agentReviews));
+    if (run.transportId) await f.agent.onUserMessage("review", run.transportId);
+    await f.agent.acknowledgeStop("review", runId);
+    await f.agent.onSessionIdle("review");
+    return first(required((await f.service.getReview("review")).agentReviews));
 }
 
 function setReviewSkills(agent: AgentReviewType, skills: ReviewSkillsType): void {
@@ -420,7 +691,7 @@ test("invalid models, focus, stale revisions, empty changes, and concurrent runs
     assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
     assert.equal(f.sent.length, 1);
     const run = first(required((await f.service.getReview("review")).agentReviews));
-    await f.agent.close("review", run.runId);
+    await stopAndConfirm(f, run.runId);
     f.snapshot.files = [];
     f.snapshot.fingerprint = "empty";
     await f.service.refresh("review");
@@ -540,18 +811,61 @@ test("overlapping equivalent findings with different severities share one action
     assert.match(prompt, /"source": "notes.md:2-3"/);
 });
 
-test("FYI contributions cannot become approvable when grouped with actionable findings", async (t) => {
+test("final severity votes decide the published severity and whether a grouped finding is approvable", async (t) => {
     const f = await fixture(t);
     const run = await f.agent.start("review", input, "c");
     await f.agent.report("review", { runId: run.runId, model: models[0], findings: [finding], summary });
     await f.agent.report("review", { runId: run.runId, model: models[1], findings: [{ ...finding, kind: "file", severity: "fyi" }], summary });
-    const group: ConsensusGroup = { kind: "finding", sources: models.map((model) => ({ model, index: 0 })), votes: agreed(models) };
+    const sources = models.map((model) => ({ model, index: 0 }));
+    const group: ConsensusGroup = { kind: "finding", sources, votes: agreed(models) };
     await finalizeAll(f.agent, "review", run.runId, [group]);
     const thread = first((await f.service.getReview("review")).threads);
-    assert.equal(thread.agentReview?.severity, "required");
-    assert.equal(thread.agentReview?.contributions?.[1]?.severity, "fyi");
-    await assert.rejects(f.agent.approve("review", thread.threadId, "r1"), /Only confirmed, actionable/);
-    assert.equal((await f.service.getReview("review")).threads[0].messages.length, 1);
+    assert.equal(thread.agentReview?.severity, "required", "the FYI reported by one reviewer is superseded by both final votes");
+    assert.equal(thread.agentReview?.contributions?.[1]?.severity, "fyi", "the reported severity is retained");
+    await f.agent.approve("review", thread.threadId, "r1");
+
+    const fyi = await fixture(t);
+    const fyiRun = await fyi.agent.start("review", input, "c");
+    for (const model of models) await fyi.agent.report("review", { runId: fyiRun.runId, model, findings: [finding], summary });
+    const votes = agreed(models);
+    votes[1] = { ...required(votes[1]), severity: "fyi" };
+    await finalizeAll(fyi.agent, "review", fyiRun.runId, [{ kind: "finding", sources, votes }]);
+    const informational = first((await fyi.service.getReview("review")).threads);
+    assert.equal(informational.agentReview?.severity, "fyi", "two reviewers resolve to the less severe level");
+    await assert.rejects(fyi.agent.approve("review", informational.threadId, "r1"), /Only confirmed, actionable/);
+    assert.equal(first((await fyi.service.getReview("review")).threads).messages.length, 1);
+});
+
+test("an agreeing finding vote must carry a valid severity, and the median of three votes is published", async (t) => {
+    const f = await fixture(t);
+    const trio = [...models, "third-review-test"];
+    const run = await f.agent.start("review", { ...input, models: trio }, "c");
+    for (const model of trio) await f.agent.report("review", { runId: run.runId, model, findings: [finding], summary });
+    const sources = trio.map((model) => ({ model, index: 0 }));
+    const submit = (votes: ConsensusVote[]) => f.agent.finalize("review", {
+        runId: run.runId, participants: participants(trio), groups: [{ kind: "finding", sources, votes }],
+    });
+    const base = agreed(trio);
+    const unvoted = { ...required(base[0]) };
+    Reflect.deleteProperty(unvoted, "severity");
+    await assert.rejects(submit([unvoted, ...base.slice(1)]), /must vote its final severity/);
+    await assert.rejects(submit([{ ...required(base[0]), severity: "high-confidence" }, ...base.slice(1)]), /Vote severity must be one of/);
+    const severities = ["critical", "nit", "optional"];
+    await submit(base.map((vote, index) => ({ ...vote, severity: severities[index] })));
+    assert.equal(first((await f.service.getReview("review")).threads).agentReview?.severity, "optional", "the median, not the most severe vote");
+});
+
+test("a disagreeing finding vote needs no severity", async (t) => {
+    const f = await fixture(t);
+    const run = await f.agent.start("review", input, "c");
+    await f.agent.report("review", { runId: run.runId, model: models[0], findings: [finding], summary });
+    await f.agent.report("review", { runId: run.runId, model: models[1], findings: [], summary });
+    const votes: ConsensusVote[] = [
+        { ...required(agreed(models)[0]) },
+        { model: models[1], decision: "disagree", discussion: "Checked the baseline.", rationale: "Not supported." },
+    ];
+    await finalizeAll(f.agent, "review", run.runId, [{ kind: "finding", sources: [{ model: models[0], index: 0 }], votes }]);
+    assert.equal((await f.service.getReview("review")).threads.length, 0);
 });
 
 test("unanimously equivalent findings on disjoint lines retain both original anchors", async (t) => {
@@ -715,7 +1029,7 @@ test("results require the requested model, owning session, valid scope, and pinn
     await assert.rejects(other.input("review", { runId: run.runId }), /another conversation/);
     await assert.rejects(f.agent.report("review", { ...report, model: "not-selected" }), /not requested/);
     for (const patch of [
-        { path: "../outside.md" }, { startLine: 20 }, { side: "invalid" }, { body: "" }, { category: "auto-fix" },
+        { path: "../outside.md" }, { startLine: 20 }, { side: "invalid" }, { body: "" }, { category: "auto-fix" }, { category: "issue" },
         { kind: "file", path: "not-reviewed.txt" }, { assessment: "looks-good" }, { severity: "high-confidence" },
         { evidence: undefined }, { evidence: { ...finding.evidence, source: "" } },
         { evidence: { ...finding.evidence, baseline: null } }, { evidence: { ...finding.evidence, validation: "x".repeat(2001) } },
@@ -723,9 +1037,37 @@ test("results require the requested model, owning session, valid scope, and pinn
         await assert.rejects(f.agent.report("review", { ...report, findings: [finding, { ...finding, ...patch }] }));
         assert.equal((await f.service.getReview("review")).threads.length, 0, "validation is atomic across the model's findings");
     }
-    await f.agent.close("review", run.runId);
+    await stopAndConfirm(f, run.runId);
     const simplify = await f.agent.start("review", { ...input, focus: "simplify" }, "c");
     await assert.rejects(f.agent.report("review", { ...report, runId: simplify.runId }), /focus/);
+});
+
+test("review focus accepts bugs and suggestions but rejects simplifications", async (t) => {
+    const f = await fixture(t);
+    const run = await f.agent.start("review", { ...input, focus: "review" }, "c");
+    const report = { runId: run.runId, model: models[0], summary };
+    await assert.rejects(f.agent.report("review", { ...report, findings: [{ ...finding, category: "simplification" }] }), /focus/);
+    assert.equal((await f.agent.report("review", { ...report, findings: [finding, { ...finding, category: "suggestion" }] })).state, "running");
+});
+
+test("a bug and a suggestion for one claim can be agreed together", async (t) => {
+    const f = await fixture(t);
+    const run = await f.agent.start("review", input, "c");
+    await f.agent.report("review", { runId: run.runId, model: models[0], findings: [finding], summary });
+    await f.agent.report("review", { runId: run.runId, model: models[1], findings: [{ ...finding, category: "suggestion", severity: "optional" }], summary });
+    await finalizeAll(f.agent, "review", run.runId, [{ kind: "finding", sources: models.map((model) => ({ model, index: 0 })), votes: agreed(models) }]);
+    const [thread] = (await f.service.getReview("review")).threads;
+    assert.equal(thread?.agentReview?.category, "bug", "the first source's category is published");
+    assert.deepEqual(thread?.agentReview?.contributions?.map((item) => item.category), ["bug", "suggestion"]);
+});
+
+test("a simplification is never grouped with a bug", async (t) => {
+    const f = await fixture(t);
+    const run = await f.agent.start("review", input, "c");
+    await f.agent.report("review", { runId: run.runId, model: models[0], findings: [finding], summary });
+    await f.agent.report("review", { runId: run.runId, model: models[1], findings: [{ ...finding, category: "simplification" }], summary });
+    await assert.rejects(f.agent.finalize("review", { runId: run.runId, participants: participants(models),
+        groups: [{ kind: "finding", sources: models.map((model) => ({ model, index: 0 })), votes: agreed(models) }] }), /category family/);
 });
 
 test("successful reports require coverage even when clean; missing evidence is never silently confirmed", async (t) => {
@@ -742,7 +1084,7 @@ test("successful reports require coverage even when clean; missing evidence is n
     assert.match(result.summary ?? "", /Specification unavailable; tests not run/);
 });
 
-test("clean, partial, failed, and closed reviews are distinct", async (t) => {
+test("clean, partial, failed, and stopped reviews are distinct", async (t) => {
     const f = await fixture(t);
     let run = await f.agent.start("review", input, "c");
     await f.agent.report("review", { runId: run.runId, model: models[0], findings: [], summary });
@@ -755,8 +1097,69 @@ test("clean, partial, failed, and closed reviews are distinct", async (t) => {
     run = await f.agent.report("review", { runId: run.runId, model: models[1], error: "Reviewer unavailable" });
     assert.equal(run.state, "failed");
     run = await f.agent.start("review", input, "c");
-    assert.equal((await f.agent.close("review", run.runId)).state, "closed");
+    assert.equal((await f.agent.stop("review", run.runId)).state, "stopping");
+    assert.equal(f.sent.at(-1)?.mode, "immediate");
+    await assert.rejects(f.agent.start("review", input, "c"), /active agent review/);
     await assert.rejects(f.agent.report("review", { runId: run.runId, model: models[0], findings: [finding], summary }), /finalized/);
+    assert.equal((await f.agent.acknowledgeStop("review", run.runId)).state, "stopping");
+    assert.equal((await f.agent.onUserMessage("review", run.transportId!)), undefined);
+    assert.equal((await f.agent.onSessionIdle("review")), undefined);
+    const stopped = required((await f.service.getReview("review")).agentReviews?.find((item) => item.runId === run.runId));
+    assert.equal(stopped.state, "stopped");
+    assert.ok(stopped.finishedAt);
+    assert.equal((await f.agent.start("review", input, "c")).state, "queued");
+});
+
+test("a stop stays blocking until the queued prompt has been consumed and the session is idle", async (t) => {
+    const f = await fixture(t);
+    const run = await f.agent.start("review", input, "c");
+    await f.agent.stop("review", run.runId);
+    await f.agent.acknowledgeStop("review", run.runId);
+    assert.equal(first(required((await f.service.getReview("review")).agentReviews)).state, "stopping");
+    await assert.rejects(f.agent.start("review", input, "c"), /active agent review/);
+    await f.agent.onUserMessage("review", run.transportId!);
+    assert.equal(first(required((await f.service.getReview("review")).agentReviews)).state, "stopping");
+    await f.agent.onSessionIdle("review");
+    assert.equal(first(required((await f.service.getReview("review")).agentReviews)).state, "stopped");
+});
+
+test("an acknowledged legacy stop recovers only with evidence that its exact kickoff was consumed by its owner", async t => {
+    const delivered = new Set(["other-message"]);
+    const f = await fixture(t, { wasKickoffConsumed: async id => delivered.has(id) });
+    const run = await f.agent.start("review", input, "canvas");
+    await f.store.updateReview("review", review => {
+        const legacy = required(review?.agentReviews?.[0]);
+        delete legacy.transportState;
+        legacy.state = "stopping";
+        legacy.stopAcknowledgedAt = new Date().toISOString();
+        return { review: required(review) };
+    });
+    const saved = async () => required((await f.service.getReview("review")).agentReviews?.[0]);
+    await f.agent.recover("review");
+    assert.equal((await saved()).state, "stopping");
+    await assert.rejects(f.agent.start("review", input, "canvas"), /active agent review/);
+    delivered.add(required(run.transportId));
+    const foreign = new AgentReview({ service: f.service, settings: f.settings, sessionId: () => "another-session",
+        send: async () => assert.fail(), wasKickoffConsumed: async () => assert.fail("Must not consult another owner's history") });
+    await foreign.recover("review");
+    assert.equal((await saved()).state, "stopping");
+    await f.agent.recover("review");
+    assert.equal((await saved()).transportState, "consumed");
+    assert.equal((await saved()).state, "stopped");
+    assert.equal((await f.agent.start("review", input, "canvas")).state, "queued");
+});
+
+test("a stop acknowledgment does not release the run while the session is still busy", async (t) => {
+    let busy = true;
+    const f = await fixture(t, { isSessionBusy: () => busy });
+    const run = await f.agent.start("review", input, "c");
+    await f.agent.stop("review", run.runId);
+    await f.agent.onUserMessage("review", run.transportId!);
+    await f.agent.acknowledgeStop("review", run.runId);
+    assert.equal(first(required((await f.service.getReview("review")).agentReviews)).state, "stopping");
+    busy = false;
+    await f.agent.onSessionIdle("review");
+    assert.equal(first(required((await f.service.getReview("review")).agentReviews)).state, "stopped");
 });
 
 test("delivery failures and dead sending claims are explicit, and early results win over the send acknowledgement", async (t) => {
@@ -1114,4 +1517,260 @@ test("HTTP start, model reporting, approval, and discussion use the real deliver
     await post(`threads/${thread.threadId}/approve`, { revisionId: "r1" });
     assert.equal(fixes.length, 1, "double clicks do not deliver twice");
     assert.equal((await post(`agent-reviews/${run.runId}/close`, {})).status, 200);
+});
+
+const sessionsInput = { ...input, transport: "sessions" };
+
+// The root's create_session arguments are embedded as JSON in main's kickoff; the join grant is inside their prompt.
+function rootKickoff(prompt: string | undefined) {
+    const line = required(prompt?.split("\n").find(item => item.startsWith("2. Create exactly one root sub-session: create_session ")));
+    const args = JSON.parse(line.slice(line.indexOf("{"), line.lastIndexOf("}") + 1)) as { session_kind: string; name: string; kickoff: { prompt: string } };
+    const join = JSON.parse(required(/join_agent_review (\{.*?\})/.exec(args.kickoff.prompt)?.[1])) as { runId: string; grant: string };
+    return { args, ...join };
+}
+
+async function sessionsFixture(t: TestContext, triageMode?: string, options: FixtureOptions = {}) {
+    // Sub-session usage defaults to unavailable so tests never read the real session-state folder.
+    const opts: FixtureOptions = { sessionUsage: async () => ({ status: "unavailable" }), ...options, owner: "main-session" };
+    const f = await fixture(t, opts);
+    const run = await f.agent.start("review", { ...sessionsInput, ...(triageMode ? { triageMode } : {}) }, "canvas");
+    return { ...f, run, kickoff: rootKickoff(f.sent.at(-1)?.prompt), as: (session: string) => { opts.owner = session; } };
+}
+
+test("a sub-session run sends main one root kickoff and writes the reviewer brief and pinned diff to disk", async t => {
+    const f = await sessionsFixture(t);
+    assert.equal(f.run.transport, "sessions");
+    assert.equal(f.run.keepSessions, true);
+    assert.equal(f.run.state, "queued");
+    assert.equal(f.sent.length, 1);
+    assert.match(f.sent[0]!.prompt, /Create exactly one root sub-session/);
+    assert.doesNotMatch(f.sent[0]!.prompt, /Review rules/, "main gets coordination steps, not the reviewer brief");
+    assert.equal(f.kickoff.args.session_kind, "chat");
+    assert.equal(f.kickoff.runId, f.run.runId);
+    const stored = await f.service.getReview("review");
+    assert.ok(!JSON.stringify(stored).includes(f.kickoff.grant), "only the grant's hash is stored");
+    assert.ok(stored.agentReviews?.[0]?.grantHash);
+    const directory = path.join(f.store.reviewDir("review"), "runs", f.run.runId);
+    const diff = await readFile(path.join(directory, "changes.diff"), "utf8");
+    assert.equal(diff, renderPinnedDiff(f.snapshot.files));
+    assert.match(diff, /^ +1 +\. -old$/m);
+    assert.match(diff, /^ +\. +1 \+new$/m);
+    const brief = await readFile(path.join(directory, "reviewer.md"), "utf8");
+    assert.match(brief, /# Reviewer brief: agentic review run ar-/);
+    assert.ok(brief.includes(`Pinned diff: ${path.join(directory, "changes.diff")}`));
+    assert.match(brief, /notes\.md \(modified, 1 hunk\)/);
+    assert.match(brief, /send your creator one JSON object with send_session_message/);
+});
+
+test("only the granted root joins a sub-session run, and only once", async t => {
+    const f = await sessionsFixture(t);
+    f.as("root-1");
+    await assert.rejects(f.agent.join("review", { ...f.kickoff, grant: "forged" }), /join grant is not valid/);
+    f.as("main-session");
+    await assert.rejects(f.agent.join("review", f.kickoff), /owning conversation cannot join/);
+    f.as("root-1");
+    const joined = await f.agent.join("review", f.kickoff);
+    assert.equal(joined.stopping, false);
+    assert.equal(joined.run.state, "running");
+    assert.equal(joined.run.sessions?.root, "root-1");
+    assert.equal(joined.run.grantHash, undefined, "the grant is single-use");
+    assert.deepEqual(joined.reviewers.map(reviewer => reviewer.model), models);
+    for (const reviewer of joined.reviewers) {
+        assert.ok(reviewer.createSession.kickoff.prompt.includes(JSON.stringify(joined.briefFile)));
+        assert.equal(reviewer.createSession.kickoff.model, reviewer.model);
+    }
+    assert.equal(joined.steps.length, 7);
+    assert.deepEqual((await f.agent.join("review", f.kickoff)).run.sessions, joined.run.sessions, "the root may repeat its join");
+    f.as("root-2");
+    await assert.rejects(f.agent.join("review", f.kickoff), /Another session already coordinates/);
+});
+
+test("a sub-session run gives copilot-fusion its own reviewer sub-session on the Auto model's Fusion tier", async t => {
+    const opts: FixtureOptions = { owner: "main-session", sessionUsage: async () => ({ status: "unavailable" }) };
+    const f = await fixture(t, opts);
+    await f.agent.start("review", { ...sessionsInput, models: [models[0], FUSION_REVIEWER] }, "canvas");
+    opts.owner = "root-1";
+    const joined = await f.agent.join("review", rootKickoff(f.sent.at(-1)?.prompt));
+    const [plain, fusion] = joined.reviewers.map(reviewer => reviewer.createSession.kickoff);
+    assert.equal(plain?.model, models[0]);
+    assert.equal(fusion?.model, "auto");
+    assert.equal((fusion as { auto_tier?: string } | undefined)?.auto_tier, "hydrafusion");
+});
+
+test("the root records each reviewer and the consensus session once, and gets the consensus brief with the last report", async t => {
+    const f = await sessionsFixture(t, "ask");
+    const record = (role: string, sessionId: string, model?: string) => f.agent.recordSession("review", { runId: f.run.runId, role, sessionId, ...(model ? { model } : {}) });
+    f.as("root-1");
+    await f.agent.join("review", f.kickoff);
+    f.as("main-session");
+    await assert.rejects(record("reviewer", "rev-a", models[0]), /Only the root/);
+    f.as("root-1");
+    await assert.rejects(record("judge", "rev-a", models[0]), /role must be/);
+    await assert.rejects(record("reviewer", "../rev-a", models[0]), /sessionId must be/);
+    await assert.rejects(record("reviewer", "rev-a", "unknown-model"), /model must be one/);
+    await assert.rejects(record("reviewer", "root-1", models[0]), /must be a new session/);
+    await record("reviewer", "rev-a", models[0]);
+    await record("reviewer", "rev-a", models[0]);
+    await assert.rejects(record("reviewer", "rev-c", models[0]), /already recorded/);
+    await assert.rejects(record("reviewer", "rev-a", models[1]), /another role/);
+    await record("reviewer", "rev-b", models[1]);
+    await assert.rejects(record("consensus", "cons-1"), /after every reviewer reports/);
+    const firstReport = await f.agent.report("review", { runId: f.run.runId, model: models[0], findings: [finding], summary });
+    assert.ok(!("consensusSession" in firstReport));
+    const lastReport = await f.agent.report("review", { runId: f.run.runId, model: models[1], findings: [finding], summary });
+    assert.ok("consensusSession" in lastReport);
+    const consensus = lastReport.consensusSession;
+    assert.ok(consensus.createSession.kickoff.prompt.includes(JSON.stringify(consensus.briefFile)));
+    const brief = await readFile(consensus.briefFile, "utf8");
+    assert.ok(brief.includes(`- ${models[0]}: session rev-a`));
+    assert.ok(brief.includes(`### finding ${models[1]} #0`));
+    assert.match(brief, /4\. Triage: for every finding group/);
+    await assert.rejects(record("consensus", "cons-1", models[0]), /no model/);
+    await assert.rejects(record("consensus", "rev-b"), /another role/);
+    await record("consensus", "cons-1");
+    await assert.rejects(record("consensus", "cons-2"), /already recorded/);
+    assert.deepEqual((await f.service.getReview("review")).agentReviews?.[0]?.sessions,
+        { root: "root-1", reviewers: { [models[0]]: "rev-a", [models[1]]: "rev-b" }, consensus: "cons-1" });
+});
+
+for (const triageMode of ["auto", "ask", "off"] as const) {
+    test(`the consensus session's triage (${triageMode}) is stored with the findings and drives automatic fixes`, async t => {
+        const f = await sessionsFixture(t, triageMode);
+        f.as("root-1");
+        await f.agent.join("review", f.kickoff);
+        for (const [index, model] of models.entries()) await f.agent.recordSession("review", { runId: f.run.runId, role: "reviewer", model, sessionId: `rev-${index}` });
+        for (const model of models) await f.agent.report("review", { runId: f.run.runId, model, findings: [finding], summary });
+        await f.agent.recordSession("review", { runId: f.run.runId, role: "consensus", sessionId: "cons-1" });
+        const group = { kind: "finding" as const, sources: models.map(model => ({ model, index: 0 })), votes: agreed(models) };
+        const triage = { decision: "fix", reason: "Both reviewers confirmed the remedy against the pinned baseline." };
+        const finalize = (groups: unknown[]) => f.agent.finalize("review", { runId: f.run.runId, participants: participants(models), groups });
+        if (triageMode === "off") {
+            await assert.rejects(finalize([{ ...group, triage }]), /Triage decisions apply only/);
+            assert.equal((await finalize([group])).triage, undefined);
+            return;
+        }
+        await assert.rejects(finalize([group]), /needs a triage decision/);
+        const done = await finalize([{ ...group, triage }]);
+        assert.equal(done.state, "completed");
+        assert.deepEqual(done.triage, { state: "completed", childSessionId: "cons-1" });
+        assert.equal(f.sent.length, 1, "the consensus session triaged; no separate child handoff is sent");
+        const thread = required((await f.service.getReview("review")).threads[0]);
+        assert.deepEqual(thread.agentReview?.triage, triage);
+        assert.deepEqual(await f.agent.automaticFixes("review"), [], "only the owning conversation delivers fixes");
+        f.as("main-session");
+        const fixes = await f.agent.automaticFixes("review");
+        if (triageMode === "ask") {
+            assert.deepEqual(fixes, []);
+            await assert.rejects(f.agent.approve("review", thread.threadId, f.run.revisionId, true), /no automatic approval/);
+            return;
+        }
+        assert.deepEqual(fixes, [{ threadId: thread.threadId, revisionId: f.run.revisionId, instanceId: "canvas" }]);
+        await f.agent.approve("review", thread.threadId, f.run.revisionId, true);
+        assert.deepEqual(await f.agent.automaticFixes("review"), [], "an approved fix is delivered once");
+    });
+}
+
+test("a sub-session run that fails before consensus ends failed or partial", async t => {
+    const f = await sessionsFixture(t);
+    f.as("root-1");
+    await f.agent.join("review", f.kickoff);
+    const failed = await f.agent.finalize("review", { runId: f.run.runId, error: "create_session failed for every reviewer." });
+    assert.equal(failed.state, "failed");
+    assert.equal(failed.error, "create_session failed for every reviewer.");
+
+    f.as("main-session");
+    const second = await f.agent.start("review", sessionsInput, "canvas");
+    f.as("root-2");
+    await f.agent.join("review", rootKickoff(f.sent.at(-1)?.prompt));
+    await f.agent.report("review", { runId: second.runId, model: models[0], findings: [finding], summary });
+    assert.equal((await f.agent.finalize("review", { runId: second.runId, error: "The root lost the second reviewer." })).state, "partial");
+
+    f.as("main-session");
+    const third = await f.agent.start("review", sessionsInput, "canvas");
+    f.as("root-3");
+    await f.agent.join("review", rootKickoff(f.sent.at(-1)?.prompt));
+    await f.agent.report("review", { runId: third.runId, model: models[0], findings: [finding], summary });
+    const last = await f.agent.report("review", { runId: third.runId, model: models[1], error: "The reviewer went idle without a reply." });
+    assert.equal(last.state, "partial");
+    assert.ok(!("consensusSession" in last), "no consensus session without every reviewer's report");
+});
+
+test("each review sub-session's AI-credit use is read from its own session log", async t => {
+    const readings: Record<string, ReviewerUsage> = {
+        "root-1": { status: "complete", totalNanoAiu: 100_000_000 },
+        "rev-a": { status: "complete", totalNanoAiu: 2_000_000_000 },
+        "rev-b": { status: "partial", totalNanoAiu: 500_000_000 },
+    };
+    const f = await sessionsFixture(t, undefined, {
+        sessionUsage: async id => {
+            if (id === "cons-1") throw new Error("unreadable log");
+            return readings[id] ?? { status: "unavailable" };
+        },
+    });
+    f.as("root-1");
+    await f.agent.join("review", f.kickoff);
+    await f.agent.recordSession("review", { runId: f.run.runId, role: "reviewer", model: models[0], sessionId: "rev-a" });
+    await f.agent.recordSession("review", { runId: f.run.runId, role: "reviewer", model: models[1], sessionId: "rev-b" });
+    for (const model of models) await f.agent.report("review", { runId: f.run.runId, model, findings: [finding], summary });
+    const reported = required((await f.service.getReview("review")).agentReviews?.[0]);
+    assert.deepEqual(reported.sessionUsage, {
+        "root-1": { role: "root", status: "complete", totalNanoAiu: 100_000_000 },
+        "rev-a": { role: "reviewer", model: models[0], status: "complete", totalNanoAiu: 2_000_000_000 },
+        "rev-b": { role: "reviewer", model: models[1], status: "partial", totalNanoAiu: 500_000_000 },
+    });
+    assert.deepEqual(reported.reviewerUsage, {
+        [models[0]]: { status: "complete", totalNanoAiu: 2_000_000_000 },
+        [models[1]]: { status: "partial", totalNanoAiu: 500_000_000 },
+    });
+    await f.agent.recordSession("review", { runId: f.run.runId, role: "consensus", sessionId: "cons-1" });
+    readings["rev-b"] = { status: "complete", totalNanoAiu: 750_000_000 };
+    await f.agent.collectSessionUsage("review");
+    const collected = required((await f.service.getReview("review")).agentReviews?.[0]);
+    assert.deepEqual(collected.sessionUsage?.["cons-1"], { role: "consensus", status: "unavailable" }, "an unreadable log is unavailable, not zero");
+    assert.deepEqual(collected.reviewerUsage?.[models[1]], { status: "complete", totalNanoAiu: 750_000_000 });
+});
+
+test("session usage counts each usage record once and reports partial or missing logs", async t => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "mr-session-usage-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const record = (usageId: string, totalNanoAiu: number, aiCreditsStatus = "complete") => JSON.stringify({
+        type: "session.usage_record", data: { usage: { aiCreditsStatus, accounting: { usageId }, copilotUsage: { totalNanoAiu } } },
+    });
+    const file = sessionEventsFile("session-1", root);
+    assert.equal(file, path.join(root, "session-1", "events.jsonl"));
+    assert.throws(() => sessionEventsFile("../escape", root), /Invalid session ID/);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, `${JSON.stringify({ type: "user.message", data: { content: "session.usage_record" } })}\n`);
+    assert.deepEqual(await readSessionUsage(file), { status: "unavailable" }, "a log without usage records has no cost");
+    await appendFile(file, [record("u1", 300_000_000), record("u1", 300_000_000), record("u2", 200_000_000), ""].join("\n"));
+    assert.deepEqual(await readSessionUsage(file), { status: "complete", totalNanoAiu: 500_000_000 });
+    await appendFile(file, `${record("u3", 100_000_000, "partial")}\n`);
+    assert.deepEqual(await readSessionUsage(file), { status: "partial", totalNanoAiu: 600_000_000 });
+    assert.deepEqual(await readSessionUsage(path.join(root, "missing", "events.jsonl")), { status: "unavailable" });
+});
+
+test("Stop of a sub-session run goes through its root, and only the root or owner confirms it", async t => {
+    const f = await sessionsFixture(t);
+    assert.equal((await f.agent.stop("review", f.run.runId)).state, "stopping");
+    assert.match(required(f.sent[1]).prompt, /No root sub-session has joined this run\. Archive the root sub-session you created/);
+    assert.equal(f.agent.pendingStopReviewIds.size, 0);
+    f.as("root-1");
+    assert.equal((await f.agent.join("review", f.kickoff)).stopping, true, "a root that joins late learns about the stop");
+    assert.equal((await f.agent.acknowledgeStop("review", f.run.runId)).state, "stopped");
+
+    f.as("main-session");
+    const second = await f.agent.start("review", sessionsInput, "canvas");
+    f.as("root-2");
+    await f.agent.join("review", rootKickoff(f.sent.at(-1)?.prompt));
+    f.as("main-session");
+    await f.agent.stop("review", second.runId);
+    assert.match(required(f.sent.at(-1)).prompt, /Send the root sub-session root-2 this request .*The root confirms the stop/);
+    await f.agent.stop("review", second.runId);
+    assert.match(required(f.sent.at(-1)).prompt, /The root sub-session root-2 has not confirmed an earlier stop request\. Archive the root sub-session/);
+    f.as("intruder");
+    await assert.rejects(f.agent.acknowledgeStop("review", second.runId), /another conversation/);
+    f.as("root-2");
+    const stopped = await f.agent.acknowledgeStop("review", second.runId);
+    assert.equal(stopped.state, "stopped");
+    assert.ok(stopped.finishedAt);
 });

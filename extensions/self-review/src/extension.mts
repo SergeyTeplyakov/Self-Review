@@ -12,7 +12,7 @@ import { parseExtensionVersion } from "./lib/extension-version.mjs";
 import { ReviewService, ReviewError, archivedThreadIds, THREAD_KINDS, THREAD_STATUSES, OUTCOMES, LESSON_STATUSES, SCOPES } from "./lib/review-service.mjs";
 import { SettingsService } from "./lib/settings.mjs";
 import { Delivery } from "./lib/delivery.mjs";
-import { AgentReview, REVIEW_FOCUSES, FINDING_ASSESSMENTS, FINDING_SEVERITIES, EVIDENCE_FIELDS, FUSION_REVIEWER } from "./lib/agent-review.mjs";
+import { AgentReview, REVIEW_FOCUSES, FINDING_ASSESSMENTS, FINDING_SEVERITIES, EVIDENCE_FIELDS } from "./lib/agent-review.mjs";
 import { startReviewServer } from "./lib/server.mjs";
 import { settingsActions } from "./lib/settings-actions.mjs";
 import { completionHooks } from "./lib/completion-guidance.mjs";
@@ -73,7 +73,57 @@ const delivery = new Delivery({
     sessionId: () => session?.sessionId,
 });
 const reviewSkills = new ReviewSkills({ store });
-const agentReview = new AgentReview({ service, settings, reviewSkills, send, sessionId: () => session?.sessionId, log });
+const agentReview = new AgentReview({
+    service, settings, reviewSkills, send, sessionId: () => session?.sessionId, log,
+    isSessionBusy: () => delivery.busy !== false,
+    subscribeUsage: handler => {
+        if (!session) throw new Error("Self Review session is not ready.");
+        return session.on("assistant.usage", handler);
+    },
+    tasks: () => {
+        if (!session) throw new Error("Self Review session is not ready.");
+        return session.rpc.tasks;
+    },
+    withdrawQueued: async messageId => {
+        if (!session) throw new Error("Self Review session is not ready.");
+        const queue = session.rpc.queue;
+        const item = (await queue.pendingItems()).items.find(entry => entry.messageId === messageId);
+        return item ? (await queue.removeAt({ id: item.id })).removed : false;
+    },
+    wasKickoffConsumed: async messageId => {
+        if (!session) throw new Error("Self Review session is not ready.");
+        return (await session.getEvents()).some(event => event.type === "user.message" && event.data.messageId === messageId);
+    },
+});
+const reviewIdsForLifecycle = () => new Set([...openReviewIds(), ...agentReview.pendingStopReviewIds]);
+
+// A sub-session run's root records the consensus decisions from another process; this conversation
+// then delivers the fixes its automatic policy approves, once per thread.
+const automaticFixAttempts = new Set<string>();
+const automaticFixReviews = new Set<string>();
+async function deliverAutomaticFixes(reviewId: string): Promise<void> {
+    if (automaticFixReviews.has(reviewId)) return;
+    automaticFixReviews.add(reviewId);
+    try {
+        for (const fix of await agentReview.automaticFixes(reviewId)) {
+            const key = `${reviewId}:${fix.threadId}`;
+            if (automaticFixAttempts.has(key)) continue;
+            automaticFixAttempts.add(key);
+            try {
+                const approved = await agentReview.approve(reviewId, fix.threadId, fix.revisionId, true);
+                await delivery.deliver(reviewId, fix.threadId, approved.messageId, fix.instanceId);
+            } catch (error) {
+                log(`self-review: automatic fix for ${fix.threadId} needs attention: ${errorMessage(error)}`, "warning");
+            }
+        }
+    } finally {
+        automaticFixReviews.delete(reviewId);
+    }
+}
+service.on("changed", ({ reviewId, reason }: { reviewId: string; reason: string }) => {
+    if (reason !== "agent-review" && reason !== "store") return;
+    deliverAutomaticFixes(reviewId).catch((error: unknown) => log(`self-review: automatic fix delivery failed: ${errorMessage(error)}`, "warning"));
+});
 
 // Comments a stopped provider claimed but never sent become failed so the reviewer can resend them.
 function errorMessage(error: unknown): string {
@@ -261,7 +311,7 @@ const actions: CanvasAction[] = [
     }),
     {
         name: "run_agent_review",
-        description: `Only on an explicit user request, queue a read-only review by selected models or saved user defaults (useDefaults:true). Reuse saved choices without asking again. Models are exact model IDs or ${FUSION_REVIEWER}, which runs Copilot Fusion in a coordinated child session. May consume credits. Read get_review for revisionId first; results are suggestions, never automatic edits.`,
+        description: `Only on an explicit user request, start parallel read-only reviewers; by default they run in review sub-sessions coordinated by one root sub-session. May consume credits. Read get_review for revisionId first. For the full workflow set triageMode:auto (or use the user's saved mode); for a read-only request set off, even with saved defaults. Never broaden a request only to review changes.`,
         inputSchema: {
             type: "object",
             properties: {
@@ -269,8 +319,11 @@ const actions: CanvasAction[] = [
                 revisionId: { type: "string" },
                 models: { type: "array", minItems: 2, maxItems: 4, uniqueItems: true, items: { type: "string", minLength: 1, maxLength: 120 } },
                 focus: { type: "string", enum: REVIEW_FOCUSES },
+                triageMode: { type: "string", enum: ["auto", "ask", "off"], description: "After publication, decide fix/skip/ask for each finding and automatically approve eligible fixes, require approval, or remain read-only. With useDefaults only off may override." },
                 intent: { type: "string", maxLength: 4000, description: "Optional goal, acceptance criteria, spec references, or review guidance; not permission to edit." },
                 skillNames: { type: "array", maxItems: 3, uniqueItems: true, items: { type: "string", minLength: 1, maxLength: 240 }, description: "Per-run override of bundled review skills (code-review-and-quality, code-simplification, ponytail-review). Empty array explicitly opts out; omission uses saved skill defaults, which are all three until changed." },
+                transport: { type: "string", enum: ["sessions", "background"], description: "sessions (default): a root sub-session runs one reviewer sub-session per model and a consensus sub-session. background: this conversation's background agents." },
+                keepSessions: { type: "boolean", description: "Sub-session runs: keep the review sub-sessions afterwards for inspection (default true)." },
                 useDefaults: { const: true, description: "Use the user's saved models, focus, and guidance instead of supplying them." },
             },
             required: ["revisionId"],
@@ -283,6 +336,35 @@ const actions: CanvasAction[] = [
         handler: guarded(async (ctx) => {
             const input = inputOf(ctx);
             return agentReview.start(await reviewIdFor(ctx, input), input, ctx.instanceId);
+        }),
+    },
+    {
+        name: "record_review_triage",
+        description: "Owning coordinator only. Register the real child session, then relay its actual decisions for every published finding using that same ID. Automatic mode delivers only eligible fixes. An unavailable child is an error, not a substitute assessment.",
+        inputSchema: {
+            type: "object", required: ["runId"], additionalProperties: false,
+            properties: {
+                reviewId: reviewIdProp, runId: { type: "string" }, childSessionId: { type: "string", minLength: 1, maxLength: 200 },
+                error: { type: "string", minLength: 1, maxLength: 2000 },
+                decisions: { type: "array", maxItems: 100, items: { type: "object", additionalProperties: false, required: ["threadId", "decision", "reason"],
+                    properties: { threadId: { type: "string" }, decision: { type: "string", enum: ["fix", "skip", "ask"] }, reason: { type: "string", minLength: 1, maxLength: 2000 } } } },
+            },
+        },
+        handler: guarded(async ctx => {
+            const input = inputOf(ctx);
+            const reviewId = await reviewIdFor(ctx, input);
+            const { fixes, revisionId } = await agentReview.recordTriage(reviewId, input);
+            const outcomes = [];
+            for (const threadId of fixes) {
+                try {
+                    const approved = await agentReview.approve(reviewId, threadId, revisionId, true);
+                    outcomes.push({ threadId, ...await delivery.deliver(reviewId, threadId, approved.messageId, ctx.instanceId) });
+                } catch (error) {
+                    if (!(error instanceof ReviewError) || error.code !== "conflict") throw error;
+                    outcomes.push({ threadId, needsAttention: error.message });
+                }
+            }
+            return { outcomes };
         }),
     },
     {
@@ -332,7 +414,7 @@ const actions: CanvasAction[] = [
                         type: "object",
                         properties: {
                             kind: { type: "string", enum: ["overview", "file", "line"] },
-                            category: { type: "string", enum: ["issue", "simplification"] },
+                            category: { type: "string", enum: ["bug", "suggestion", "simplification"] },
                             severity: { type: "string", enum: FINDING_SEVERITIES },
                             assessment: { type: "string", enum: FINDING_ASSESSMENTS },
                             evidence: {
@@ -389,10 +471,14 @@ const actions: CanvasAction[] = [
                         votes: { type: "array", minItems: 2, maxItems: 4, items: {
                             type: "object", properties: {
                                 model: { type: "string" }, decision: { type: "string", enum: ["agree", "disagree", "uncertain"] },
+                                severity: { type: "string", enum: FINDING_SEVERITIES },
                                 discussion: { type: "string", minLength: 1, maxLength: 4000 },
                                 rationale: { type: "string", minLength: 1, maxLength: 4000 },
                             }, required: ["model", "decision", "discussion", "rationale"], additionalProperties: false,
                         } },
+                        triage: { type: "object", description: "Sub-session runs with a fix policy: the consensus session's decision for a finding group every reviewer agrees with.", properties: {
+                            decision: { type: "string", enum: ["fix", "skip", "ask"] }, reason: { type: "string", minLength: 1, maxLength: 2000 },
+                        }, required: ["decision", "reason"], additionalProperties: false },
                     }, required: ["kind", "sources", "votes"], additionalProperties: false },
                 },
             },
@@ -406,6 +492,61 @@ const actions: CanvasAction[] = [
         handler: guarded(async (ctx) => {
             const input = inputOf(ctx);
             return agentReview.finalize(await reviewIdFor(ctx, input), input);
+        }),
+    },
+    {
+        name: "join_agent_review",
+        description: "Root review sub-session only: redeem the one-time grant from your kickoff to coordinate that agentic review run, and receive its steps.",
+        inputSchema: {
+            type: "object",
+            properties: { reviewId: reviewIdProp, runId: { type: "string" }, grant: { type: "string", minLength: 1, maxLength: 200 } },
+            required: ["runId", "grant"],
+            additionalProperties: false,
+        },
+        handler: guarded(async (ctx) => {
+            const input = inputOf(ctx);
+            return agentReview.join(await reviewIdFor(ctx, input), input);
+        }),
+    },
+    {
+        name: "record_agent_review_session",
+        description: "Root review sub-session only: record the session ID of a reviewer (with its model) or the consensus sub-session you created.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                reviewId: reviewIdProp, runId: { type: "string" }, role: { type: "string", enum: ["reviewer", "consensus"] },
+                model: { type: "string", minLength: 1, maxLength: 120 }, sessionId: { type: "string", minLength: 1, maxLength: 128 },
+            },
+            required: ["runId", "role", "sessionId"],
+            additionalProperties: false,
+        },
+        handler: guarded(async (ctx) => {
+            const input = inputOf(ctx);
+            return agentReview.recordSession(await reviewIdFor(ctx, input), input);
+        }),
+    },
+    {
+        name: "stop_agent_review",
+        description: "On the user's request, stop only this run. Withdraw a still-queued kickoff or cancel the run's background reviewers.",
+        inputSchema: { type: "object", properties: { reviewId: reviewIdProp, runId: { type: "string" } }, required: ["runId"], additionalProperties: false },
+        handler: guarded(async ctx => {
+            const input = inputOf(ctx);
+            return agentReview.stop(await reviewIdFor(ctx, input), requireString(input, "runId"));
+        }),
+    },
+    {
+        name: "complete_agent_review_stop",
+        description: "Acknowledge a stop request only after every reviewer from that run has stopped and no further reviewer work can be dispatched. For a sub-session run, archive its review sub-sessions first.",
+        inputSchema: {
+            type: "object",
+            properties: { reviewId: reviewIdProp, runId: { type: "string" } },
+            required: ["runId"],
+            additionalProperties: false,
+        },
+        handler: guarded(async (ctx) => {
+            const input = inputOf(ctx);
+            if (typeof input.runId !== "string") throw new ReviewError("invalid_input", "runId is required.");
+            return agentReview.acknowledgeStop(await reviewIdFor(ctx, input), input.runId);
         }),
     },
     {
@@ -639,12 +780,24 @@ if ("error" in migration) log(`self-review: could not copy review data from the 
 if (!session) throw new Error("Self Review failed to join the current session.");
 session.on("user.message", (event) => {
     delivery.onUserMessage(event).catch((error: unknown) => log(`self-review: user.message handling failed: ${errorMessage(error)}`, "warning"));
+    const messageId = event.data?.messageId;
+    if (typeof messageId === "string") {
+        for (const reviewId of reviewIdsForLifecycle()) {
+            agentReview.onUserMessage(reviewId, messageId)
+                .catch((error: unknown) => log(`self-review: agent review message tracking failed: ${errorMessage(error)}`, "warning"));
+        }
+    }
 });
 session.on("assistant.turn_start", () => delivery.setBusy(true));
 
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 session.on("session.idle", () => {
-    delivery.onIdle().catch((error: unknown) => log(`self-review: idle handling failed: ${errorMessage(error)}`, "warning"));
+    delivery.onIdle().then(async () => {
+        for (const reviewId of reviewIdsForLifecycle()) {
+            await agentReview.onSessionIdle(reviewId);
+            await deliverAutomaticFixes(reviewId);
+        }
+    }).catch((error: unknown) => log(`self-review: idle handling failed: ${errorMessage(error)}`, "warning"));
     clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => {
         for (const reviewId of openReviewIds()) {

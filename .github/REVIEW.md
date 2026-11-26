@@ -50,7 +50,9 @@ Treat each finding as a hypothesis until you confirm it against the change, its
 baseline, callers, and tests. In a human-led review, report confirmed findings
 and edit only when the user asks for or approves the fix. In an authorized
 `create-pr` run, fix confirmed in-scope findings and verify the new head as that
-workflow requires. Do not repeat reviews just to get an empty report.
+workflow requires. Commit agent-review fixes separately, listing the models
+behind each finding, as the self-review skill's "Commit review fixes
+separately" describes. Do not repeat reviews just to get an empty report.
 
 The Spec and Standards split is adapted from the `code-review` skill in
 [mattpocock/skills](https://github.com/mattpocock/skills/tree/main/skills/engineering/code-review)

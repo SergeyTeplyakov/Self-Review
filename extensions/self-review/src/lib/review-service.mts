@@ -61,7 +61,7 @@ export interface ReviewMessage {
     inReplyTo?: string | null;
     lessonIds?: string[];
     descriptionContext?: ReviewDescription | null;
-    reviewIntent?: "approve";
+    reviewIntent?: "approve" | "auto-approve";
 }
 
 export interface ReviewAnchor {
