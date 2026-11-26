@@ -1,5 +1,5 @@
-// Reads what the host records in a session's own event log (AI-credit usage, and whether its process
-// has shut down), so review sub-sessions can be costed and verified whether or not they load this extension.
+// Reads what the host records in a session's own event log (AI-credit usage, working time, and whether its
+// process has shut down), so review sub-sessions can be costed, timed and verified whether or not they load this extension.
 import { createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
 import os from "node:os";
@@ -60,6 +60,47 @@ export async function readSessionUsage(file) {
         throw error;
     }
     return amounts ? { totalNanoAiu: total, status: complete ? "complete" : "partial" } : { status: "unavailable" };
+}
+// Working time per message the session received: from the message to its last assistant or tool event
+// before the next message. Idle time between messages is not counted; a missing log is unknown.
+export async function readSessionActivity(file) {
+    const requests = [];
+    let start;
+    let end;
+    const close = () => { if (start !== undefined)
+        requests.push(Math.max(0, (end ?? start) - start)); };
+    try {
+        const lines = createInterface({ input: createReadStream(file, { encoding: "utf8" }), crlfDelay: Infinity });
+        for await (const line of lines) {
+            if (!line.includes('"user.message"') && !line.includes('"assistant.') && !line.includes('"tool.'))
+                continue;
+            let event;
+            try {
+                event = JSON.parse(line);
+            }
+            catch {
+                continue;
+            }
+            const time = typeof event.timestamp === "string" ? Date.parse(event.timestamp) : NaN;
+            if (typeof event.type !== "string" || !Number.isFinite(time))
+                continue;
+            if (event.type === "user.message") {
+                close();
+                start = time;
+                end = undefined;
+            }
+            else if (start !== undefined && /^(assistant|tool)\./.test(event.type)) {
+                end = Math.max(end ?? time, time);
+            }
+        }
+    }
+    catch (error) {
+        if (missing(error))
+            return undefined;
+        throw error;
+    }
+    close();
+    return requests;
 }
 // Events that show the session's process is running, or was started or resumed after an earlier shutdown.
 const ACTIVITY_EVENTS = new Set(["session.start", "session.resume", "user.message", "assistant.turn_start", "tool.execution_start"]);

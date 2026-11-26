@@ -320,7 +320,7 @@ const actions: CanvasAction[] = [
                 models: { type: "array", minItems: 2, maxItems: 4, uniqueItems: true, items: { type: "string", minLength: 1, maxLength: 120 } },
                 focus: { type: "string", enum: REVIEW_FOCUSES },
                 triageMode: { type: "string", enum: ["auto", "ask", "off"], description: "After publication, decide fix/skip/ask for each finding and automatically approve eligible fixes, require approval, or remain read-only. With useDefaults only off may override." },
-                intent: { type: "string", maxLength: 4000, description: "Optional goal, acceptance criteria, spec references, or review guidance; not permission to edit." },
+                intent: { type: "string", maxLength: 4000, description: "Optional goal, acceptance criteria, spec references, or review guidance; not permission to edit. The canvas shows it to the author: write one or two plain sentences, citing issues (#N) instead of restating implementation details." },
                 skillNames: { type: "array", maxItems: 3, uniqueItems: true, items: { type: "string", minLength: 1, maxLength: 240 }, description: "Per-run override of bundled review skills (code-review-and-quality, code-simplification, ponytail-review). Empty array explicitly opts out; omission uses saved skill defaults, which are all three until changed." },
                 transport: { type: "string", enum: ["sessions", "background"], description: "sessions (default): a root sub-session runs one reviewer sub-session per model and a consensus sub-session. background: this conversation's background agents." },
                 keepSessions: { type: "boolean", description: "Sub-session runs: keep the review sub-sessions afterwards for inspection (default true)." },

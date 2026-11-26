@@ -6,7 +6,7 @@ import type { SessionEventPayload } from "@github/copilot-sdk";
 import path from "node:path";
 import { ReviewError, assertNotArchived, isRetiredCommitReview, retiredCommitError } from "./review-service.mjs";
 import { rowPrefix, selectedLines } from "./diff.mjs";
-import { SESSION_ID, readSessionStopped, readSessionUsage, sessionEventsFile } from "./session-usage.mjs";
+import { SESSION_ID, readSessionActivity, readSessionStopped, readSessionUsage, sessionEventsFile } from "./session-usage.mjs";
 import { reviewOptions, REVIEW_FOCUSES, FUSION_REVIEWER, SUGGESTED_REVIEWERS, isRecord } from "../web/contracts.mjs";
 export { reviewOptions, REVIEW_FOCUSES, FUSION_REVIEWER, SUGGESTED_REVIEWERS } from "../web/contracts.mjs";
 import type { ReviewService, Review, ReviewAnchor, ReviewThread, ReviewMessage } from "./review-service.mjs";
@@ -42,6 +42,9 @@ export type ReviewSessionRole = "root" | "reviewer" | "consensus";
 export interface SessionUsage extends ReviewerUsage {
     role: ReviewSessionRole;
     model?: string;
+    // Working milliseconds per message the sub-session handled, from its log. A reviewer's first message is its
+    // review; later ones are discussion and voting. Absent when the log could not be read.
+    requestMs?: number[];
 }
 export interface ReviewSessions {
     root?: string;
@@ -614,15 +617,17 @@ export class AgentReview {
     private readonly withdrawQueued?: (messageId: string) => Promise<boolean>;
     private readonly wasKickoffConsumed?: (messageId: string) => Promise<boolean>;
     private readonly sessionUsage: (sessionId: string) => Promise<ReviewerUsage>;
+    private readonly sessionActivity: (sessionId: string) => Promise<number[] | undefined>;
     private readonly sessionStopped: (sessionId: string) => Promise<boolean>;
 
-    constructor({ service, send, sessionId, settings, reviewSkills, log = () => {}, isSessionBusy, tasks, subscribeUsage, withdrawQueued, wasKickoffConsumed, sessionUsage, sessionStopped }: {
+    constructor({ service, send, sessionId, settings, reviewSkills, log = () => {}, isSessionBusy, tasks, subscribeUsage, withdrawQueued, wasKickoffConsumed, sessionUsage, sessionActivity, sessionStopped }: {
         service: ReviewService; send: (options: SendOptions) => Promise<string>; sessionId: () => string | undefined;
         settings: SettingsService; reviewSkills?: ReviewSkills; log?: Log; isSessionBusy?: () => boolean; tasks?: () => ReviewerTasks;
         subscribeUsage?: (handler: (event: UsageEvent) => void) => () => void;
         withdrawQueued?: (messageId: string) => Promise<boolean>;
         wasKickoffConsumed?: (messageId: string) => Promise<boolean>;
         sessionUsage?: (sessionId: string) => Promise<ReviewerUsage>;
+        sessionActivity?: (sessionId: string) => Promise<number[] | undefined>;
         sessionStopped?: (sessionId: string) => Promise<boolean>;
     }) {
         this.service = service;
@@ -637,6 +642,7 @@ export class AgentReview {
         this.withdrawQueued = withdrawQueued;
         this.wasKickoffConsumed = wasKickoffConsumed;
         this.sessionUsage = sessionUsage ?? ((id) => readSessionUsage(sessionEventsFile(id)));
+        this.sessionActivity = sessionActivity ?? ((id) => readSessionActivity(sessionEventsFile(id)));
         this.sessionStopped = sessionStopped ?? ((id) => readSessionStopped(sessionEventsFile(id)));
     }
 
@@ -805,12 +811,14 @@ export class AgentReview {
         return run;
     }
 
-    // Each sub-session's AI-credit use comes from its own session log; no extension needs to run in it.
+    // Each sub-session's AI-credit use and working time come from its own session log; no extension needs to run in it.
+    // Finished runs stop being re-read after a while, except once to add working time to runs recorded before it existed.
     async collectSessionUsage(reviewId: string) {
         const review = await this.service.getReview(reviewId);
         const cutoff = Date.now() - SESSION_USAGE_WINDOW_MS;
         const targets = (review.agentReviews ?? []).filter((run) => isSessionsRun(run) && run.sessions
-            && (ACTIVE_RUN_STATES.includes(run.state) || Date.parse(run.finishedAt ?? "") >= cutoff));
+            && (ACTIVE_RUN_STATES.includes(run.state) || Date.parse(run.finishedAt ?? "") >= cutoff
+                || !Object.values(run.sessionUsage ?? {}).some((entry) => entry.requestMs)));
         if (!targets.length) return;
         const readings = await Promise.all(targets.map(async (run) => {
             const recorded = run.sessions!;
@@ -820,8 +828,11 @@ export class AgentReview {
                 ...(recorded.consensus ? [[recorded.consensus, { role: "consensus", status: "unavailable" }] as [string, SessionUsage]] : []),
             ];
             const usage = await Promise.all(roles.map(async ([id, entry]) => {
-                try { return [id, { ...entry, ...await this.sessionUsage(id) }] as const; }
-                catch { return [id, entry] as const; }
+                const [cost, requestMs] = await Promise.all([
+                    this.sessionUsage(id).catch(() => ({ status: "unavailable" as const })),
+                    this.sessionActivity(id).catch(() => undefined),
+                ]);
+                return [id, { ...entry, ...cost, ...(requestMs ? { requestMs } : {}) }] as const;
             }));
             return { runId: run.runId, usage };
         }));
@@ -831,17 +842,17 @@ export class AgentReview {
                 const run = review?.agentReviews?.find((item) => item.runId === runId);
                 if (!run) continue;
                 for (const [id, entry] of usage) {
-                    const usageEntry: SessionUsage = { role: entry.role, ...(entry.model ? { model: entry.model } : {}), status: entry.status,
-                        ...(entry.totalNanoAiu !== undefined ? { totalNanoAiu: entry.totalNanoAiu } : {}) };
-                    // A log that cannot be read now does not erase a cost already read from it.
-                    if (usageEntry.status === "unavailable" && run.sessionUsage?.[id]?.totalNanoAiu !== undefined) continue;
-                    if (JSON.stringify(run.sessionUsage?.[id]) === JSON.stringify(usageEntry)) continue;
+                    const previous = run.sessionUsage?.[id];
+                    // A log that cannot be read now does not erase a cost or working time already read from it.
+                    const cost: ReviewerUsage = entry.status === "unavailable" && previous?.totalNanoAiu !== undefined
+                        ? { status: previous.status, totalNanoAiu: previous.totalNanoAiu }
+                        : { status: entry.status, ...(entry.totalNanoAiu !== undefined ? { totalNanoAiu: entry.totalNanoAiu } : {}) };
+                    const requestMs = entry.requestMs ?? previous?.requestMs;
+                    const usageEntry: SessionUsage = { role: entry.role, ...(entry.model ? { model: entry.model } : {}), ...cost,
+                        ...(requestMs ? { requestMs } : {}) };
+                    if (JSON.stringify(previous) === JSON.stringify(usageEntry)) continue;
                     (run.sessionUsage ??= {})[id] = usageEntry;
-                    if (usageEntry.model) {
-                        (run.reviewerUsage ??= {})[usageEntry.model] = {
-                            status: usageEntry.status, ...(usageEntry.totalNanoAiu !== undefined ? { totalNanoAiu: usageEntry.totalNanoAiu } : {}),
-                        };
-                    }
+                    if (usageEntry.model) (run.reviewerUsage ??= {})[usageEntry.model] = cost;
                     modified = true;
                 }
             }

@@ -5,7 +5,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { ReviewError, assertNotArchived, isRetiredCommitReview, retiredCommitError } from "./review-service.mjs";
 import { rowPrefix, selectedLines } from "./diff.mjs";
-import { SESSION_ID, readSessionStopped, readSessionUsage, sessionEventsFile } from "./session-usage.mjs";
+import { SESSION_ID, readSessionActivity, readSessionStopped, readSessionUsage, sessionEventsFile } from "./session-usage.mjs";
 import { reviewOptions, FUSION_REVIEWER, isRecord } from "../web/contracts.mjs";
 export { reviewOptions, REVIEW_FOCUSES, FUSION_REVIEWER, SUGGESTED_REVIEWERS } from "../web/contracts.mjs";
 import { ReviewTaskRunner } from "./reviewer-tasks.mjs";
@@ -419,8 +419,9 @@ export class AgentReview {
     withdrawQueued;
     wasKickoffConsumed;
     sessionUsage;
+    sessionActivity;
     sessionStopped;
-    constructor({ service, send, sessionId, settings, reviewSkills, log = () => { }, isSessionBusy, tasks, subscribeUsage, withdrawQueued, wasKickoffConsumed, sessionUsage, sessionStopped }) {
+    constructor({ service, send, sessionId, settings, reviewSkills, log = () => { }, isSessionBusy, tasks, subscribeUsage, withdrawQueued, wasKickoffConsumed, sessionUsage, sessionActivity, sessionStopped }) {
         this.service = service;
         this.store = service.store;
         this.send = send;
@@ -434,6 +435,7 @@ export class AgentReview {
         this.withdrawQueued = withdrawQueued;
         this.wasKickoffConsumed = wasKickoffConsumed;
         this.sessionUsage = sessionUsage ?? ((id) => readSessionUsage(sessionEventsFile(id)));
+        this.sessionActivity = sessionActivity ?? ((id) => readSessionActivity(sessionEventsFile(id)));
         this.sessionStopped = sessionStopped ?? ((id) => readSessionStopped(sessionEventsFile(id)));
     }
     // The owning conversation, or for a sub-session run the root that joined it.
@@ -627,12 +629,14 @@ export class AgentReview {
         this.service.changed(reviewId, "agent-review");
         return run;
     }
-    // Each sub-session's AI-credit use comes from its own session log; no extension needs to run in it.
+    // Each sub-session's AI-credit use and working time come from its own session log; no extension needs to run in it.
+    // Finished runs stop being re-read after a while, except once to add working time to runs recorded before it existed.
     async collectSessionUsage(reviewId) {
         const review = await this.service.getReview(reviewId);
         const cutoff = Date.now() - SESSION_USAGE_WINDOW_MS;
         const targets = (review.agentReviews ?? []).filter((run) => isSessionsRun(run) && run.sessions
-            && (ACTIVE_RUN_STATES.includes(run.state) || Date.parse(run.finishedAt ?? "") >= cutoff));
+            && (ACTIVE_RUN_STATES.includes(run.state) || Date.parse(run.finishedAt ?? "") >= cutoff
+                || !Object.values(run.sessionUsage ?? {}).some((entry) => entry.requestMs)));
         if (!targets.length)
             return;
         const readings = await Promise.all(targets.map(async (run) => {
@@ -643,12 +647,11 @@ export class AgentReview {
                 ...(recorded.consensus ? [[recorded.consensus, { role: "consensus", status: "unavailable" }]] : []),
             ];
             const usage = await Promise.all(roles.map(async ([id, entry]) => {
-                try {
-                    return [id, { ...entry, ...await this.sessionUsage(id) }];
-                }
-                catch {
-                    return [id, entry];
-                }
+                const [cost, requestMs] = await Promise.all([
+                    this.sessionUsage(id).catch(() => ({ status: "unavailable" })),
+                    this.sessionActivity(id).catch(() => undefined),
+                ]);
+                return [id, { ...entry, ...cost, ...(requestMs ? { requestMs } : {}) }];
             }));
             return { runId: run.runId, usage };
         }));
@@ -659,19 +662,19 @@ export class AgentReview {
                 if (!run)
                     continue;
                 for (const [id, entry] of usage) {
-                    const usageEntry = { role: entry.role, ...(entry.model ? { model: entry.model } : {}), status: entry.status,
-                        ...(entry.totalNanoAiu !== undefined ? { totalNanoAiu: entry.totalNanoAiu } : {}) };
-                    // A log that cannot be read now does not erase a cost already read from it.
-                    if (usageEntry.status === "unavailable" && run.sessionUsage?.[id]?.totalNanoAiu !== undefined)
-                        continue;
-                    if (JSON.stringify(run.sessionUsage?.[id]) === JSON.stringify(usageEntry))
+                    const previous = run.sessionUsage?.[id];
+                    // A log that cannot be read now does not erase a cost or working time already read from it.
+                    const cost = entry.status === "unavailable" && previous?.totalNanoAiu !== undefined
+                        ? { status: previous.status, totalNanoAiu: previous.totalNanoAiu }
+                        : { status: entry.status, ...(entry.totalNanoAiu !== undefined ? { totalNanoAiu: entry.totalNanoAiu } : {}) };
+                    const requestMs = entry.requestMs ?? previous?.requestMs;
+                    const usageEntry = { role: entry.role, ...(entry.model ? { model: entry.model } : {}), ...cost,
+                        ...(requestMs ? { requestMs } : {}) };
+                    if (JSON.stringify(previous) === JSON.stringify(usageEntry))
                         continue;
                     (run.sessionUsage ??= {})[id] = usageEntry;
-                    if (usageEntry.model) {
-                        (run.reviewerUsage ??= {})[usageEntry.model] = {
-                            status: usageEntry.status, ...(usageEntry.totalNanoAiu !== undefined ? { totalNanoAiu: usageEntry.totalNanoAiu } : {}),
-                        };
-                    }
+                    if (usageEntry.model)
+                        (run.reviewerUsage ??= {})[usageEntry.model] = cost;
                     modified = true;
                 }
             }

@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
     AgentReview, Delivery, FUSION_REVIEWER, ReviewService, ReviewSkills, SUGGESTED_REVIEWERS,
-    SettingsService, Store, buildCommentPrompt, git, parseUnifiedDiff, readSessionStopped, readSessionUsage, renderPinnedDiff, sessionEventsFile, startReviewServer,
+    SettingsService, Store, buildCommentPrompt, git, parseUnifiedDiff, readSessionActivity, readSessionStopped, readSessionUsage, renderPinnedDiff, sessionEventsFile, startReviewServer,
 } from "./modules.mjs";
 import type { SendOptions } from "../src/lib/delivery.mjs";
 import type { Review, ReviewService as ReviewServiceType } from "../src/lib/review-service.mjs";
@@ -101,6 +101,7 @@ interface FixtureOptions {
     owner?: string;
     send?: (options: SendOptions) => Promise<string>;
     sessionUsage?: (sessionId: string) => Promise<{ status: "complete" | "partial" | "unavailable"; totalNanoAiu?: number }>;
+    sessionActivity?: (sessionId: string) => Promise<number[] | undefined>;
     sessionStopped?: (sessionId: string) => Promise<boolean>;
 }
 
@@ -135,6 +136,7 @@ async function fixture(t: TestContext, options: FixtureOptions = {}) {
         send: async (o) => { sent.push(o); return options.send ? options.send(o) : `transport-${sent.length}`; },
         isSessionBusy: options.isSessionBusy,
         sessionUsage: options.sessionUsage,
+        sessionActivity: options.sessionActivity,
         sessionStopped: options.sessionStopped,
         log: (...args) => { log.push(args); },
     });
@@ -1532,8 +1534,8 @@ function rootKickoff(prompt: string | undefined) {
 }
 
 async function sessionsFixture(t: TestContext, triageMode?: string, options: FixtureOptions = {}) {
-    // Sub-session usage defaults to unavailable, and sessions to still running, so tests never read the real session-state folder.
-    const opts: FixtureOptions = { sessionUsage: async () => ({ status: "unavailable" }), sessionStopped: async () => false, ...options, owner: "main-session" };
+    // Sub-session usage and working time default to unavailable, and sessions to still running, so tests never read the real session-state folder.
+    const opts: FixtureOptions = { sessionUsage: async () => ({ status: "unavailable" }), sessionActivity: async () => undefined, sessionStopped: async () => false, ...options, owner: "main-session" };
     const f = await fixture(t, opts);
     const run = await f.agent.start("review", { ...sessionsInput, ...(triageMode ? { triageMode } : {}) }, "canvas");
     return { ...f, run, kickoff: rootKickoff(f.sent.at(-1)?.prompt), as: (session: string) => { opts.owner = session; } };
@@ -1738,6 +1740,48 @@ test("each review sub-session's AI-credit use is read from its own session log",
     assert.deepEqual(reread.sessionUsage?.["rev-a"], { role: "reviewer", model: models[0], status: "complete", totalNanoAiu: 2_000_000_000 },
         "a log that cannot be read now keeps the cost already read from it");
     assert.deepEqual(reread.reviewerUsage?.[models[0]], { status: "complete", totalNanoAiu: 2_000_000_000 });
+});
+
+test("each review sub-session's working time is read from its log, and once more for runs finished before it was recorded", async t => {
+    const activity: Record<string, number[] | undefined> = { "root-1": [1_000], "rev-a": [90_000, 5_000] };
+    const f = await sessionsFixture(t, undefined, { sessionActivity: async id => activity[id] });
+    const usage = async () => required((await f.service.getReview("review")).agentReviews?.[0]).sessionUsage;
+    f.as("root-1");
+    await f.agent.join("review", f.kickoff);
+    await f.agent.recordSession("review", { runId: f.run.runId, role: "reviewer", model: models[0], sessionId: "rev-a" });
+    await f.agent.collectSessionUsage("review");
+    assert.deepEqual((await usage())?.["rev-a"], { role: "reviewer", model: models[0], status: "unavailable", requestMs: [90_000, 5_000] });
+    assert.deepEqual((await usage())?.["root-1"]?.requestMs, [1_000]);
+    activity["rev-a"] = undefined;
+    await f.agent.collectSessionUsage("review");
+    assert.deepEqual((await usage())?.["rev-a"]?.requestMs, [90_000, 5_000], "a log that cannot be read now keeps the working time already read");
+
+    await f.store.updateReview("review", review => {
+        const run = required(review?.agentReviews?.[0]);
+        run.state = "completed";
+        run.finishedAt = "2020-01-01T00:00:00Z";
+        for (const entry of Object.values(run.sessionUsage ?? {})) delete entry.requestMs;
+        return { review: required(review), value: true };
+    });
+    activity["rev-a"] = [60_000];
+    await f.agent.collectSessionUsage("review");
+    assert.deepEqual((await usage())?.["rev-a"]?.requestMs, [60_000], "an old run recorded before working time existed is read once");
+    activity["rev-a"] = [1];
+    await f.agent.collectSessionUsage("review");
+    assert.deepEqual((await usage())?.["rev-a"]?.requestMs, [60_000], "after that, an old finished run is not read again");
+});
+
+test("session working time runs from each message to its last assistant or tool event, without idle gaps", async t => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "mr-session-activity-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const file = sessionEventsFile("session-1", root);
+    assert.equal(await readSessionActivity(file), undefined, "a missing log has no working time");
+    await mkdir(path.dirname(file), { recursive: true });
+    const event = (type: string, at: string) => `${JSON.stringify({ type, data: {}, timestamp: `2026-01-01T00:${at}Z` })}\n`;
+    await writeFile(file, event("session.start", "00:00") + event("user.message", "00:10") + event("assistant.turn_start", "00:11")
+        + event("tool.execution_complete", "01:40") + event("assistant.message", "01:30") + "not json\n" + event("hook.start", "05:00")
+        + event("user.message", "10:00") + event("assistant.message", "10:20") + event("session.shutdown", "30:00"));
+    assert.deepEqual(await readSessionActivity(file), [90_000, 20_000], "hooks, idle waits, and the shutdown at archive are not work");
 });
 
 test("session usage counts each usage record once and reports partial or missing logs", async t => {

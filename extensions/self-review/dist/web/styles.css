@@ -184,6 +184,13 @@ select {
 .agent-review-quality { border-bottom: 1px dotted var(--mr-muted); cursor: help; white-space: nowrap; }
 .agent-review-quality:focus-visible { outline: 2px solid var(--mr-accent); outline-offset: 2px; }
 .agent-review-severity { margin: 8px 0 0; color: var(--mr-muted); font-size: 0.9em; }
+.agent-review-dropped, .agent-review-setup { margin-top: 8px; }
+.agent-review-dropped > summary, .agent-review-setup > summary { cursor: pointer; color: var(--mr-muted); }
+.agent-review-dropped > ul { margin: 6px 0 0; padding-inline-start: 20px; }
+.agent-review-dropped p { margin: 4px 0; overflow-wrap: anywhere; }
+.agent-review-dropped ul ul { margin: 0 0 8px; padding-inline-start: 16px; color: var(--mr-muted); overflow-wrap: anywhere; }
+.agent-review-setup > p { margin: 6px 0 0; }
+.agent-review-setup span[title] { border-bottom: 1px dotted var(--mr-muted); cursor: help; }
 .change-context { display: flex; flex-direction: column; gap: 8px; }
 .change-context-heading, .change-context-details { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
 .change-context-heading .title { overflow-wrap: anywhere; }

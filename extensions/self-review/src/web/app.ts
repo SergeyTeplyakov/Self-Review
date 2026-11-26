@@ -164,7 +164,7 @@ type AgentReviewResult = {
     } | null;
 };
 type ReviewerUsage = { totalNanoAiu?: number; status: "complete" | "partial" | "unavailable" };
-type SessionUsage = ReviewerUsage & { role: "root" | "reviewer" | "consensus"; model?: string };
+type SessionUsage = ReviewerUsage & { role: "root" | "reviewer" | "consensus"; model?: string; requestMs?: number[] };
 type AgentReviewRun = {
     runId: string;
     triage?: { state: string; childSessionId?: string; error?: string };
@@ -524,7 +524,9 @@ function isAgentReviewRun(value: unknown): value is AgentReviewRun {
     if (value.sessions !== undefined && (!isRecord(value.sessions) || !isOptionalString(value.sessions.root) || !isOptionalString(value.sessions.consensus)
         || !isRecord(value.sessions.reviewers) || !Object.values(value.sessions.reviewers).every((id) => typeof id === "string"))) return false;
     if (value.sessionUsage !== undefined && (!isRecord(value.sessionUsage) || !Object.values(value.sessionUsage).every((usage) =>
-        isRecord(usage) && ["root", "reviewer", "consensus"].includes(String(usage.role)) && isOptionalString(usage.model) && isReviewerUsage(usage)))) return false;
+        isRecord(usage) && ["root", "reviewer", "consensus"].includes(String(usage.role)) && isOptionalString(usage.model)
+        && (usage.requestMs === undefined || (Array.isArray(usage.requestMs) && usage.requestMs.every((ms: unknown) => typeof ms === "number" && Number.isFinite(ms) && ms >= 0)))
+        && isReviewerUsage(usage)))) return false;
     if (value.launches !== undefined && (!isRecord(value.launches) || !Object.values(value.launches).every((launch) =>
         isRecord(launch) && typeof launch.startedAt === "string" && (launch.pending === undefined || typeof launch.pending === "boolean")))) return false;
     return value.results.every((result) => {
@@ -2250,18 +2252,41 @@ function durationBetween(from: string | null | undefined, to: string | null | un
     return start === null || end === null || end < start ? "" : formatDuration(end - start);
 }
 
-// Direct runs start every reviewer when the run is recorded; sub-session runs record when the root started each
-// reviewer's sub-session. Other conversation-mediated runs can wait in a queue first, so their per-model time is not known.
-function reviewerTime(run: AgentReviewRun, model: string): string {
-    const finishedAt = run.results.find((x) => x.model === model)?.finishedAt;
-    if (run.workers) return durationBetween(run.createdAt, finishedAt);
-    return run.transport === "sessions" ? durationBetween(run.launches?.[`reviewer:${model}`]?.startedAt, finishedAt) : "";
+type RowTime = { time: string; title: string };
+
+const sumOf = (values: number[]) => values.reduce((total, value) => total + value, 0);
+
+// A sub-session's time comes from its own log: how long it worked on the messages it handled, without idle waits.
+// A reviewer's first message is its review; later messages are the discussion and the vote.
+function sessionTime(run: AgentReviewRun, id: string | undefined, role: SessionUsage["role"]): RowTime | null {
+    const requests = id ? run.sessionUsage?.[id]?.requestMs : undefined;
+    if (!requests?.length) return null;
+    const soFar = isActiveAgentRun(run) ? " so far" : "";
+    if (role === "reviewer") {
+        const [review = 0, ...later] = requests;
+        const parts = [`review ${formatDuration(review)}`, ...(later.length ? [`discussion and voting ${formatDuration(sumOf(later))}`] : [])];
+        return { time: formatDuration(sumOf(requests)), title: `Working time in this reviewer's sub-session${soFar}: ${parts.join(" · ")}. Idle time is not counted.` };
+    }
+    return { time: formatDuration(sumOf(requests)), title: `Working time in the ${role} sub-session${soFar}, across ${countOf(requests.length, "message")} it handled. Idle time is not counted.` };
 }
 
-function reviewerTimeTitle(run: AgentReviewRun): string {
-    return run.transport === "sessions"
-        ? "Time from starting this reviewer's sub-session to its report. Discussion and voting are not timed per model."
-        : "Time from the run start to this model's report. Discussion and voting are not timed per model.";
+// Direct runs start every reviewer when the run is recorded. Other conversation-mediated runs can wait in a queue
+// first, so their per-model time is not known. Sub-session runs show a reviewer's time once it reports.
+function reviewerTime(run: AgentReviewRun, model: string): RowTime | null {
+    const finishedAt = run.results.find((x) => x.model === model)?.finishedAt;
+    if (run.transport === "sessions") {
+        if (!finishedAt && isActiveAgentRun(run)) return null;
+        const logged = sessionTime(run, run.sessions?.reviewers[model], "reviewer");
+        if (logged) return logged;
+        const time = durationBetween(run.launches?.[`reviewer:${model}`]?.startedAt, finishedAt);
+        return time ? { time, title: "Time from starting this reviewer's sub-session to its report. Discussion and voting are not included." } : null;
+    }
+    const time = run.workers ? durationBetween(run.createdAt, finishedAt) : "";
+    return time ? { time, title: "Time from the run start to this model's report. Discussion and voting are not timed per model." } : null;
+}
+
+function rowTimeHtml(time: RowTime | null): string {
+    return time ? `<span class="agent-activity-time" title="${esc(time.title)}">${esc(time.time)}</span>` : "";
 }
 
 function reviewerUsageHtml(run: AgentReviewRun, model: string): string {
@@ -2330,6 +2355,7 @@ function sessionRoleRowHtml(run: AgentReviewRun, role: SessionRole): string {
         + `<span class="agent-activity-icon">${CHILD_SESSION_ICON}</span>`
         + `<span class="agent-activity-label" title="${esc(`${label} sub-session`)}">${label}<span class="muted"> (sub-session)</span></span>`
         + `<span class="agent-activity-status" title="${esc(activity.detail)}">${esc(activity.status)}</span>`
+        + (isActiveAgentRun(run) ? "" : rowTimeHtml(sessionTime(run, id, role)))
         + (id ? usageHtml(run, run.sessionUsage?.[id], `${role} sub-session`, `Reported AI-credit usage for the ${role} sub-session.`) : "")
         + `</li>`;
 }
@@ -2466,7 +2492,6 @@ function agentRunSummary(run: AgentReviewRun): string {
 
 function agentActivityRowHtml(run: AgentReviewRun, model: string, details = ""): string {
     const activity = modelActivity(run, model);
-    const time = reviewerTime(run, model);
     const child = model === FUSION_MODEL || run.transport === "sessions";
     const kind = run.transport === "sessions" ? "sub-session" : "child session";
     return `<li class="agent-activity-row" data-phase="${activity.phase}" data-run="${esc(run.runId)}" data-model="${esc(model)}">`
@@ -2474,7 +2499,7 @@ function agentActivityRowHtml(run: AgentReviewRun, model: string, details = ""):
         + `<span class="agent-activity-label" title="${esc(`${model}${child ? ` (${kind})` : ""}`)}">`
         + `<span class="mono">${esc(model)}</span>${child ? `<span class="muted"> (${kind})</span>` : ""}</span>`
         + `<span class="agent-activity-status" title="${esc(activity.detail)}">${esc(activity.status)}</span>`
-        + (time ? `<span class="agent-activity-time" title="${esc(reviewerTimeTitle(run))}">${esc(time)}</span>` : "")
+        + rowTimeHtml(reviewerTime(run, model))
         + reviewerUsageHtml(run, model)
         + (details ? `<div class="agent-activity-result">${details}</div>` : "") + `</li>`;
 }
@@ -2638,6 +2663,58 @@ function agentReviewCategoriesHtml(findings: Array<ReviewThread & { agentReview:
     return parts.length ? `<span class="muted agent-review-categories">${esc(parts.join(" · "))}</span>` : "";
 }
 
+// What the consensus sub-session (or the child session, for other runs) decided to do with the published findings.
+function agentReviewDecisionsHtml(run: AgentReviewRun, findings: Array<ReviewThread & { agentReview: FindingReport }>): string {
+    if (!run.triage) return "";
+    const decider = run.transport === "sessions" ? "The consensus sub-session" : "The child session";
+    if (run.triage.state === "failed") return `<p class="err">${decider} could not decide what to fix${run.triage.error ? `: ${esc(run.triage.error)}` : "."}</p>`;
+    if (run.triage.state !== "completed") return `<p class="review-summary">${decider} is deciding what to fix.</p>`;
+    const count = (decision: FindingTriage["decision"]) => findings.filter((thread) => thread.agentReview.triage?.decision === decision).length;
+    const ask = count("ask");
+    const parts = [`${count("fix")} to fix`, `${count("skip")} skipped`, `${ask} need${ask === 1 ? "s" : ""} your input`];
+    const undecided = findings.filter((thread) => !thread.agentReview.triage).length;
+    if (undecided) parts.push(`${undecided} undecided`);
+    return `<p class="review-summary agent-review-decisions" title="${esc(`${decider} decided whether to fix, skip, or ask you about each published finding. Your usefulness votes are recorded separately.`)}">Decisions: ${esc(parts.join(" · "))}</p>`;
+}
+
+const VOTE_LABELS: Record<ConsensusVote["decision"], string> = { agree: "confirmed", disagree: "rejected", uncertain: "unsure" };
+
+function candidateSummary(candidate: unknown): { location: string; text: string } {
+    if (!isRecord(candidate)) return { location: "", text: "The reviewer's report for this issue was not saved." };
+    const anchor = isRecord(candidate.anchor) ? candidate.anchor : null;
+    const location = anchor && typeof anchor.path === "string" ? `${anchor.path}${typeof anchor.startLine === "number" ? `:${anchor.startLine}` : ""}` : "";
+    const first = Array.isArray(candidate.messages) && isRecord(candidate.messages[0]) && typeof candidate.messages[0].body === "string" ? candidate.messages[0].body : "";
+    const paragraph = first.trim().split(/\n\s*\n/, 1)[0] ?? "";
+    return { location, text: paragraph.length > 400 ? `${paragraph.slice(0, 399)}…` : paragraph || "No description was saved." };
+}
+
+// Possible issues that some reviewer did not confirm are not published; each shows what was reported and every vote.
+function agentReviewDroppedHtml(run: AgentReviewRun): string {
+    const dropped = (run.consensus ?? []).filter((group) => group.kind === "finding" && group.votes.some((vote) => vote.decision !== "agree"));
+    if (!dropped.length) return "";
+    const items = dropped.map((group) => {
+        const source = group.sources[0];
+        const { location, text } = candidateSummary(source && run.results.find((result) => result.model === source.model)?.candidates?.[source.index]);
+        const reporters = [...new Set(group.sources.map((entry) => entry.model))].join(", ");
+        return `<li><p>${location ? `<span class="mono">${esc(location)}</span> ` : ""}${esc(text)} <span class="muted">Reported by ${esc(reporters)}.</span></p>`
+            + `<ul>${group.votes.map((vote) => `<li><span class="mono">${esc(vote.model)}</span>: ${esc(VOTE_LABELS[vote.decision])} — ${esc(vote.rationale)}</li>`).join("")}</ul></li>`;
+    });
+    const label = dropped.length === 1 ? "1 possible issue was dropped: the reviewers didn't all confirm it"
+        : `${dropped.length} possible issues were dropped: the reviewers didn't all confirm them`;
+    return `<details class="agent-review-dropped" data-history-key="${esc(`agent-dropped:${run.runId}`)}"><summary>${esc(label)}</summary><ul>${items.join("")}</ul></details>`;
+}
+
+// What the reviewers were asked to do: focus, the goal or guidance they were given, and the review skills supplied.
+function agentReviewSetupHtml(run: AgentReviewRun): string {
+    const focus = run.focus === "both" ? "Bugs + simplifications" : run.focus === "simplify" ? "Simplifications" : "Bugs";
+    const skills = (run.skills ?? []).map((skill) => `<span title="${esc(skill.release ? `Bundled release ${skill.release}` : "Bundled with Self-Review")}">${esc(skill.name)}</span>`).join(", ");
+    return `<details class="agent-review-setup" data-history-key="${esc(`agent-setup:${run.runId}`)}"><summary>Review setup · ${esc(focus)}</summary>`
+        + (run.intent ? `<p class="review-summary">Goal and guidance given to reviewers: ${esc(run.intent)}</p>` : "")
+        + (skills ? `<p class="review-summary">Review skills: ${skills}</p>` : "")
+        + (!run.intent && !skills ? `<p class="muted">No goal, guidance, or review skills were supplied.</p>` : "")
+        + `</details>`;
+}
+
 function agentReviewSeverityHtml(findings: Array<ReviewThread & { agentReview: FindingReport }>): string {
     const dispositions: Array<[ThreadStatus, string]> = [
         ["active", "open"], ["resolved", "resolved"], ["wontfix", "won't fix"], ["closed", "closed"],
@@ -2672,16 +2749,12 @@ function agentReviewsHtml(): string {
         const open = openCounts.get(r.runId);
         const revision = older && open ? `Reviewed ${r.revisionId} · ${countOf(open, "open comment")} (older diff)`
             : `${r.revisionId}${older ? " (older diff)" : ""}`;
-        const focus = r.focus === "both" ? "Bugs + simplifications" : r.focus === "simplify" ? "Simplifications" : "Bugs";
         return `<div class="card agent-review-run">`
         + `<strong>${esc(agentReviewStatus(r))}</strong> <span class="pill">${countOf(findings.length, "finding")}</span> ${agentReviewCategoriesHtml(findings)} ${agentReviewQualityHtml(r, findings)} <span class="muted">${esc(revision)}${runTookHtml(r)}${reviewCostHtml(r)}</span>`
-        + (r.triage ? `<p class="review-summary">${r.transport === "sessions" ? "Consensus triage" : "Child discussion"}: ${esc(r.triage.state)}${r.triage.error ? ` · ${esc(r.triage.error)}` : ""}</p>` : "")
+        + agentReviewDecisionsHtml(r, findings)
         + agentReviewSeverityHtml(findings)
-        + `<p class="review-summary">Review focus: ${esc(focus)}</p>`
-        + (r.consensus?.some((group) => group.votes.some((vote) => vote.decision !== "agree"))
-            ? `<p class="muted">${r.consensus.filter((group) => group.votes.some((vote) => vote.decision !== "agree")).length} candidates did not reach unanimous agreement and were not published.</p>` : "")
-        + (r.intent ? `<p class="review-summary">Goal / spec / guidance: ${esc(r.intent)}</p>` : "")
-        + (r.skills?.length ? `<p class="review-summary">Bundled skills supplied: ${esc(r.skills.map((skill) => skill.release ? `${skill.name} (${skill.release})` : skill.name).join(", "))}. See actual use and limits in each result.</p>` : "")
+        + agentReviewDroppedHtml(r)
+        + agentReviewSetupHtml(r)
         + (r.error ? `<p class="err">${esc(r.error)}</p>` : "")
         + `<ul class="agent-activity-list">${agentRunRowsHtml(r, (model) => {
             const result = r.results.find((x) => x.model === model);
