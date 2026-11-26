@@ -281,6 +281,10 @@ Then start a new session. On first start, existing reviews and settings are copi
 
 ## Hacking on it
 
+[`docs/architecture.md`](docs/architecture.md) describes the layers: the shared
+domain model for stored reviews, the provider's domain logic, view models, and
+rendering, and how to keep UX and business-logic changes apart.
+
 ### Completion-time review
 
 The extension carries its own completion guidance using the SDK's documented

@@ -22,6 +22,13 @@ runtime compatibility; TypeScript execution must not require newer Node-only
 type-stripping support. Commit generated `extensions/self-review/dist/` alongside
 its sources.
 
+# Architecture
+
+Before changing stored review data, provider behavior, or what the canvas
+shows, read [docs/architecture.md](../docs/architecture.md): one shared domain
+model types `review.json`, each screen renders from a view model, and UX and
+business-logic changes land in separate commits.
+
 # Documentation
 
 Every major feature must update `README.md` in the same change: describe what the
