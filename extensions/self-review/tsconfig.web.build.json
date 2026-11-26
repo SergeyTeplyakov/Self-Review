@@ -7,6 +7,7 @@
   },
   "include": [
     "types/contracts.d.ts",
+    "types/review.d.ts",
     "src/web/**/*.ts",
     "src/web/**/*.mts"
   ]

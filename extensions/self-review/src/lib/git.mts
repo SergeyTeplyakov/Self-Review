@@ -9,6 +9,7 @@ import path from "node:path";
 import { mergeTypeChanges, parseDiffPatches, synthesizeAddedFile } from "./diff.mjs";
 import type { DiffFile } from "./diff.mjs";
 import type { DeliveredSeparation, ReviewScope } from "../../types/contracts.js";
+import type { GitUpstream } from "../../types/review.js";
 import { DIFF_IMAGE_SNIFF_BYTES, diffImageType, imagePath, MAX_IMAGE_BYTES } from "./image-format.mjs";
 
 export interface CaptureOptions {
@@ -34,7 +35,7 @@ export interface Snapshot {
     baseCommit: string;
     headCommit: string;
     branch: string;
-    upstream: { name: string; ahead: number | null; behind: number | null } | null;
+    upstream: GitUpstream | null;
     uncommittedFiles: string[];
     fingerprint: string;
     files: DiffFile[];

@@ -161,7 +161,7 @@ test("every comment kind and follow-up carries the guideline-learning contract i
     const review = reviewFixture();
     const prior = messageFixture({ messageId: "m-prior", author: "agent", body: "Earlier answer", outcome: "answered" });
     const message = messageFixture({ body: "Use init and required properties." });
-    for (const kind of ["overview", "file", "change", "line"]) {
+    for (const kind of ["overview", "file", "change", "line"] as const) {
         for (const isReply of [false, true]) {
             const thread = threadFixture({
                 kind,

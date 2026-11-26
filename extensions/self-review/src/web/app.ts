@@ -2,12 +2,12 @@
 // per-instance loopback server with the token from the URL.
 import { createSettingsApi } from "./settings-api.mjs";
 import { REVIEW_COMMANDS, reviewCommandSuggestions } from "./review-commands.mjs";
-import type { DeliveredSeparation, FindingTriage, InstructionMapping, PullRequestInfo, PullRequestStatus, ReviewCompletion, TriageMode } from "../../types/contracts.js";
+import type { FindingTriage, InstructionMapping, PullRequestInfo, PullRequestStatus, ReviewCompletion, ReviewScope, TriageMode } from "../../types/contracts.js";
+import type {
+    AgentReviewResult, AgentReviewRun, ConsensusVote, DiffSide, FindingEvidence, FindingMetadata, Lesson, Review, ReviewAnchor, ReviewGit,
+    ReviewLocation, ReviewMessage, ReviewRevision, ReviewThread, ReviewerUsage, SessionUsage, ThreadKind, ThreadStatus,
+} from "../../types/review.js";
 
-type Scope = "all" | "pending";
-type DiffSide = "old" | "new";
-type ThreadKind = "overview" | "file" | "change" | "line";
-type ThreadStatus = "active" | "resolved" | "wontfix" | "closed";
 type View =
     | { type: "overview" | "lessons" | "agent-comments" | "history" }
     | { type: "file" | "folder"; path: string };
@@ -56,162 +56,6 @@ type ImageEntry =
     | { status: "ready"; url: string; width: number; height: number; size: number };
 type ImageMode = "2-up" | "swipe" | "onion";
 type ImageView = { mode: ImageMode; split: number; opacity: number };
-type ThreadLocation = {
-    path: string;
-    side?: DiffSide;
-    startLine?: number;
-    endLine?: number;
-    state?: string;
-};
-type ThreadAnchor = ThreadLocation & {
-    revisionId: string;
-    selectedLines?: string[];
-};
-type MessageDelivery = {
-    state: "draft" | "saving" | "queued" | "processing" | "replied" | "no-reply" | "failed";
-    parallel?: boolean;
-    parallelPhase?: "analyzing" | "ready" | "applying";
-    queuedAt?: string | null;
-    error?: string | null;
-};
-type ReviewMessage = {
-    reviewIntent?: "approve" | "auto-approve";
-    imageIds?: string[];
-    messageId: string;
-    author: "user" | "agent";
-    body: string;
-    createdAt: string;
-    delivery?: MessageDelivery | null;
-    outcome?: string | null;
-    verification?: string | null;
-    lessonIds?: string[];
-    clientRequestId?: string;
-};
-type FindingEvidence = { source?: string; baseline?: string; validation?: string };
-type FindingContribution = {
-    model: string; body: string; evidence: FindingEvidence;
-    kind?: string; category?: string; assessment?: string; severity?: string; anchor?: ThreadAnchor | null;
-};
-type ConsensusVote = { model: string; decision: "agree" | "disagree" | "uncertain"; severity?: string; discussion: string; rationale: string };
-type FindingReport = {
-    model: string;
-    category: string;
-    assessment: string;
-    severity: string;
-    evidence?: FindingEvidence;
-    revisionId: string;
-    usefulness?: "useful" | "not-useful";
-    triage?: FindingTriage;
-    approvalMessageId?: string | null;
-    runId: string;
-    contributions?: FindingContribution[];
-    votes?: ConsensusVote[];
-};
-type ReviewThread = {
-    threadId: string;
-    kind: ThreadKind;
-    status: ThreadStatus;
-    location?: ThreadLocation | null;
-    anchor?: ThreadAnchor | null;
-    messages: ReviewMessage[];
-    agentReview?: FindingReport | null;
-    followUpOf?: string;
-};
-type Lesson = {
-    lessonId: string;
-    sourceMessageId?: string;
-    scope: string;
-    status?: string;
-    rule: string;
-    reviewedPath?: string;
-    destination?: { kind: "general" | "language"; language?: string; applyTo?: string; pathPrefix?: string; instructionRoot?: string };
-    savedTo?: string | null;
-    saveError?: string;
-    threadId: string;
-    createdAt: string;
-};
-type Revision = {
-    revisionId: string;
-    createdAt: string;
-    files: number;
-    additions: number;
-    deletions: number;
-};
-type GitStatus = {
-    headCommit?: string | null;
-    baseCommit?: string | null;
-    upstream?: { ahead: number | null; behind: number | null; name: string } | null;
-    branch?: string | null;
-    uncommittedFiles?: number;
-    delivered?: { pullRequestNumber: number; separation: DeliveredSeparation } | null;
-};
-type AgentReviewResult = {
-    model: string;
-    threadIds: string[];
-    state?: string | null;
-    finishedAt?: string | null;
-    error?: string | null;
-    summary?: string | null;
-    candidates?: unknown[];
-    ponytail?: {
-        status: string;
-        summary: string;
-        benefits: Array<{
-            proposal: string;
-            benefit: string;
-            evidence: { source: string; baseline: string; validation: string };
-        }>;
-    } | null;
-};
-type ReviewerUsage = { totalNanoAiu?: number; status: "complete" | "partial" | "unavailable" };
-type SessionUsage = ReviewerUsage & { role: "root" | "reviewer" | "consensus"; model?: string; requestMs?: number[] };
-type AgentReviewRun = {
-    runId: string;
-    triage?: { state: string; childSessionId?: string; error?: string };
-    workers?: Record<string, string>;
-    reviewerUsage?: Record<string, ReviewerUsage>;
-    transport?: "sessions" | "background";
-    keepSessions?: boolean;
-    sessions?: { root?: string; reviewers: Record<string, string>; consensus?: string };
-    sessionUsage?: Record<string, SessionUsage>;
-    // When the root started each sub-session launch, keyed "reviewer:<model>" or "consensus".
-    launches?: Record<string, { startedAt: string; pending?: boolean }>;
-    transportState?: string;
-    state: string;
-    focus: string;
-    revisionId: string;
-    // Optional because runs stored by older builds may omit them.
-    createdAt?: string | null;
-    finishedAt?: string | null;
-    models: string[];
-    results: AgentReviewResult[];
-    protocol?: "consensus-v1";
-    consensus?: Array<{
-        kind: "finding" | "ponytail";
-        sources: Array<{ model: string; index: number }>;
-        votes: ConsensusVote[];
-    }>;
-    intent?: string | null;
-    skills?: Array<{ name: string; release?: string | null }>;
-    error?: string | null;
-};
-type Review = {
-    reviewId: string;
-    title: string;
-    repoRoot: string;
-    base: string | null;
-    branch?: string | null;
-    scope?: Scope;
-    currentRevisionId: string | null;
-    revisions: Revision[];
-    threads: ReviewThread[];
-    lessons: Lesson[];
-    git?: GitStatus | null;
-    description?: { version: number; revisionId: string | null; body: string } | null;
-    deliveryMode?: "immediate" | "batch" | null;
-    agentReviews?: AgentReviewRun[];
-    completions?: ReviewCompletion[];
-};
 type PullRequest = PullRequestInfo;
 type HistoryDiff = { status: "loading" } | { status: "ready"; snapshot: Snapshot } | { status: "failed"; error: string };
 type ExtensionVersion = { version: string; buildId: string; builtAt?: string };
@@ -414,14 +258,14 @@ function isDiffFile(value: unknown): value is DiffFile {
         && (value.full === undefined || typeof value.full === "boolean");
 }
 
-function isRevision(value: unknown): value is Revision {
+function isRevision(value: unknown): value is ReviewRevision {
     return isRecord(value)
         && typeof value.revisionId === "string" && typeof value.createdAt === "string"
         && typeof value.files === "number" && typeof value.additions === "number"
         && typeof value.deletions === "number";
 }
 
-function isLocation(value: unknown): value is ThreadLocation {
+function isLocation(value: unknown): value is ReviewLocation {
     return isRecord(value) && typeof value.path === "string"
         && (value.side === undefined || value.side === "old" || value.side === "new")
         && (value.startLine === undefined || typeof value.startLine === "number")
@@ -429,7 +273,7 @@ function isLocation(value: unknown): value is ThreadLocation {
         && (value.state === undefined || typeof value.state === "string");
 }
 
-function isAnchor(value: unknown): value is ThreadAnchor {
+function isAnchor(value: unknown): value is ReviewAnchor {
     return isRecord(value) && typeof value.revisionId === "string"
         && (value.selectedLines === undefined || isStringArray(value.selectedLines))
         && isLocation(value);
@@ -450,7 +294,7 @@ function isMessage(value: unknown): value is ReviewMessage {
         && isOptionalString(value.delivery.queuedAt) && isOptionalString(value.delivery.error);
 }
 
-function isFinding(value: unknown): value is FindingReport {
+function isFinding(value: unknown): value is FindingMetadata {
     if (!isRecord(value) || typeof value.model !== "string" || typeof value.category !== "string"
         || typeof value.assessment !== "string" || typeof value.severity !== "string"
         || typeof value.revisionId !== "string" || typeof value.runId !== "string"
@@ -545,7 +389,7 @@ function isAgentReviewRun(value: unknown): value is AgentReviewRun {
     });
 }
 
-function isGitStatus(value: unknown): value is GitStatus {
+function isGitStatus(value: unknown): value is ReviewGit {
     if (!isRecord(value) || !isOptionalString(value.headCommit) || !isOptionalString(value.baseCommit)
         || !isOptionalString(value.branch) || (value.uncommittedFiles !== undefined && typeof value.uncommittedFiles !== "number")) return false;
     if (value.delivered !== undefined && value.delivered !== null && (!isRecord(value.delivered)
@@ -786,7 +630,7 @@ const LESSON_STATUSES: Record<"proposed" | "saved" | "declined", string> = {
     declined: "Declined; not saved.",
 };
 const scopeOf = (review: Review | null) => (review?.scope === "pending" ? "pending" : "all");
-const scopeLabel = (scope: Scope) => (scope === "pending" ? "pending changes" : "all changes");
+const scopeLabel = (scope: ReviewScope) => (scope === "pending" ? "pending changes" : "all changes");
 const autoSaveLearnedRules = () => state.settings?.autoSaveLearnedRules === true;
 const autoSaveLabel = () => `Auto-save learned rules: ${autoSaveLearnedRules() ? "On" : "Off"}`;
 const deliveryRepoMode = (): DeliveryMode => {
@@ -1652,13 +1496,13 @@ function isPlaced(thread: ReviewThread): boolean {
     return placeThread(thread, fileOf(thread.location?.path)) !== null;
 }
 
-function lineLabel(loc: Partial<ThreadLocation> | null | undefined): string {
+function lineLabel(loc: Partial<ReviewLocation> | null | undefined): string {
     if (!loc || loc.startLine == null) return "";
     return loc.startLine === loc.endLine ? `L${loc.startLine}` : `L${loc.startLine}–${loc.endLine}`;
 }
 
 function locLabel(thread: ReviewThread): string {
-    const loc: Partial<ThreadLocation> = thread.location ?? thread.anchor ?? {};
+    const loc: Partial<ReviewLocation> = thread.location ?? thread.anchor ?? {};
     if (thread.kind === "overview") return "Overall";
     if (thread.kind === "file") return loc.path ?? "";
     return `${loc.path ?? ""} ${lineLabel(loc)}${loc.side === "old" ? " (old)" : ""}`;
@@ -1710,8 +1554,8 @@ function render() {
     }
 }
 
-function scopeToggleHtml(scope: Scope): string {
-    const button = (value: Scope, label: string, title: string) => `<button type="button" data-action="scope" data-scope="${value}" aria-pressed="${scope === value}" title="${esc(title)}"${state.switching ? " disabled" : ""}>${label}</button>`;
+function scopeToggleHtml(scope: ReviewScope): string {
+    const button = (value: ReviewScope, label: string, title: string) => `<button type="button" data-action="scope" data-scope="${value}" aria-pressed="${scope === value}" title="${esc(title)}"${state.switching ? " disabled" : ""}>${label}</button>`;
     return `<span class="seg" role="group" aria-label="Review scope">`
         + button("all", "All changes", "Everything on this branch since it diverged from the base, plus uncommitted work")
         + button("pending", "Pending changes", "Only uncommitted work: staged, unstaged and untracked files compared with HEAD")
@@ -1739,7 +1583,7 @@ const mergedTitle = (pr: PullRequest) =>
     `Pull request #${pr.number} merged${pr.mergedAt ? ` ${new Date(pr.mergedAt).toLocaleString()}` : ""}. Open it in the browser.`;
 
 // A failed lookup keeps the last known pull request but never reports a completion it did not observe.
-function pullRequestPills(r: Review, scope: Scope): { heading: string; localWork: string | null } {
+function pullRequestPills(r: Review, scope: ReviewScope): { heading: string; localWork: string | null } {
     const completion = r.completions?.at(-1)?.pullRequest ?? null;
     const pr = state.pullRequest;
     const status = state.pullRequestStatus;
@@ -1793,7 +1637,7 @@ function renderTop() {
     const focusedSettingsAction = activeInSettingsMenu && active instanceof HTMLElement ? active.dataset.action : undefined;
     const toggleFocused = active instanceof HTMLElement && top.contains(active) && active.dataset.action === "agent-activity-toggle";
     const rev = r.revisions.find((x) => x.revisionId === r.currentRevisionId);
-    const git = r.git ?? {};
+    const git: Partial<ReviewGit> = r.git ?? {};
     const scope = scopeOf(r);
     const deliveries = r.threads.flatMap(t => t.messages.map(m => m.delivery));
     const queued = deliveries.filter(d => d?.state === "queued").length;
@@ -2186,8 +2030,8 @@ async function runAgentReview(): Promise<void> {
     }
 }
 
-function agentComments(): Array<ReviewThread & { agentReview: FindingReport }> {
-    return state.review?.threads.filter((thread): thread is ReviewThread & { agentReview: FindingReport } => Boolean(thread.agentReview)) ?? [];
+function agentComments(): Array<ReviewThread & { agentReview: FindingMetadata }> {
+    return state.review?.threads.filter((thread): thread is ReviewThread & { agentReview: FindingMetadata } => Boolean(thread.agentReview)) ?? [];
 }
 
 function agentCommentsView(): string {
@@ -2627,7 +2471,7 @@ function agentReviewStatus(run: AgentReviewRun): string {
 }
 
 // Each finding counts once; a human vote takes precedence over the child's recommendation.
-function agentReviewQualityHtml(run: AgentReviewRun, findings: Array<ReviewThread & { agentReview: FindingReport }>): string {
+function agentReviewQualityHtml(run: AgentReviewRun, findings: Array<ReviewThread & { agentReview: FindingMetadata }>): string {
     if (run.state !== "completed") return "";
     const ratings = findings.map(({ agentReview: f }) => f.usefulness ?? (f.triage?.decision === "fix" ? "useful" : f.triage?.decision === "skip" ? "not-useful" : undefined));
     const useful = ratings.filter(r => r === "useful").length;
@@ -2654,7 +2498,7 @@ function agentReviewQualityHtml(run: AgentReviewRun, findings: Array<ReviewThrea
     return `<span class="agent-review-quality" tabindex="0" title="${esc(details.join(" · "))}">Quality: ${esc(label)}</span>`;
 }
 
-function agentReviewCategoriesHtml(findings: Array<ReviewThread & { agentReview: FindingReport }>): string {
+function agentReviewCategoriesHtml(findings: Array<ReviewThread & { agentReview: FindingMetadata }>): string {
     const counts = new Map<string, number>();
     for (const { agentReview } of findings) counts.set(agentReview.category, (counts.get(agentReview.category) ?? 0) + 1);
     const rank = (category: string) => { const index = Object.keys(FINDING_CATEGORIES).indexOf(category); return index < 0 ? Infinity : index; };
@@ -2664,7 +2508,7 @@ function agentReviewCategoriesHtml(findings: Array<ReviewThread & { agentReview:
 }
 
 // What the consensus sub-session (or the child session, for other runs) decided to do with the published findings.
-function agentReviewDecisionsHtml(run: AgentReviewRun, findings: Array<ReviewThread & { agentReview: FindingReport }>): string {
+function agentReviewDecisionsHtml(run: AgentReviewRun, findings: Array<ReviewThread & { agentReview: FindingMetadata }>): string {
     if (!run.triage) return "";
     const decider = run.transport === "sessions" ? "The consensus sub-session" : "The child session";
     if (run.triage.state === "failed") return `<p class="err">${decider} could not decide what to fix${run.triage.error ? `: ${esc(run.triage.error)}` : "."}</p>`;
@@ -2715,7 +2559,7 @@ function agentReviewSetupHtml(run: AgentReviewRun): string {
         + `</details>`;
 }
 
-function agentReviewSeverityHtml(findings: Array<ReviewThread & { agentReview: FindingReport }>): string {
+function agentReviewSeverityHtml(findings: Array<ReviewThread & { agentReview: FindingMetadata }>): string {
     const dispositions: Array<[ThreadStatus, string]> = [
         ["active", "open"], ["resolved", "resolved"], ["wontfix", "won't fix"], ["closed", "closed"],
     ];
@@ -2882,7 +2726,7 @@ function trapTab(e: KeyboardEvent): void {
     }
 }
 
-async function switchScope(scope: Scope): Promise<void> {
+async function switchScope(scope: ReviewScope): Promise<void> {
     if (state.switching || scope === scopeOf(state.review)) return;
     state.switching = true;
     renderTop();
@@ -3424,7 +3268,7 @@ function messageHtml(m: ReviewMessage): string {
         + `</div>`;
 }
 
-function findingApprovalIssue(finding: FindingReport): string {
+function findingApprovalIssue(finding: FindingMetadata): string {
     if (finding.assessment !== "confirmed") return "Only confirmed findings can be approved; discuss the assessment or run a fresh review.";
     if (!Object.hasOwn(FINDING_SEVERITIES, finding.severity) || finding.severity === "fyi") return "This finding is not an actionable suggestion; use Discuss.";
     const fields: Array<keyof FindingEvidence> = ["source", "baseline", "validation"];
@@ -3450,7 +3294,7 @@ function findingApprovalIssue(finding: FindingReport): string {
     return "";
 }
 
-function findingEvidenceHtml(finding: FindingReport | null | undefined): string {
+function findingEvidenceHtml(finding: FindingMetadata | null | undefined): string {
     if (!finding) return "";
     return `<details class="finding-evidence"><summary>Evidence and verification</summary><dl>`
         + ([["source", "Source / requirement"], ["baseline", "Baseline comparison"], ["validation", "Validation / limits"]] as const).map(([key, label]) =>
@@ -3486,7 +3330,7 @@ function outsideDraftRepliesHtml(): string {
 }
 
 function threadHtml(t: ReviewThread, { showLocation = false }: { showLocation?: boolean } = {}): string {
-    const loc: Partial<ThreadLocation> = t.location ?? {};
+    const loc: Partial<ReviewLocation> = t.location ?? {};
     const outdated = loc.state === "outdated";
     const collapsed = threadCollapsed(t);
     const pending = t.messages.filter((m) => m.delivery && m.delivery.state !== "replied");

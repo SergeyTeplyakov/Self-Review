@@ -20,15 +20,8 @@ export interface BundledSkillManifestEntry {
 }
 
 // What a run records: provenance of the bundled snapshot, never its content.
-export interface RunSkill {
-    name: string;
-    role: "review" | "ponytail";
-    bundled: true;
-    release: string;
-    releaseCommit: string;
-    fileCommit: string;
-    sha256: string;
-}
+import type { RunSkill } from "../../types/review.js";
+export type { RunSkill };
 
 export interface RunSkillWithContent extends RunSkill {
     content: string;

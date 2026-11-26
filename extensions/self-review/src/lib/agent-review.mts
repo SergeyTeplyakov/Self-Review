@@ -9,73 +9,24 @@ import { rowPrefix, selectedLines } from "./diff.mjs";
 import { SESSION_ID, readSessionActivity, readSessionStopped, readSessionUsage, sessionEventsFile } from "./session-usage.mjs";
 import { reviewOptions, REVIEW_FOCUSES, FUSION_REVIEWER, SUGGESTED_REVIEWERS, isRecord } from "../web/contracts.mjs";
 export { reviewOptions, REVIEW_FOCUSES, FUSION_REVIEWER, SUGGESTED_REVIEWERS } from "../web/contracts.mjs";
-import type { ReviewService, Review, ReviewAnchor, ReviewThread, ReviewMessage } from "./review-service.mjs";
+import type { ReviewService, Review, ReviewThread, ReviewMessage } from "./review-service.mjs";
 import type { Store } from "./store.mjs";
 import type { SettingsService } from "./settings.mjs";
-import type { ReviewSkills, RunSkill, RunSkillWithContent } from "./review-skills.mjs";
+import type { ReviewSkills, RunSkillWithContent } from "./review-skills.mjs";
 import type { AgentReviewOptions, AgentReviewDefaults, FindingTriage, Log } from "../../types/contracts.js";
 import type { DiffFile, DiffSide } from "./diff.mjs";
 import type { SendOptions } from "./delivery.mjs";
 import { ReviewTaskRunner, type ReviewerTasks } from "./reviewer-tasks.mjs";
 
-export interface FindingEvidence { source: string; baseline: string; validation: string }
-export interface ConsensusVote {
-    model: string;
-    decision: "agree" | "disagree" | "uncertain";
-    // The reviewer's final severity for a finding group; absent for Ponytail groups and runs that predate severity votes.
-    severity?: string;
-    discussion: string;
-    rationale: string;
-}
-export interface ConsensusGroup {
-    kind: "finding" | "ponytail";
-    sources: { model: string; index: number }[];
-    votes: ConsensusVote[];
-    // The consensus session's fix/skip/ask decision for an agreed finding group (sub-session runs).
-    triage?: FindingTriage;
-}
-export interface ReviewerUsage {
-    totalNanoAiu?: number;
-    status: "complete" | "partial" | "unavailable";
-}
-export type ReviewSessionRole = "root" | "reviewer" | "consensus";
-export interface SessionUsage extends ReviewerUsage {
-    role: ReviewSessionRole;
-    model?: string;
-    // Working milliseconds per message the sub-session handled, from its log. A reviewer's first message is its
-    // review; later ones are discussion and voting. Absent when the log could not be read.
-    requestMs?: number[];
-}
-export interface ReviewSessions {
-    root?: string;
-    reviewers: Record<string, string>;
-    consensus?: string;
-}
+import type {
+    AgentReviewResult, AgentReviewRun, ConsensusGroup, ConsensusVote, FindingContribution, FindingEvidence, FindingMetadata,
+    PonytailBenefit, PonytailResult, ReviewLaunch, ReviewSessionRole, ReviewSessions, ReviewerUsage, SessionUsage,
+} from "../../types/review.js";
+export type {
+    AgentReviewResult, AgentReviewRun, ConsensusGroup, ConsensusVote, FindingContribution, FindingEvidence, FindingMetadata,
+    PonytailBenefit, PonytailResult, ReviewLaunch, ReviewSessionRole, ReviewSessions, ReviewerUsage, SessionUsage,
+};
 type UsageEvent = SessionEventPayload<"assistant.usage">;
-export interface FindingContribution {
-    model: string;
-    body: string;
-    evidence: FindingEvidence;
-    kind?: string;
-    category?: string;
-    assessment?: string;
-    severity?: string;
-    anchor?: ReviewAnchor | null;
-}
-export interface FindingMetadata {
-    runId: string;
-    model: string;
-    category: string;
-    revisionId: string;
-    assessment: string;
-    severity: string;
-    evidence: FindingEvidence;
-    usefulness?: "useful" | "not-useful";
-    triage?: FindingTriage;
-    approvalMessageId?: string;
-    contributions?: FindingContribution[];
-    votes?: ConsensusVote[];
-}
 export interface FindingInput {
     kind: string;
     path?: string;
@@ -88,61 +39,6 @@ export interface FindingInput {
     body: string;
     evidence: unknown;
 }
-export interface PonytailBenefit {
-    proposal: string;
-    benefit: string;
-    evidence: FindingEvidence;
-}
-export interface PonytailResult {
-    status: string;
-    summary: string;
-    benefits: PonytailBenefit[];
-}
-export interface AgentReviewResult {
-    model: string;
-    digest: string;
-    state: "failed" | "completed";
-    error?: string;
-    summary?: string;
-    ponytail?: PonytailResult;
-    threadIds: string[];
-    candidates?: ReviewThread[];
-    finishedAt: string;
-}
-export interface AgentReviewRun extends AgentReviewOptions {
-    runId: string;
-    skills?: RunSkill[];
-    revisionId: string;
-    owner: string;
-    state: "sending" | "queued" | "running" | "stopping" | "stopped" | "failed" | "partial" | "completed" | "closed";
-    createdAt: string;
-    results: AgentReviewResult[];
-    claimPid: number;
-    // Present only for provider-dispatched runs. Names map to acknowledged host task IDs.
-    workers?: Record<string, string>;
-    reviewerUsage?: Record<string, ReviewerUsage>;
-    finishedAt?: string;
-    transportState?: "sending" | "queued" | "consumed" | "failed" | "withdrawn";
-    stopRequestedAt?: string;
-    stopAcknowledgedAt?: string;
-    error?: string;
-    transportId?: string;
-    ponytailThreadId?: string;
-    protocol?: "consensus-v1";
-    consensusDigest?: string;
-    consensus?: ConsensusGroup[];
-    discussion?: { model: string; response: string }[];
-    triage?: { state: "requested" | "discussing" | "completed" | "failed"; childSessionId?: string; error?: string };
-    instanceId?: string;
-    // Sub-session runs: the hash of the root's one-time join grant, the sessions that joined, and their AI-credit usage by session ID.
-    grantHash?: string;
-    sessions?: ReviewSessions;
-    sessionUsage?: Record<string, SessionUsage>;
-    // Sub-session runs: when the root began each launch, keyed by launchKey(). A pending launch may have created
-    // a session that is not recorded yet, so Stop cannot be confirmed until it is recorded or reported as not created.
-    launches?: Record<string, ReviewLaunch>;
-}
-export interface ReviewLaunch { startedAt: string; pending?: boolean }
 export interface StartReviewInput {
     revisionId?: unknown;
     useDefaults?: unknown;

@@ -19,6 +19,8 @@ export { ReviewError } from "../web/contracts.mjs";
 const errorMessage = (error) => String(error && typeof error === "object" && "message" in error ? error.message ?? error : error);
 export const THREAD_KINDS = ["overview", "file", "change", "line"];
 export const THREAD_STATUSES = ["active", "resolved", "wontfix", "closed"];
+const isThreadKind = (value) => THREAD_KINDS.includes(value);
+const isThreadStatus = (value) => THREAD_STATUSES.includes(value);
 export const OUTCOMES = ["answered", "changed", "blocked", "disagreed", "needs-input"];
 export const LESSON_STATUSES = ["proposed", "declined"];
 const RULE_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f\u2028\u2029]/;
@@ -870,7 +872,7 @@ export class ReviewService extends EventEmitter {
         if (isRetiredCommitReview(review))
             throw retiredCommitError(review);
         const kind = input.kind ?? "line";
-        if (!THREAD_KINDS.includes(kind))
+        if (!isThreadKind(kind))
             throw invalid(`kind must be one of ${THREAD_KINDS.join(", ")}.`);
         const author = input.author === "agent" ? "agent" : "user";
         const imageIds = author === "user" ? await commentImageIds(this.store, review.reviewId, input.imageIds) : [];
@@ -1209,7 +1211,7 @@ export class ReviewService extends EventEmitter {
         return previewRepositoryRuleDestination(review.repoRoot, selection.mapping, reviewedPath, ruleDestination);
     }
     async setThreadStatus(reviewId, threadId, status) {
-        if (typeof status !== "string" || !THREAD_STATUSES.includes(status))
+        if (!isThreadStatus(status))
             throw invalid(`status must be one of ${THREAD_STATUSES.join(", ")}.`);
         const thread = await this.store.updateReview(reviewId, (review) => {
             if (!review)

@@ -4,13 +4,8 @@ import type { InstructionMapping } from "../../types/contracts.js";
 import { ReviewError } from "../web/contracts.mjs";
 import { pathKey } from "./settings.mjs";
 
-export interface RuleDestination {
-    kind: "general" | "language";
-    language?: string;
-    applyTo?: string;
-    pathPrefix?: string;
-    instructionRoot?: string;
-}
+import type { RuleDestination } from "../../types/review.js";
+export type { RuleDestination };
 
 const LANGUAGE_BY_EXTENSION: Record<string, string> = {
     cs: "csharp", js: "javascript", jsx: "javascript", mjs: "javascript", cjs: "javascript",
