@@ -2,6 +2,8 @@
 // per-instance loopback server with the token from the URL.
 import { createSettingsApi } from "./settings-api.mjs";
 import { REVIEW_COMMANDS, reviewCommandSuggestions } from "./review-commands.mjs";
+import { agentReviewsView, isActiveAgentRun } from "./agent-reviews-view.mjs";
+import type { AgentCommentsView, AgentFinding, AgentReviewsView, AgentRunView } from "./agent-reviews-view.mjs";
 import type { FindingTriage, InstructionMapping, PullRequestInfo, PullRequestStatus, ReviewCompletion, ReviewScope, TriageMode } from "../../types/contracts.js";
 import type {
     AgentReviewResult, AgentReviewRun, ConsensusVote, DiffSide, FindingEvidence, FindingMetadata, Lesson, Review, ReviewAnchor, ReviewGit,
@@ -2030,21 +2032,25 @@ async function runAgentReview(): Promise<void> {
     }
 }
 
-function agentComments(): Array<ReviewThread & { agentReview: FindingMetadata }> {
-    return state.review?.threads.filter((thread): thread is ReviewThread & { agentReview: FindingMetadata } => Boolean(thread.agentReview)) ?? [];
-}
+const currentAgentReviews = (): AgentReviewsView | null => state.review ? agentReviewsView(state.review, hasDraftReply) : null;
 
 function agentCommentsView(): string {
-    const review = state.review;
-    if (!review) return "";
-    const threads = agentComments();
-    const active = threads.filter((thread) => thread.status === "active").length;
-    const older = threads.filter((thread) => thread.agentReview.revisionId !== review.currentRevisionId).length;
+    const view = currentAgentReviews();
+    if (!view) return "";
     return `<div class="agent-reviews-heading"><h2>Agent reviews</h2>${agentReviewButtonHtml()}</div>`
-        + agentReviewsHtml()
-        + `<h2>Agent comments (<span aria-live="polite">${threads.length}</span>)</h2>`
-        + `<p class="muted">${active} active, ${threads.length - active} closed or resolved; ${older} from older revisions. Counts include all agent findings in this scope, not replies or manual threads.</p>`
-        + (threads.length ? threads.map((thread) => threadHtml(thread, { showLocation: true })).join("") : `<div class="empty">No published agent comments.</div>`);
+        + `<p class="muted agent-comment-totals">Agent comments: <span aria-live="polite">${esc(view.totalsLabel)}</span>. Each run lists the findings it published; counts exclude replies and manual threads.</p>`
+        + agentReviewsHtml();
+}
+
+// Open findings first, then the resolved and closed ones in a fold that remembers being opened.
+function agentRunCommentsHtml(comments: AgentCommentsView, key: string): string {
+    const closed = comments.closed.length
+        ? `<details class="agent-review-closed" data-history-key="${esc(key)}" data-default-open="${comments.closedExpanded}"${comments.closedExpanded ? " open" : ""}>`
+            + `<summary>${countOf(comments.closed.length, "resolved or closed comment")}</summary>`
+            + comments.closed.map((thread) => threadHtml(thread, { showLocation: true })).join("")
+            + `</details>`
+        : "";
+    return comments.open.map((thread) => threadHtml(thread, { showLocation: true })).join("") + closed;
 }
 
 function agentReviewButtonHtml(): string {
@@ -2064,8 +2070,6 @@ function agentReviewButtonHtml(): string {
 
 // ---------- Agentic review activity ----------
 
-const ACTIVE_AGENT_RUN_STATES = new Set(["sending", "queued", "running", "stopping"]);
-const isActiveAgentRun = (run: AgentReviewRun) => ACTIVE_AGENT_RUN_STATES.has(run.state);
 const FUSION_MODEL = "copilot-fusion";
 const MODEL_ICON = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.75 9.4 6.6l4.85 1.4L9.4 9.4 8 14.25 6.6 9.4 1.75 8 6.6 6.6Z" fill="currentColor"/></svg>`;
 const CHILD_SESSION_ICON = `<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.75" y="5.25" width="9" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.25 3.25v-.5c0-.55.45-1 1-1h7c.55 0 1 .45 1 1v7c0 .55-.45 1-1 1h-.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
@@ -2471,7 +2475,7 @@ function agentReviewStatus(run: AgentReviewRun): string {
 }
 
 // Each finding counts once; a human vote takes precedence over the child's recommendation.
-function agentReviewQualityHtml(run: AgentReviewRun, findings: Array<ReviewThread & { agentReview: FindingMetadata }>): string {
+function agentReviewQualityHtml(run: AgentReviewRun, findings: AgentFinding[]): string {
     if (run.state !== "completed") return "";
     const ratings = findings.map(({ agentReview: f }) => f.usefulness ?? (f.triage?.decision === "fix" ? "useful" : f.triage?.decision === "skip" ? "not-useful" : undefined));
     const useful = ratings.filter(r => r === "useful").length;
@@ -2495,10 +2499,10 @@ function agentReviewQualityHtml(run: AgentReviewRun, findings: Array<ReviewThrea
         : run.triage ? "Not rated yet" : !run.consensus ? "Not assessed"
             : !groups.length ? "No findings"
                 : `${agreed.length}/${groups.length} agreed`;
-    return `<span class="agent-review-quality" tabindex="0" title="${esc(details.join(" · "))}">Quality: ${esc(label)}</span>`;
+    return `<span class="agent-review-quality" title="${esc(details.join(" · "))}">Quality: ${esc(label)}</span>`;
 }
 
-function agentReviewCategoriesHtml(findings: Array<ReviewThread & { agentReview: FindingMetadata }>): string {
+function agentReviewCategoriesHtml(findings: AgentFinding[]): string {
     const counts = new Map<string, number>();
     for (const { agentReview } of findings) counts.set(agentReview.category, (counts.get(agentReview.category) ?? 0) + 1);
     const rank = (category: string) => { const index = Object.keys(FINDING_CATEGORIES).indexOf(category); return index < 0 ? Infinity : index; };
@@ -2508,7 +2512,7 @@ function agentReviewCategoriesHtml(findings: Array<ReviewThread & { agentReview:
 }
 
 // What the consensus sub-session (or the child session, for other runs) decided to do with the published findings.
-function agentReviewDecisionsHtml(run: AgentReviewRun, findings: Array<ReviewThread & { agentReview: FindingMetadata }>): string {
+function agentReviewDecisionsHtml(run: AgentReviewRun, findings: AgentFinding[]): string {
     if (!run.triage) return "";
     const decider = run.transport === "sessions" ? "The consensus sub-session" : "The child session";
     if (run.triage.state === "failed") return `<p class="err">${decider} could not decide what to fix${run.triage.error ? `: ${esc(run.triage.error)}` : "."}</p>`;
@@ -2559,7 +2563,7 @@ function agentReviewSetupHtml(run: AgentReviewRun): string {
         + `</details>`;
 }
 
-function agentReviewSeverityHtml(findings: Array<ReviewThread & { agentReview: FindingMetadata }>): string {
+function agentReviewSeverityHtml(findings: AgentFinding[]): string {
     const dispositions: Array<[ThreadStatus, string]> = [
         ["active", "open"], ["resolved", "resolved"], ["wontfix", "won't fix"], ["closed", "closed"],
     ];
@@ -2577,30 +2581,20 @@ function agentReviewSeverityHtml(findings: Array<ReviewThread & { agentReview: F
 }
 
 function agentReviewsHtml(): string {
+    const view = currentAgentReviews();
     const review = state.review;
-    if (!review) return "";
-    const runs = [...(review.agentReviews ?? [])].reverse();
+    if (!view || !review) return "";
     const active = isActiveAgentRun;
-    const comments = agentComments();
-    const openCounts = new Map<string, number>();
-    for (const { status, agentReview } of comments) {
-        if (status === "active") openCounts.set(agentReview.runId, (openCounts.get(agentReview.runId) ?? 0) + 1);
-    }
-    const showRun = (r: AgentReviewRun) => active(r) || r.revisionId === review.currentRevisionId || openCounts.has(r.runId);
-    const card = (r: AgentReviewRun) => {
-        const findings = comments.filter((thread) => thread.agentReview.runId === r.runId);
-        const older = r.revisionId !== review.currentRevisionId;
-        const open = openCounts.get(r.runId);
-        const revision = older && open ? `Reviewed ${r.revisionId} · ${countOf(open, "open comment")} (older diff)`
-            : `${r.revisionId}${older ? " (older diff)" : ""}`;
-        return `<div class="card agent-review-run">`
-        + `<strong>${esc(agentReviewStatus(r))}</strong> <span class="pill">${countOf(findings.length, "finding")}</span> ${agentReviewCategoriesHtml(findings)} ${agentReviewQualityHtml(r, findings)} <span class="muted">${esc(revision)}${runTookHtml(r)}${reviewCostHtml(r)}</span>`
+    const card = ({ run: r, findings, countLabel, revisionLabel, expanded, ...comments }: AgentRunView) => {
+        return `<details class="card agent-review-run" data-history-key="${esc(`agent-run:${r.runId}`)}" data-default-open="${expanded}"${expanded ? " open" : ""}>`
+        + `<summary><strong>${esc(agentReviewStatus(r))}</strong> <span class="pill" title="Open findings / all findings this run published">${esc(countLabel)}</span> ${agentReviewCategoriesHtml(findings)} ${agentReviewQualityHtml(r, findings)} <span class="muted">${esc(revisionLabel)}${runTookHtml(r)}${reviewCostHtml(r)}</span></summary>`
         + agentReviewDecisionsHtml(r, findings)
         + agentReviewSeverityHtml(findings)
+        + (r.error ? `<p class="err">${esc(r.error)}</p>` : "")
+        + (findings.length ? `<h4>Comments</h4>${agentRunCommentsHtml(comments, `agent-closed:${r.runId}`)}` : "")
         + agentReviewDroppedHtml(r)
         + agentReviewSetupHtml(r)
-        + (r.error ? `<p class="err">${esc(r.error)}</p>` : "")
-        + `<ul class="agent-activity-list">${agentRunRowsHtml(r, (model) => {
+        + `<h4>Reviewers</h4><ul class="agent-activity-list">${agentRunRowsHtml(r, (model) => {
             const result = r.results.find((x) => x.model === model);
             let outcome = "";
             if (result) {
@@ -2651,14 +2645,13 @@ function agentReviewsHtml(): string {
         })}</ul>`
         + (r.state === "stopping" ? `<button data-action="agent-review-stop" data-run="${esc(r.runId)}" title="Retry the stop request if the run remains stopping.">Retry stop request</button>`
             : active(r) ? `<button data-action="agent-review-stop" data-run="${esc(r.runId)}" title="Stop this review and wait for its reviewers to finish before starting another.">Stop review</button>` : "")
-        + `</div>`;
+        + `</details>`;
     };
-    const history = runs.filter(r => !showRun(r));
-    const visible = runs.filter(showRun);
     return `<h3>Review runs</h3>`
-        + (!runs.some(r => r.revisionId === review.currentRevisionId) ? `<p class="muted">No review has run on ${esc(review.currentRevisionId ?? "this revision")}.</p>` : "")
-        + visible.map(card).join("")
-        + (history.length ? `<details data-history-key="${esc(`agent-runs:${review.reviewId}`)}"><summary>Earlier revisions (${countOf(history.length, "run")})</summary>${history.map(card).join("")}</details>` : "");
+        + (view.unreviewedNotice ? `<p class="muted">${esc(view.unreviewedNotice)}</p>` : "")
+        + view.runs.map(card).join("")
+        + (view.orphans ? `<h3>Other agent comments</h3><p class="muted">Findings from runs that are no longer recorded.</p>`
+            + agentRunCommentsHtml(view.orphans, `agent-closed-orphans:${review.reviewId}`) : "");
 }
 
 // A delivery change alters every composer's buttons, so it needs a full render once a diff is shown.
@@ -2827,9 +2820,10 @@ function renderSide(): void {
     const v = state.view;
     const completion = latestCompletion();
     const overviewCount = r.threads.filter((t) => t.status === "active" && (t.kind === "overview" || !isPlaced(t))).length;
+    const agentReviews = currentAgentReviews();
     const html = [
         `<div class="nav-item${v.type === "overview" ? " active" : ""}" data-action="nav" data-view="overview"><span class="name">Overview</span><span class="count${overviewCount ? "" : " zero"}">${overviewCount}</span></div>`,
-        ...(state.agentReviewAvailable || agentComments().length ? [`<div class="nav-item${v.type === "agent-comments" ? " active" : ""}" data-action="nav" data-view="agent-comments"><span class="count" title="Agent findings in this scope, across all revisions; excludes replies and manual threads">${agentComments().length}</span><span class="name">Agent reviews</span></div>`] : []),
+        ...(state.agentReviewAvailable || agentReviews?.total ? [`<div class="nav-item${v.type === "agent-comments" ? " active" : ""}" data-action="nav" data-view="agent-comments"><span class="count" title="Active / all agent findings in this scope, across all revisions; excludes replies and manual threads">${esc(agentReviews?.badge ?? "0")}</span><span class="name">Agent reviews</span></div>`] : []),
         `<div class="nav-item${v.type === "lessons" ? " active" : ""}" data-action="nav" data-view="lessons"><span class="name">Lessons learned</span><span class="muted">${r.lessons.length}</span></div>`,
         ...(completion ? [`<div class="nav-item history-nav${v.type === "history" ? " active" : ""}" data-action="nav" data-view="history" title="Review history: the diff and comments pull request #${completion.pullRequest.number} delivered"><span class="name">Delivered in PR #${completion.pullRequest.number}</span><span class="muted" title="Comments moved to history">${state.archived.length}</span></div>`] : []),
         `<div class="section">Files (${files.length})</div>`,
@@ -2869,14 +2863,17 @@ function renderMain(): void {
         state.view = { type: "overview" };
     }
     if (state.view.type === "history" && !latestCompletion()) state.view = { type: "overview" };
-    // Keep expanded history and its focused summary across background renders.
-    const openFiles = new Set(Array.from(main.querySelectorAll<HTMLDetailsElement>("details[data-history-key][open]"), (d) => d.dataset.historyKey));
+    // Keep each fold's open state and its focused summary across background renders. An open fold stays open; a closed
+    // one stays closed unless the page's default for it newly turns open, e.g. for a new draft or active finding.
+    const folds = new Map(Array.from(main.querySelectorAll<HTMLDetailsElement>("details[data-history-key]"),
+        (d) => [d.dataset.historyKey, { open: d.open, defaultOpen: d.dataset.defaultOpen === "true" }] as const));
     const focused = document.activeElement?.closest<HTMLDetailsElement>("details[data-history-key]");
     const focusedKey = focused && main.contains(focused) ? focused.dataset.historyKey : undefined;
     main.innerHTML = state.view.type === "lessons" ? lessonsView() : state.view.type === "agent-comments" ? agentCommentsView()
         : state.view.type === "history" ? historyView() : overviewView();
     for (const details of Array.from(main.querySelectorAll<HTMLDetailsElement>("details[data-history-key]"))) {
-        if (openFiles.has(details.dataset.historyKey)) details.open = true;
+        const fold = folds.get(details.dataset.historyKey);
+        if (fold) details.open = fold.open || (details.dataset.defaultOpen === "true" && !fold.defaultOpen);
         if (focusedKey && details.dataset.historyKey === focusedKey) details.querySelector("summary")?.focus();
     }
 }
@@ -3947,6 +3944,16 @@ function focusComposer(key: string): void {
     }
 }
 
+// A control inside a closed fold cannot take focus, so the summary of its outermost closed fold takes it instead,
+// e.g. after resolving an agent finding moves it into its run's folded closed comments.
+function focusShown(el: HTMLElement | null): void {
+    let target = el;
+    for (let fold = el?.closest<HTMLDetailsElement>("details:not([open])"); fold; fold = fold.parentElement?.closest<HTMLDetailsElement>("details:not([open])")) {
+        target = fold.querySelector<HTMLElement>(":scope > summary");
+    }
+    target?.focus();
+}
+
 function jumpToThread(threadId: string): void {
     const review = state.review;
     if (!review) return;
@@ -4189,9 +4196,9 @@ async function onClick(e: MouseEvent): Promise<void> {
                 // while the save was pending. A placed thread reactivated from Overview becomes an Active threads link.
                 if (document.activeElement && document.activeElement !== document.body) break;
                 const thread = `[data-thread-id="${CSS.escape(id)}"]`;
-                (document.querySelector<HTMLElement>(`${thread}:not(.collapsed) [data-action="thread-status"]`)
+                focusShown(document.querySelector<HTMLElement>(`${thread}:not(.collapsed) [data-action="thread-status"]`)
                     ?? document.querySelector<HTMLElement>(`${thread} [data-action="toggle"]`)
-                    ?? document.querySelector<HTMLElement>(`.list-row [data-action="jump"][data-thread="${CSS.escape(id)}"]`))?.focus();
+                    ?? document.querySelector<HTMLElement>(`.list-row [data-action="jump"][data-thread="${CSS.escape(id)}"]`));
                 break;
             }
             case "discuss-description":

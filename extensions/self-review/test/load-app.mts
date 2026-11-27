@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
-import { createSettingsApi, REVIEW_COMMANDS, reviewCommandSuggestions } from "./modules.mjs";
+import { agentReviewsView, createSettingsApi, isActiveAgentRun, REVIEW_COMMANDS, reviewCommandSuggestions } from "./modules.mjs";
 
 export class MockElement {
     readonly tagName: string;
@@ -72,12 +72,15 @@ export async function loadApp(context: vm.Context) {
     const declarations = [
         'import { createSettingsApi } from "./settings-api.mjs";',
         'import { REVIEW_COMMANDS, reviewCommandSuggestions } from "./review-commands.mjs";',
+        'import { agentReviewsView, isActiveAgentRun } from "./agent-reviews-view.mjs";',
     ];
     if (!declarations.every((declaration) => source.includes(declaration))) throw new Error("Update the renderer test harness for its module imports.");
     Object.assign(context, {
         createSettingsApi,
         REVIEW_COMMANDS,
         reviewCommandSuggestions,
+        agentReviewsView,
+        isActiveAgentRun,
         URL,
         Element: MockElement,
         HTMLElement: MockElement,

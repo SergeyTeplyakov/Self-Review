@@ -124,6 +124,8 @@ async function loadApp(globals: Record<string, unknown> & { fetch?: MockFetch } 
                 innerHTML: "", textContent: "", className: "", hidden: false, inert: false, scrollTop: 0,
                 insertAdjacentHTML: (_position: InsertPosition, html: string) => { element.innerHTML = html + element.innerHTML; },
                 focus: () => focused.push(selector),
+                // Page-level mock nodes sit outside any fold.
+                closest: (ancestor: string) => ancestor.startsWith("details") ? null : element,
                 setSelectionRange: (start: number, end: number) => { element.selectionRange = [start, end]; },
             });
             nodes.set(selector, element);
@@ -1073,21 +1075,24 @@ test("the prominent review action and agent-comment counts include findings, not
     app.run("renderLoadStatus()");
     assert.doesNotMatch(app.node("#review-status-controls").innerHTML, /Delivery:|Auto-save learned rules:/, "preferences live in Settings, not the status bar");
     const side = app.node("#side").innerHTML;
-    assert.match(side, /data-view="overview".*<span class="count"[^>]*>2<\/span><span class="name">Agent reviews<\/span>/);
+    assert.match(side, /data-view="overview".*<span class="count"[^>]*>1\/2<\/span><span class="name">Agent reviews<\/span>/);
     assert.match(side, /Files \(\d+\)<\/div><div class="tree-scope"><span class="seg" role="group" aria-label="Review scope">.*data-scope="all".*data-scope="pending"/s);
     assert.doesNotMatch(app.run("overviewView()"), /agent-review-run|Review runs|<h2>Revisions/, "Overview omits agent review runs and the revisions list");
-    assert.match(app.run("agentCommentsView()"), /1 active, 1 closed or resolved; 1 from older revisions/);
+    assert.match(app.run("agentCommentsView()"), /Agent comments: <span aria-live="polite">1\/2 active<\/span>\./);
+    assert.match(app.run("agentCommentsView()"), /<h3>Other agent comments<\/h3>.*data-thread-id="one".*<details class="agent-review-closed"[^>]*><summary>1 resolved or closed comment<\/summary>.*data-thread-id="two"/s,
+        "findings whose run is no longer recorded still show, closed ones folded");
     assert.match(app.run("agentCommentsView()"), /<div class="agent-reviews-heading"><h2>Agent reviews<\/h2><button class="primary agent-review-launch"[^>]*>Run agentic review/);
     assert.doesNotMatch(app.run("agentCommentsView()"), /Reply to human feedback/);
     await clicker(app)("nav", { view: "agent-comments" });
     assert.equal(required(app.state.view).type, "agent-comments");
-    assert.match(app.node("#main").innerHTML, /<h2>Agent reviews<\/h2>.*Agent comments \(<span aria-live="polite">2<\/span>\)/);
+    assert.match(app.node("#main").innerHTML, /<h2>Agent reviews<\/h2>.*Agent comments: <span aria-live="polite">1\/2 active<\/span>/);
     app.state.review = reviewFixture({ agentReviews: [{ runId: "ar-running", state: "running", focus: "review", revisionId: "r1", models: ["model-a"], results: [] }] });
     app.run("renderTop()");
     assert.match(app.node("#top").innerHTML, /data-action="agent-activity-toggle"[^>]*>Agentic review running/);
     assert.doesNotMatch(app.node("#top").innerHTML, /data-action="agent-review"/, "a new review cannot start while one is active");
     assert.match(app.run("agentCommentsView()"), /data-action="agent-activity-toggle"[^>]*>Agentic review running/);
-    assert.equal(app.run("agentComments().length"), 0, "scope switches never carry another scope's counts");
+    assert.match(app.run("agentCommentsView()"), /Agent comments: <span aria-live="polite">none yet<\/span>\./);
+    assert.equal(app.run("currentAgentReviews().badge"), "0", "scope switches never carry another scope's counts");
 });
 
 test("saved user choices prefill configuration and save-only never starts a review", async () => {
@@ -1363,12 +1368,10 @@ test("agent review results distinguish findings, assessments, limits, and missin
                 { model: "model-d", state: "completed", threadIds: ["t1", "t2", "t3", "t4"] },
             ],
         }],
-        threads: [
-            { threadId: "t1", agentReview: { assessment: "confirmed" } },
-            { threadId: "t2", agentReview: { assessment: "pre-existing" } },
-            { threadId: "t3", agentReview: { assessment: "rejected" } },
-            { threadId: "t4", agentReview: {} },
-        ],
+        threads: [["t1", "confirmed"], ["t2", "pre-existing"], ["t3", "rejected"], ["t4", undefined]].map(([threadId, assessment]) => ({
+            threadId, kind: "overview", status: "active", messages: [],
+            agentReview: { runId: "ar-one", model: "model-d", revisionId: "r0", category: "bug", severity: "required", ...(assessment ? { assessment } : {}) },
+        })),
     });
     const html = app.run("agentReviewsHtml()");
     assert.equal(activityRow(html, "ar-one", "model-a")[2], "Completed · 0 published");
@@ -1426,7 +1429,8 @@ test("failed and withdrawn history never looks pending, while an older live run 
     assert.match(top(), /Last review failed · r0/);
     assert.doesNotMatch(top(), /0 queued · 0 running/);
     assert.match(page(), /No review has run on r1/);
-    assert.match(page(), /<details[^>]*><summary>Earlier revisions \(2 runs\)<\/summary>/);
+    assert.match(page(), /data-history-key="agent-run:direct" data-default-open="true" open>.*data-history-key="agent-run:stopped" data-default-open="false">/s,
+        "the newest run starts expanded and older finished runs start folded");
     assert.equal(activityRow(page(), "stopped", "a")[2], "Not started");
     assert.equal(activityRow(page(), "direct", "b")[2], "No report saved");
     assert.doesNotMatch(page(), /Not completed|may still be running/i);
@@ -1434,7 +1438,7 @@ test("failed and withdrawn history never looks pending, while an older live run 
     assert.match(top(), /Agentic review running/);
     assert.doesNotMatch(top(), /Last review failed/);
     assert.match(page(), /Agentic review running/);
-    assert.equal(activityRow(page().split("<summary>Earlier revisions")[0] ?? "", "direct", "b")[2], "Running");
+    assert.equal(activityRow(page(), "direct", "b")[2], "Running");
     assert.doesNotMatch(page(), /No agentic review is running/);
     direct.state = "stopping";
     assert.match(top(), /Stopping agentic review/);
@@ -1445,22 +1449,26 @@ test("failed and withdrawn history never looks pending, while an older live run 
     assert.equal(activityRow(page(), "direct", "b")[2], "Stopped");
 });
 
-test("an older completed run stays visible until its last open finding is closed, and returns when reopened", async () => {
+test("an older run starts expanded while it has open findings, and folds its closed ones", async () => {
     const app = await loadApp();
     const run = { runId: "with-comments", state: "completed", revisionId: "r23", focus: "review", models: ["a"], results: [] };
-    const finding = (status: string) => ({ status, agentReview: { runId: run.runId, revisionId: "r23", severity: "required" } });
-    const threads = [finding("active"), finding("active"), finding("closed")];
-    app.state.review = reviewFixture({ currentRevisionId: "r70", threads, agentReviews: [{ ...run, runId: "other" }, run] });
-    const sections = () => app.run("agentReviewsHtml()").split("<summary>Earlier revisions");
-    assert.match(required(sections()[0]), /No review has run on r70.*Reviewed r23 · 2 open comments/s);
-    assert.doesNotMatch(required(sections()[1]), /data-run="with-comments"/);
+    const finding = (threadId: string, status: string) => ({
+        threadId, kind: "overview", status, messages: [], agentReview: { runId: run.runId, revisionId: "r23", severity: "required" },
+    });
+    const threads = [finding("f1", "active"), finding("f2", "active"), finding("f3", "closed")];
+    app.state.review = reviewFixture({ currentRevisionId: "r70", threads, agentReviews: [run, { ...run, runId: "newer" }] });
+    const page = () => app.run("agentReviewsHtml()");
+    const head = () => page().match(/<details class="card agent-review-run" data-history-key="agent-run:with-comments".*?<\/summary>/s)?.[0] ?? "";
+    assert.match(page(), /No review has run on r70/);
+    assert.match(head(), /data-default-open="true" open>.*<span class="pill"[^>]*>2\/3 active<\/span>.*r23 \(older diff\)/s);
+    assert.match(page(), /data-thread-id="f1".*data-thread-id="f2".*<details class="agent-review-closed" data-history-key="agent-closed:with-comments" data-default-open="false"><summary>1 resolved or closed comment<\/summary>.*data-thread-id="f3"/s);
     threads[0]!.status = "resolved";
-    assert.match(required(sections()[0]), /Reviewed r23 · 1 open comment /);
+    assert.match(head(), />1\/3 active</);
+    assert.match(page(), /<summary>2 resolved or closed comments<\/summary>/);
     threads[1]!.status = "closed";
-    assert.doesNotMatch(required(sections()[0]), /data-run="with-comments"/);
-    assert.match(required(sections()[1]), /data-run="with-comments"/);
+    assert.match(head(), /data-default-open="false">.*>0\/3 active</s, "with no open findings an older run starts folded");
     threads[0]!.status = "active";
-    assert.match(required(sections()[0]), /data-run="with-comments"/);
+    assert.match(head(), /data-default-open="true" open>/, "a reopened finding expands its run again");
 });
 
 test("the running button opens a panel listing each active run's models with their phase, without per-model elapsed time", async () => {
@@ -1646,7 +1654,7 @@ test("the Agent reviews page shows the same per-model status as the activity pan
     ] });
     app.run("renderTop()");
     const top = app.node("#agent-activity-layer").innerHTML;
-    const [running, ended] = app.run("agentReviewsHtml()").split('<div class="card agent-review-run">').slice(1);
+    const [running, ended] = app.run("agentReviewsHtml()").split('<details class="card agent-review-run"').slice(1);
     for (const model of ["model-a", "model-b", "model-c"]) {
         const panel = activityRow(top, "ar-p", model);
         assert.equal(panel.length, 3, `${model} is in the panel`);
@@ -1693,7 +1701,7 @@ test("completed run cards show rated quality, severity dispositions, and per-mod
     });
     const html = app.run("agentReviewsHtml()");
     const findingsHtml = app.run("state.review.threads.map(threadHtml).join('')");
-    assert.match(html, /Review complete<\/strong> <span class="pill">3 findings<\/span> <span class="muted agent-review-categories">2 bugs · 1 simplification<\/span> <span class="agent-review-quality" tabindex="0" title="Older run: no reviewer votes were recorded · 1 useful · 1 not useful · 1 not rated">Quality: 1\/2 useful<\/span>/);
+    assert.match(html, /<summary><strong>Review complete<\/strong> <span class="pill" title="Open findings \/ all findings this run published">2\/3 active<\/span> <span class="muted agent-review-categories">2 bugs · 1 simplification<\/span> <span class="agent-review-quality" title="Older run: no reviewer votes were recorded · 1 useful · 1 not useful · 1 not rated">Quality: 1\/2 useful<\/span>/);
     assert.match(html, /Required: 1 open, 1 resolved · Optional: 1 open/);
     assert.match(html, /<summary>Review setup · Bugs \+ simplifications<\/summary>/);
     assert.match(html, /0\.875 AI credits/);
@@ -1861,7 +1869,7 @@ test("a completed run is always rated: reviewer agreement first, human ratings o
     ];
     app.state.review = reviewFixture({ threads: threads(false).map((thread) => ({ ...thread, agentReview: { ...thread.agentReview, runId: "ar-agreed" } })), agentReviews: runs });
     const html = app.run("agentReviewsHtml()");
-    const cards = html.split('<div class="card agent-review-run">').slice(1);
+    const cards = html.split('<details class="card agent-review-run"').slice(1);
     assert.match(html, /Quality: 3\/4 agreed<\/span>/);
     assert.match(html, /title="3 of 4 candidate findings had every reviewer&#39;s agreement · severity unanimous on 2, split on 1 · 0 useful · 0 not useful · 3 not rated"/);
     assert.match(html, /Quality: No findings<\/span>/);
@@ -2144,6 +2152,19 @@ test("thread status buttons stay disabled through the reload and restore focus o
     release();
     await saving;
     assert.deepEqual(app.focused, ['.list-row [data-action="jump"][data-thread="t1"]']);
+
+    // Resolving an agent finding moves it into its run's closed fold; focus lands on that fold's summary.
+    const summary = Object.assign(new MockElement("SUMMARY"), { focus: () => app.focused.push("closed-fold summary") });
+    const fold = Object.assign(new MockElement("DETAILS"), { parentElement: null, querySelector: (selector: string) => (selector === ":scope > summary" ? summary : null) });
+    const hidden = Object.assign(new MockElement("BUTTON"), {
+        closest: (selector: string) => (selector === "details:not([open])" ? fold : null),
+        focus: () => assert.fail("a button inside a closed fold cannot take focus"),
+    });
+    app.document.querySelector = (selector: string) => (selector.includes('[data-action="thread-status"]') ? hidden : null) as unknown as MockNode;
+    saving = click("thread-status", { thread: "t1", status: "resolved" });
+    release();
+    await saving;
+    assert.equal(app.focused.at(-1), "closed-fold summary");
 });
 
 test("file views show mode changes and side-specific EOF notes without selectable phantom lines", async () => {
@@ -2514,7 +2535,10 @@ test("a merged PR moves its comments to review history with their disposition, a
     let summaryFocused = false;
     rebuilt.querySelector = () => Object.assign(new MockElement("SUMMARY"), { focus: () => { summaryFocused = true; } });
     let renders = 0;
-    Object.assign(app.node("#main"), { querySelectorAll: () => (renders++ ? [rebuilt] : [before]), contains: () => true });
+    Object.assign(app.node("#main"), {
+        querySelectorAll: (selector: string) => (selector.startsWith("details[data-history-key]") ? (renders++ ? [rebuilt] : [before]) : []),
+        contains: () => true,
+    });
     app.document.activeElement = Object.assign(new MockElement("SUMMARY"), { closest: () => before });
     app.run("state.view = { type: 'history' }; renderMain()");
     assert.equal(rebuilt.open, true);

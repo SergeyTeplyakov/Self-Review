@@ -26,6 +26,7 @@ const STATIC = {
     "/contracts.mjs": ["contracts.mjs", "text/javascript; charset=utf-8"],
     "/settings-api.mjs": ["settings-api.mjs", "text/javascript; charset=utf-8"],
     "/review-commands.mjs": ["review-commands.mjs", "text/javascript; charset=utf-8"],
+    "/agent-reviews-view.mjs": ["agent-reviews-view.mjs", "text/javascript; charset=utf-8"],
 };
 const ASSET_FILES = [...new Set(Object.values(STATIC).map(([file]) => file))];
 const ASSET_DEBOUNCE_MS = 250;

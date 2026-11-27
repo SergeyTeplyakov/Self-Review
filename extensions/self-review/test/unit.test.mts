@@ -5,7 +5,7 @@ import vm from "node:vm";
 import os from "node:os";
 import path from "node:path";
 import {
-    Store, buildCommentPrompt, buildBatchPrompt, hunkAnchorRange, hunkExcerpt, marker, migrateLegacyDataRoot,
+    Store, agentReviewsView, buildCommentPrompt, buildBatchPrompt, hunkAnchorRange, hunkExcerpt, marker, migrateLegacyDataRoot,
     parseReviewCommand, reviewCommandSuggestions,
     parseUnifiedDiff, relocate, selectedLines, synthesizeAddedFile,
 } from "./modules.mjs";
@@ -708,4 +708,35 @@ test("syntax and line-number colors retain WCAG AA contrast on light and dark di
             }
         }
     }
+});
+
+test("agent reviews view groups findings under their runs with active/total counts and initial expansion", () => {
+    const run = (runId: string, revisionId: string, state = "completed") => ({ runId, revisionId, state, focus: "review", models: ["m"], results: [] });
+    const finding = (threadId: string, runId: string, status = "active") => ({
+        threadId, kind: "overview", status, messages: [], agentReview: { runId, revisionId: "r1", severity: "required" },
+    });
+    const view = (threads: unknown[], agentReviews: unknown[], drafts: string[] = []) => agentReviewsView({
+        reviewId: "r", currentRevisionId: "r2", threads: [...threads, { threadId: "manual", kind: "overview", status: "active", messages: [] }], agentReviews,
+    } as unknown as Review, (threadId) => drafts.includes(threadId));
+
+    const empty = view([], []);
+    assert.deepEqual([empty.open, empty.total, empty.badge, empty.totalsLabel, empty.runs.length, empty.orphans], [0, 0, "0", "none yet", 0, null]);
+    assert.equal(empty.unreviewedNotice, "No review has run on r2.");
+
+    const threads = [finding("a1", "old"), finding("a2", "old", "resolved"), finding("b1", "mid", "closed"), finding("x1", "gone", "wontfix")];
+    const result = view(threads, [run("old", "r1"), run("mid", "r1"), run("new", "r2")]);
+    assert.deepEqual([result.open, result.total, result.badge, result.totalsLabel, result.unreviewedNotice], [1, 4, "1/4", "1/4 active", null], "manual threads are not findings");
+    assert.deepEqual(result.runs.map((entry) => [entry.run.runId, entry.countLabel, entry.revisionLabel, entry.expanded]), [
+        ["new", "0 findings", "r2", true],
+        ["mid", "0/1 active", "r1 (older diff)", false],
+        ["old", "1/2 active", "r1 (older diff)", true],
+    ], "newest first; the newest run and runs with open findings start expanded");
+    const old = result.runs[2]!;
+    assert.deepEqual([old.open.map((t) => t.threadId), old.closed.map((t) => t.threadId), old.closedExpanded], [["a1"], ["a2"], false]);
+    assert.deepEqual(result.orphans && [result.orphans.open.length, result.orphans.closed.map((t) => t.threadId)], [0, ["x1"]]);
+
+    const drafted = view(threads, [run("mid", "r1"), run("new", "r2")], ["b1"]).runs[1]!;
+    assert.deepEqual([drafted.run.runId, drafted.closedExpanded, drafted.expanded], ["mid", true, true], "an unposted reply keeps its closed fold open");
+    const stopping = view([], [run("busy", "r1", "stopping"), run("new", "r2")]).runs[1]!;
+    assert.deepEqual([stopping.run.runId, stopping.expanded], ["busy", true], "an active run starts expanded");
 });
