@@ -187,14 +187,14 @@ same name, and never install or fetch skills. The text is reference guidance and
 never overrides the run's read-only rules, pinned scope, or report format. Name
 only skills reviewers actually applied.
 
-Use `ponytail-review`, not the always-on coding mode. Follow the run prompt's
-separate `ponytail` report schema: used/unavailable status, coverage and
-limits, and only concrete benefits backed by source/baseline/validation evidence.
-Validate and deduplicate them; do not repeat them in inline findings. Supported
-opportunities produce one top-level overview note after all reviewers finish.
-No supported benefits means no fabricated benefits comment. Never copy upstream
-benchmark gains as claims about this change. A benefits note is not permission
-to implement it.
+Use `ponytail-review`, not the always-on coding mode. Follow the run prompt: in
+current runs, report its concrete, evidence-backed opportunities as ordinary
+findings with category `simplification` and a `lineEstimate` when supported.
+They are grouped, discussed, and voted on like every other finding; there is no
+separate Ponytail report. Review-only focus excludes them. Older runs whose
+prompt asks for the separate `ponytail` report schema still follow it. Never copy
+upstream benchmark gains as claims about this change. A simplification finding
+is not permission to implement it.
 
 The run's scope and read-only boundary still apply: no mutation tests in the
 user's checkout, automatic edits, commits, extra model dispatch, or publication.

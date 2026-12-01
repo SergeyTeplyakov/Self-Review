@@ -1,6 +1,6 @@
 // View model for the Agent reviews page: one selected run summarized as a header, a per-model table, findings grouped
 // by merge priority, simplifications and a review log. Rendering reads these fields and decides none of them.
-import type { AgentReviewRun, Criticality, PonytailLineEstimate, Review, ReviewMessage, ReviewThread } from "../../types/review.js";
+import type { AgentReviewRun, Criticality, LineEstimate, Review, ReviewMessage, ReviewThread } from "../../types/review.js";
 import type { AgentReviewsView, ModelProposal } from "./agent-reviews-view.mjs";
 import { agentReviewsView, FINDING_SEVERITIES, isActiveAgentRun } from "./agent-reviews-view.mjs";
 import { CRITICALITY_LEVELS } from "./contracts.mjs";
@@ -137,7 +137,7 @@ function estimatedReduction(run: AgentReviewRun, additions: number | undefined) 
     if (run.state !== "completed" || !run.consensus) return unavailable("A completed consensus review is needed.");
     if (!additions) return unavailable("No added-line baseline is available for the reviewed revision.");
     if (!run.results.length || run.results.some((r) => r.ponytail?.status !== "used")) return unavailable("Not all reviewers assessed simplification.");
-    const counted: PonytailLineEstimate["ranges"] = [];
+    const counted: LineEstimate["ranges"] = [];
     let replaced = 0, replacements = 0;
     for (const group of run.consensus) {
         if (group.kind !== "ponytail" || !group.votes.length || !group.votes.every((v) => v.decision === "agree")) continue;

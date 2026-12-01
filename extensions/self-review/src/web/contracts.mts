@@ -11,7 +11,7 @@ import type {
     SettingsState,
     StoredRepoSettings,
 } from "../../types/contracts.js";
-import type { Criticality, PonytailLineEstimate } from "../../types/review.js";
+import type { Criticality, LineEstimate } from "../../types/review.js";
 
 // Runtime guards are still required: disk, HTTP, and SDK inputs are not trusted by types.
 export class ReviewError extends Error {
@@ -38,13 +38,19 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
     return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-export function isPonytailLineEstimate(value: unknown): value is PonytailLineEstimate {
+export function isLineEstimate(value: unknown): value is LineEstimate {
     return isRecord(value) && typeof value.replacementLines === "number" && Number.isSafeInteger(value.replacementLines)
         && value.replacementLines >= 0 && value.replacementLines <= 1_000_000
         && Array.isArray(value.ranges) && value.ranges.length <= 20 && value.ranges.every((range) =>
             isRecord(range) && typeof range.path === "string" && range.path.length > 0
             && typeof range.startLine === "number" && Number.isSafeInteger(range.startLine) && range.startLine > 0
             && typeof range.endLine === "number" && Number.isSafeInteger(range.endLine) && range.endLine >= range.startLine);
+}
+
+/** The added lines an estimate replaces, and how many fewer lines the change has once it is applied. */
+export function lineSavings(estimate: LineEstimate) {
+    const replaced = estimate.ranges.reduce((n, r) => n + r.endLine - r.startLine + 1, 0);
+    return { replaced, saved: replaced - estimate.replacementLines };
 }
 
 export function isDeliveryMode(value: unknown): value is DeliveryMode {

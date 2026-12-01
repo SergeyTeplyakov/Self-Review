@@ -84,6 +84,7 @@ export interface FindingContribution {
     assessment?: string;
     severity?: string;
     anchor?: ReviewAnchor | null;
+    lineEstimate?: LineEstimate;
 }
 
 export interface ConsensusVote {
@@ -107,6 +108,9 @@ export interface FindingMetadata {
     severity: string;
     criticality?: Criticality;
     evidence: FindingEvidence;
+    // Simplifications only. A published group carries its most conservative contribution's estimate,
+    // and none when any contribution lacks one.
+    lineEstimate?: LineEstimate;
     usefulness?: "useful" | "not-useful";
     triage?: FindingTriage;
     approvalMessageId?: string;
@@ -182,10 +186,11 @@ export interface PonytailBenefit {
     proposal: string;
     benefit: string;
     evidence: FindingEvidence;
-    lineEstimate?: PonytailLineEstimate;
+    lineEstimate?: LineEstimate;
 }
 
-export interface PonytailLineEstimate {
+// How much smaller the reviewed change would be: the added lines a simplification replaces, and its new lines.
+export interface LineEstimate {
     ranges: { path: string; startLine: number; endLine: number }[];
     replacementLines: number;
 }
@@ -261,6 +266,9 @@ export interface AgentReviewRun extends AgentReviewOptions {
     protocol?: "consensus-v1";
     // An in-flight run started before criticality voting can still finalize its original ballots.
     requiresCriticalityVote?: true;
+    // Ponytail opportunities are ordinary simplification findings, and simplification findings carry line estimates.
+    // Earlier runs reported Ponytail benefits separately (results[].ponytail, ponytail groups and a report thread).
+    unifiedSimplification?: true;
     consensusDigest?: string;
     consensus?: ConsensusGroup[];
     discussion?: { model: string; response: string }[];

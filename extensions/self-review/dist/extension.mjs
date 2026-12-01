@@ -285,6 +285,12 @@ function requireString(input, name) {
     return input[name];
 }
 const reviewIdProp = { type: "string", description: "Review id. Defaults to the review shown in this canvas instance." };
+const LINE_ESTIMATE_SCHEMA = { type: "object", properties: {
+        ranges: { type: "array", maxItems: 20, items: { type: "object", properties: {
+                    path: { type: "string", minLength: 1 }, startLine: { type: "integer", minimum: 1 }, endLine: { type: "integer", minimum: 1 },
+                }, required: ["path", "startLine", "endLine"], additionalProperties: false } },
+        replacementLines: { type: "integer", minimum: 0, maximum: 1000000 },
+    }, required: ["ranges", "replacementLines"], additionalProperties: false };
 const lessonDestination = {
     type: "object",
     description: "Suggested repository instruction destination; the reviewer confirms or edits it before saving.",
@@ -394,6 +400,7 @@ const actions = [
                 error: { type: "string", minLength: 1, maxLength: 4000 },
                 ponytail: {
                     type: "object", additionalProperties: false,
+                    description: "Runs started before Ponytail became simplification findings only; current runs reject it.",
                     properties: {
                         status: { type: "string", enum: ["used", "unavailable"] },
                         summary: { type: "string", minLength: 1, maxLength: 4000 },
@@ -402,12 +409,7 @@ const actions = [
                                 properties: {
                                     proposal: { type: "string", minLength: 1, maxLength: 2000 },
                                     benefit: { type: "string", minLength: 1, maxLength: 2000 },
-                                    lineEstimate: { type: "object", properties: {
-                                            ranges: { type: "array", maxItems: 20, items: { type: "object", properties: {
-                                                        path: { type: "string", minLength: 1 }, startLine: { type: "integer", minimum: 1 }, endLine: { type: "integer", minimum: 1 },
-                                                    }, required: ["path", "startLine", "endLine"], additionalProperties: false } },
-                                            replacementLines: { type: "integer", minimum: 0, maximum: 1000000 },
-                                        }, required: ["ranges", "replacementLines"], additionalProperties: false },
+                                    lineEstimate: LINE_ESTIMATE_SCHEMA,
                                     evidence: { type: "object", properties: Object.fromEntries(EVIDENCE_FIELDS.map((key) => [key, { type: "string", minLength: 1, maxLength: 2000 }])), required: EVIDENCE_FIELDS, additionalProperties: false },
                                 }, required: ["proposal", "benefit", "evidence"],
                             } },
@@ -432,6 +434,7 @@ const actions = [
                             body: { type: "string", minLength: 1, maxLength: 8000 },
                             path: { type: "string" }, side: { type: "string", enum: ["old", "new"] },
                             startLine: { type: "integer", minimum: 1 }, endLine: { type: "integer", minimum: 1 },
+                            lineEstimate: { ...LINE_ESTIMATE_SCHEMA, description: "Simplification findings only: the added lines the remedy replaces and its new line count." },
                         },
                         required: ["kind", "category", "severity", "assessment", "evidence", "body"],
                         additionalProperties: false,

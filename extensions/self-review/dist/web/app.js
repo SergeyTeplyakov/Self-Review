@@ -1,7 +1,7 @@
 // Self review canvas client: renders the diff, inline threads, and composers; talks to the
 // per-instance loopback server with the token from the URL.
 import { createSettingsApi } from "./settings-api.mjs";
-import { isCriticality, isPonytailLineEstimate } from "./contracts.mjs";
+import { isCriticality, isLineEstimate } from "./contracts.mjs";
 import { REVIEW_COMMANDS, reviewCommandSuggestions } from "./review-commands.mjs";
 import { agentReviewsView, FINDING_SEVERITIES, isActiveAgentRun } from "./agent-reviews-view.mjs";
 import { agentRunView, CRITICALITY_LABELS, isAgentRunFilter } from "./agent-run-view.mjs";
@@ -101,6 +101,7 @@ function isFinding(value) {
     if (!isRecord(value) || typeof value.model !== "string" || typeof value.category !== "string"
         || typeof value.assessment !== "string" || typeof value.severity !== "string"
         || (value.criticality !== undefined && !isCriticality(value.criticality))
+        || (value.lineEstimate !== undefined && !isLineEstimate(value.lineEstimate))
         || typeof value.revisionId !== "string" || typeof value.runId !== "string"
         || !isOptionalString(value.approvalMessageId)
         || (value.usefulness !== undefined && value.usefulness !== "useful" && value.usefulness !== "not-useful"))
@@ -108,7 +109,8 @@ function isFinding(value) {
     if (value.contributions !== undefined && (!Array.isArray(value.contributions) || !value.contributions.every((item) => isRecord(item) && typeof item.model === "string" && typeof item.body === "string" && isRecord(item.evidence)
         && isOptionalString(item.evidence.source) && isOptionalString(item.evidence.baseline) && isOptionalString(item.evidence.validation)
         && isOptionalString(item.kind) && isOptionalString(item.category) && isOptionalString(item.assessment) && isOptionalString(item.severity)
-        && (item.anchor === undefined || item.anchor === null || isAnchor(item.anchor)))))
+        && (item.anchor === undefined || item.anchor === null || isAnchor(item.anchor))
+        && (item.lineEstimate === undefined || isLineEstimate(item.lineEstimate)))))
         return false;
     if (value.votes !== undefined && (!Array.isArray(value.votes) || !value.votes.every((vote) => isRecord(vote) && typeof vote.model === "string" && ["agree", "disagree", "uncertain"].includes(String(vote.decision))
         && isOptionalString(vote.severity)
@@ -162,6 +164,8 @@ function isAgentReviewRun(value) {
         return false;
     if (value.requiresCriticalityVote !== undefined && value.requiresCriticalityVote !== true)
         return false;
+    if (value.unifiedSimplification !== undefined && value.unifiedSimplification !== true)
+        return false;
     if (value.triage !== undefined && (!isRecord(value.triage) || !["requested", "discussing", "completed", "failed"].includes(String(value.triage.state))
         || !isOptionalString(value.triage.childSessionId) || !isOptionalString(value.triage.error)))
         return false;
@@ -202,7 +206,7 @@ function isAgentReviewRun(value) {
             && typeof result.ponytail.summary === "string" && Array.isArray(result.ponytail.benefits)
             && result.ponytail.benefits.every((benefit) => isRecord(benefit)
                 && typeof benefit.proposal === "string" && typeof benefit.benefit === "string"
-                && (benefit.lineEstimate === undefined || isPonytailLineEstimate(benefit.lineEstimate))
+                && (benefit.lineEstimate === undefined || isLineEstimate(benefit.lineEstimate))
                 && isRecord(benefit.evidence) && typeof benefit.evidence.source === "string"
                 && typeof benefit.evidence.baseline === "string" && typeof benefit.evidence.validation === "string");
     });

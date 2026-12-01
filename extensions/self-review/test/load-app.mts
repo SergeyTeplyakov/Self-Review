@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
-import { agentReviewsView, agentRunView, createSettingsApi, CRITICALITY_LABELS, FINDING_SEVERITIES, isActiveAgentRun, isAgentRunFilter, isCriticality, isPonytailLineEstimate, REVIEW_COMMANDS, reviewCommandSuggestions } from "./modules.mjs";
+import { agentReviewsView, agentRunView, createSettingsApi, CRITICALITY_LABELS, FINDING_SEVERITIES, isActiveAgentRun, isAgentRunFilter, isCriticality, isLineEstimate, REVIEW_COMMANDS, reviewCommandSuggestions } from "./modules.mjs";
 
 export class MockElement {
     readonly tagName: string;
@@ -71,7 +71,7 @@ export async function loadApp(context: vm.Context) {
     const source = await readFile(new URL("../dist/web/app.js", import.meta.url), "utf8");
     const declarations = [
         'import { createSettingsApi } from "./settings-api.mjs";',
-        'import { isCriticality, isPonytailLineEstimate } from "./contracts.mjs";',
+        'import { isCriticality, isLineEstimate } from "./contracts.mjs";',
         'import { REVIEW_COMMANDS, reviewCommandSuggestions } from "./review-commands.mjs";',
         'import { agentReviewsView, FINDING_SEVERITIES, isActiveAgentRun } from "./agent-reviews-view.mjs";',
         'import { agentRunView, CRITICALITY_LABELS, isAgentRunFilter } from "./agent-run-view.mjs";',
@@ -83,7 +83,7 @@ export async function loadApp(context: vm.Context) {
         reviewCommandSuggestions,
         agentReviewsView,
         FINDING_SEVERITIES,
-        isCriticality, isPonytailLineEstimate,
+        isCriticality, isLineEstimate,
         agentRunView, CRITICALITY_LABELS, isAgentRunFilter,
         isActiveAgentRun,
         URL,

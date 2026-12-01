@@ -7,7 +7,7 @@ import path from "node:path";
 import { ReviewError, assertNotArchived, isRetiredCommitReview, retiredCommitError } from "./review-service.mjs";
 import { rowPrefix, selectedLines } from "./diff.mjs";
 import { SESSION_ID, readSessionActivity, readSessionStopped, readSessionUsage, sessionEventsFile } from "./session-usage.mjs";
-import { reviewOptions, REVIEW_FOCUSES, FUSION_REVIEWER, SUGGESTED_REVIEWERS, isRecord, CRITICALITY_LEVELS, isCriticality, isPonytailLineEstimate } from "../web/contracts.mjs";
+import { reviewOptions, REVIEW_FOCUSES, FUSION_REVIEWER, SUGGESTED_REVIEWERS, isRecord, CRITICALITY_LEVELS, isCriticality, isLineEstimate, lineSavings } from "../web/contracts.mjs";
 export { reviewOptions, REVIEW_FOCUSES, FUSION_REVIEWER, SUGGESTED_REVIEWERS } from "../web/contracts.mjs";
 import type { ReviewService, Review, ReviewThread, ReviewMessage } from "./review-service.mjs";
 import type { Store } from "./store.mjs";
@@ -20,11 +20,11 @@ import { ReviewTaskRunner, type ReviewerTasks } from "./reviewer-tasks.mjs";
 
 import type {
     AgentReviewResult, AgentReviewRun, ConsensusGroup, ConsensusVote, FindingContribution, FindingEvidence, FindingMetadata,
-    PonytailBenefit, PonytailResult, ReviewLaunch, ReviewSessionRole, ReviewSessions, ReviewerUsage, SessionUsage,
+    LineEstimate, PonytailBenefit, PonytailResult, ReviewLaunch, ReviewSessionRole, ReviewSessions, ReviewerUsage, SessionUsage,
 } from "../../types/review.js";
 export type {
     AgentReviewResult, AgentReviewRun, ConsensusGroup, ConsensusVote, FindingContribution, FindingEvidence, FindingMetadata,
-    PonytailBenefit, PonytailResult, ReviewLaunch, ReviewSessionRole, ReviewSessions, ReviewerUsage, SessionUsage,
+    LineEstimate, PonytailBenefit, PonytailResult, ReviewLaunch, ReviewSessionRole, ReviewSessions, ReviewerUsage, SessionUsage,
 };
 type UsageEvent = SessionEventPayload<"assistant.usage">;
 export interface FindingInput {
@@ -38,6 +38,7 @@ export interface FindingInput {
     assessment: string;
     body: string;
     evidence: unknown;
+    lineEstimate?: unknown;
 }
 export interface StartReviewInput {
     revisionId?: unknown;
@@ -87,8 +88,15 @@ export const FINDING_CATEGORIES = ["bug", "suggestion", "simplification"];
 // Bugs and suggestions (and the older "issue") may describe one claim at different strengths; simplifications are separate.
 export const categoryFamily = (category: string | undefined) => category === "simplification" ? "simplification" : "change";
 export const CATEGORY_RULE = "Category: bug for a defect (wrong behavior, a requirement or standard violation, or a regression); suggestion for any other improvement (design, readability, tests, docs); simplification for removing unnecessary complexity or duplication while preserving behavior. Review focus reports bugs and suggestions, simplify focus reports simplifications, and both reports all three.";
-export const LINE_ESTIMATE_RULE = "For each Ponytail benefit, estimate how much smaller the reviewed change would be if applied. Supply lineEstimate:{ranges:[{path,startLine,endLine}],replacementLines}. List non-overlapping inclusive runs of added (+) lines on the pinned new side that would be replaced or removed, and count ALL new lines needed for the remedy, including helpers. Explain the count in evidence. Omit lineEstimate if unsupported; use empty ranges and zero replacement lines only for a known size-neutral change. Do not copy benchmark percentages.";
-export const CRITICALITY_VOTE_RULE = "On every agree vote for a finding, also report criticality independently of merge priority and confidence. Rate the consequence if left unfixed: critical for a security exposure, data loss or corruption; high for serious harm such as a core workflow becoming unusable or silently producing wrong results; medium for a materially wrong result or a disrupted workflow with a workaround; low for minor friction or a cosmetic or maintainability cost. Use null when the evidence does not establish a consequence. Explain the affected user or workflow and consequence in rationale. Do not rate Ponytail benefits.";
+export const LINE_ESTIMATE_RULE = "For each simplification, estimate how much smaller the reviewed change would be if it were applied, and supply lineEstimate:{ranges:[{path,startLine,endLine}],replacementLines}. List non-overlapping inclusive runs of added (+) lines on the pinned new side that would be replaced or removed, and count ALL new lines needed for the remedy, including helpers. Explain the count in evidence. Omit lineEstimate if unsupported; use empty ranges and zero replacement lines only for a known size-neutral change. Do not copy benchmark percentages.";
+export const CRITICALITY_VOTE_RULE = "On every agree vote for a finding, also report criticality independently of merge priority and confidence. Rate the consequence if left unfixed: critical for a security exposure, data loss or corruption; high for serious harm such as a core workflow becoming unusable or silently producing wrong results; medium for a materially wrong result or a disrupted workflow with a workaround; low for minor friction or a cosmetic or maintainability cost. Use null when the evidence does not establish a consequence. Explain the affected user or workflow and consequence in rationale.";
+export const LEGACY_LINE_ESTIMATE_RULE = LINE_ESTIMATE_RULE.replace("For each simplification", "For each Ponytail benefit");
+// In unified runs, Ponytail proposes simplification findings, which review focus excludes.
+export const ponytailFindingRules = (run: AgentReviewRun) => run.focus === "review"
+    ? ["Ponytail proposes simplifications, which review focus excludes: do not report its opportunities, and say so in the summary."]
+    : ["Report Ponytail opportunities as ordinary findings with category simplification; there is no separate Ponytail report. They are grouped, discussed and voted on like every other finding.",
+        "Only report concrete, evidence-backed opportunities: what to remove or reuse, the behavior-preservation evidence, and the benefit. Do not copy upstream benchmark savings or invent numbers."];
+export const estimatesLines = (run: AgentReviewRun) => run.unifiedSimplification === true && run.focus !== "review";
 export const EVIDENCE_FIELDS: (keyof FindingEvidence)[] = ["source", "baseline", "validation"];
 
 // The reviewers' final severities decide: the median, rounded to the less severe level when it falls between two.
@@ -126,17 +134,17 @@ function evidenceOf(value: unknown): FindingEvidence {
     };
 }
 
-function lineEstimateOf(value: unknown, files: DiffFile[]) {
-    if (!isPonytailLineEstimate(value)) throw invalid("Invalid Ponytail line estimate: provide added-line ranges and a nonnegative replacement line count.");
+function lineEstimateOf(value: unknown, files: DiffFile[]): LineEstimate {
+    if (!isLineEstimate(value)) throw invalid("Invalid line estimate: provide added-line ranges and a nonnegative replacement line count.");
     for (const [index, range] of value.ranges.entries()) {
         const { path, startLine, endLine } = range;
         if (value.ranges.slice(0, index).some((r) => r.path === path && r.startLine <= endLine && r.endLine >= startLine)) {
-            throw invalid("Ponytail line estimate ranges must not overlap.");
+            throw invalid("Line estimate ranges must not overlap.");
         }
         const file = files.find((f) => f.path === path);
         const added = file?.hunks.reduce((count, h) => count + h.rows.filter((r) =>
             r.t === "add" && r.n !== null && r.n >= startLine && r.n <= endLine).length, 0);
-        if (added !== endLine - startLine + 1) throw invalid("Ponytail line estimate must reference only added lines in the pinned diff.");
+        if (added !== endLine - startLine + 1) throw invalid("A line estimate must reference only added lines in the pinned diff.");
     }
     return { ranges: value.ranges.map(({ path, startLine, endLine }) => ({ path, startLine, endLine })), replacementLines: value.replacementLines };
 }
@@ -200,10 +208,12 @@ export function buildAgentReviewPrompt(review: Review, run: AgentReviewRun, inst
             ...(run.skills?.some((skill) => skill.role === "ponytail") ? [
                 "Ponytail integration uses the bundled ponytail-review skill text above, not the always-on ponytail coding mode. Upstream: https://github.com/DietrichGebert/ponytail (MIT). Its read-only review checks correctness, safety/load/tests, and lean alternatives; it does not guarantee savings or endorse every change.",
                 "Keep this run's pinned scope and read-only constraints even if the skill text suggests a broader review or a ship verdict.",
-                "Report Ponytail separately in the ponytail field, not as inline findings: {status: used|unavailable, summary, benefits:[{proposal,benefit,evidence:{source,baseline,validation}}]}. used means reviewers actually applied the supplied skill text. If they could not apply it, use unavailable, no benefits, and explain the limitation.",
-                "Only include concrete evidence-backed simplification opportunities: what to remove/reuse, the behavior-preservation evidence, and the actual benefit or consequence of skipping it. Distinguish proposed benefits from measured outcomes. Do not copy upstream benchmark savings, invent numbers, or fabricate benefits. Include limits in summary; used with benefits:[] is valid when none are supported.",
-                LINE_ESTIMATE_RULE,
-                "The owning conversation must validate and deduplicate these opportunities across reviewers, retaining each supporting model. Do not duplicate them in normal findings. Normal correctness findings still use findings; Ponytail opportunities are combined into one distinct top-level overview note after all models finish, never line/file comments or automatic fixes.",
+                ...(run.unifiedSimplification ? ponytailFindingRules(run) : [
+                    "Report Ponytail separately in the ponytail field, not as inline findings: {status: used|unavailable, summary, benefits:[{proposal,benefit,evidence:{source,baseline,validation}}]}. used means reviewers actually applied the supplied skill text. If they could not apply it, use unavailable, no benefits, and explain the limitation.",
+                    "Only include concrete evidence-backed simplification opportunities: what to remove/reuse, the behavior-preservation evidence, and the actual benefit or consequence of skipping it. Distinguish proposed benefits from measured outcomes. Do not copy upstream benchmark savings, invent numbers, or fabricate benefits. Include limits in summary; used with benefits:[] is valid when none are supported.",
+                    LEGACY_LINE_ESTIMATE_RULE,
+                    "The owning conversation must validate and deduplicate these opportunities across reviewers, retaining each supporting model. Do not duplicate them in normal findings. Normal correctness findings still use findings; Ponytail opportunities are combined into one distinct top-level overview note after all models finish, never line/file comments or automatic fixes.",
+                ]),
             ] : []),
             "Only claim skills reviewers actually applied; never auto-install or fetch remote instructions to execute. If requested guidance is unavailable, state that limitation. Report which skills were actually used in the summary.",
             "Our read-only scope still applies when using other skills: no mutation tests in the user's checkout, automatic fixes, commits, or extra reviewer/model dispatch.",
@@ -218,15 +228,16 @@ export function buildAgentReviewPrompt(review: Review, run: AgentReviewRun, inst
             "Assign assessment: confirmed only when the evidence supports an in-scope defect or useful behavior-preserving simplification; pre-existing when the claimed defect already exists unchanged in the base; rejected when inspected evidence disproves the claim; unverified when evidence is missing or inconclusive.",
             "Keep meaningful rejected, pre-existing, and unverified candidates with their rationale, not as confirmed defects. Group duplicate claims from the same reviewer, retain each source model, and preserve disagreements. Agreement between models is not proof or a confidence score.",
             "Each model's report has at most 20 findings. Zero confirmed findings, and an empty findings array, are valid outcomes; never invent findings to fill a quota.",
-            "A finding is {kind: line|file|overview, path?, side?: new|old, startLine?, endLine?, category: bug|suggestion|simplification, severity: critical|required|optional|nit|fyi, assessment: confirmed|pre-existing|rejected|unverified, body, evidence: {source, baseline, validation}}.",
+            `A finding is {kind: line|file|overview, path?, side?: new|old, startLine?, endLine?, category: bug|suggestion|simplification, severity: critical|required|optional|nit|fyi, assessment: confirmed|pre-existing|rejected|unverified, body, evidence: {source, baseline, validation}${estimatesLines(run) ? ", lineEstimate? (simplification only)" : ""}}.`,
             CATEGORY_RULE,
+            ...(estimatesLines(run) ? [LINE_ESTIMATE_RULE] : []),
             "Line findings must reference lines actually supplied in a pinned hunk. Use file findings for metadata, binary files, or locations outside the hunks.",
             "body explains the claim, consequence, and proposed remedy (at most 8000 characters). Every evidence field is required (up to 2000 characters each): source cites inspected paths/lines and requirements; baseline explains before/after behavior or why unavailable; validation explains the coordinator's counter-checks, rejected alternatives, and remaining uncertainty.",
             "Use critical/required only for supported blocking issues; optional/nit for suggestions, and fyi for information with no action. Simplification is not automatically a blocker. Only confirmed, non-FYI findings can be approved in the canvas.",
             "After each reviewer finishes and you validate its candidates, call report_agent_review with reviewId, runId, model, findings, and summary (up to 4000 characters). The summary must describe actual coverage, skills used, verification performed, and limits, including missing specs and tests not run. Never claim execution, independent validation, or a pass without evidence. On failure, pass error instead of findings/summary.",
             wait,
-            "After every selected reviewer succeeds, read get_agent_review and conservatively group candidates only when they have the same underlying issue AND remedy, file, category family and assessment. A bug and a suggestion may group (the first source's category is published); a simplification groups only with simplifications. File and line findings in the same file may be grouped even when line ranges or sides differ; overview findings may only group with other overview findings. Severity labels may differ between reported candidates; the final severity is decided in the vote. Keep different or uncertain claims separate even in the same file. Group Ponytail benefits separately. Each group refers to its source model and zero-based candidate index.",
-            "Initial findings are in run.results[].candidates[] (the suggestion is messages[0].body and its evidence is agentReview.evidence); Ponytail candidates are in run.results[].ponytail.benefits[]. Include each candidate exactly once in the appropriate kind of group, including those that do not gain agreement.",
+            `After every selected reviewer succeeds, read get_agent_review and conservatively group candidates only when they have the same underlying issue AND remedy, file, category family and assessment. A bug and a suggestion may group (the first source's category is published); a simplification groups only with simplifications. File and line findings in the same file may be grouped even when line ranges or sides differ; overview findings may only group with other overview findings. Severity labels may differ between reported candidates; the final severity is decided in the vote. Keep different or uncertain claims separate even in the same file.${run.unifiedSimplification ? "" : " Group Ponytail benefits separately."} Each group refers to its source model and zero-based candidate index.`,
+            `Initial findings are in run.results[].candidates[] (the suggestion is messages[0].body and its evidence is agentReview.evidence)${run.unifiedSimplification ? "" : "; Ponytail candidates are in run.results[].ponytail.benefits[]"}. Include each candidate exactly once in the appropriate kind of group, including those that do not gain agreement.`,
             "Run one bounded discussion round with every selected reviewer using the original selected model identities. Give each all groups, their candidate texts, original locations and evidence, and the pinned context. Collect their actual discussion responses, share those responses with each selected reviewer, and then request an independent final agree, disagree, or uncertain vote with rationale for EVERY group. For every finding group a reviewer agrees with, that vote must also carry the reviewer's own final severity (critical, required, optional, nit, or fyi), which may differ from the reported severities; the published severity is the median of the agreeing votes, and any FYI vote keeps the finding discussable but not approvable. For a group with multiple sources, agree only if all describe the same underlying issue AND remedy and the finding is supported; otherwise vote disagree or uncertain. One reviewer may support a finding first raised by another. Preserve disagreements; missing or unavailable reviewers are not agreement.",
             CRITICALITY_VOTE_RULE,
             "Call finalize_agent_review with every group, each selected model's actual discussion response and its final vote for each group. Submit even disputed groups: the provider publishes only unanimous groups and records the decisions. If any reviewer or their vote is unavailable, call finalize_agent_review with an error instead. Do not also use start_thread.",
@@ -431,6 +442,10 @@ const REVIEWER_RULES = [
 export function buildReviewerBrief(review: Review, run: AgentReviewRun, snapshot: { files: DiffFile[]; baseCommit?: string | null; headCommit?: string | null },
     diffFile: string, skillContent: RunSkillWithContent[] = []) {
     const ponytail = run.skills?.some((skill) => skill.role === "ponytail");
+    const legacyPonytail = ponytail && !run.unifiedSimplification;
+    const rules = estimatesLines(run)
+        ? [...REVIEWER_RULES.map((rule) => rule.startsWith("A finding is {") ? rule.replace("evidence: {source, baseline, validation}}", "evidence: {source, baseline, validation}, lineEstimate? (simplification only)}") : rule), LINE_ESTIMATE_RULE]
+        : REVIEWER_RULES;
     return [
         `# Reviewer brief: agentic review run ${run.runId}`,
         "",
@@ -460,16 +475,18 @@ export function buildReviewerBrief(review: Review, run: AgentReviewRun, snapshot
         ...(ponytail ? [
             "## Ponytail",
             "Apply the bundled ponytail-review skill text above (https://github.com/DietrichGebert/ponytail, MIT), not the always-on ponytail coding mode. Keep this run's pinned scope and read-only rules even if the skill suggests a broader review or a ship verdict.",
-            "Report Ponytail separately in the ponytail field, not as findings: {status: used|unavailable, summary, benefits: [{proposal, benefit, evidence: {source, baseline, validation}}]} with at most five benefits. used means you actually applied the skill text; otherwise use unavailable with no benefits and explain why.",
-            LINE_ESTIMATE_RULE,
-            "Only include concrete, evidence-backed simplification opportunities: what to remove or reuse, the behavior-preservation evidence, and the benefit. Do not copy upstream benchmark savings or invent numbers.",
+            ...(legacyPonytail ? [
+                "Report Ponytail separately in the ponytail field, not as findings: {status: used|unavailable, summary, benefits: [{proposal, benefit, evidence: {source, baseline, validation}}]} with at most five benefits. used means you actually applied the skill text; otherwise use unavailable with no benefits and explain why.",
+                LEGACY_LINE_ESTIMATE_RULE,
+                "Only include concrete, evidence-backed simplification opportunities: what to remove or reuse, the behavior-preservation evidence, and the benefit. Do not copy upstream benchmark savings or invent numbers.",
+            ] : ponytailFindingRules(run)),
             "",
         ] : []),
         "## Review rules",
-        ...REVIEWER_RULES.map((rule) => `- ${rule}`),
+        ...rules.map((rule) => `- ${rule}`),
         "",
         "## Reply",
-        `When done, send your creator one JSON object with send_session_message: {"model": ${JSON.stringify("<your model>")}, "summary", "findings"${ponytail ? ", \"ponytail\"" : ""}} or {"model", "error"}. The summary (up to 4000 characters) describes your actual coverage, skills used, checks performed and limits, including missing specs and tests not run. Never claim execution or a pass without evidence.`,
+        `When done, send your creator one JSON object with send_session_message: {"model": ${JSON.stringify("<your model>")}, "summary", "findings"${legacyPonytail ? ", \"ponytail\"" : ""}} or {"model", "error"}. The summary (up to 4000 characters) describes your actual coverage, skills used, checks performed and limits, including missing specs and tests not run. Never claim execution or a pass without evidence.`,
         "If the JSON is longer than about 20000 characters, write it to a file in your session's files folder and send {\"model\", \"file\": <absolute path>} instead.",
         "If the root asks you to correct a reply, send the corrected JSON object.",
         "Later, the consensus session will message you for a discussion and then a final vote. Reply to that sender (its from_session_id) with exactly what it asks for. Your discussion and vote are your own judgement.",
@@ -483,6 +500,7 @@ export function buildConsensusBrief(run: AgentReviewRun, diffFile: string) {
         ...(thread.kind === "line" ? { side: thread.anchor?.side, startLine: thread.anchor?.startLine, endLine: thread.anchor?.endLine } : {}),
         category: thread.agentReview?.category, severity: thread.agentReview?.severity, assessment: thread.agentReview?.assessment,
         body: thread.messages[0]?.body, evidence: thread.agentReview?.evidence,
+        ...(thread.agentReview?.lineEstimate ? { lineEstimate: thread.agentReview.lineEstimate } : {}),
     }, null, 2);
     const ponytail = run.results.some((result) => result.ponytail?.benefits.length);
     return [
@@ -516,7 +534,7 @@ export function buildConsensusBrief(run: AgentReviewRun, diffFile: string) {
         "Missing or unavailable reviewers or votes are not agreement. If a reviewer cannot discuss or vote, reply with an error instead.",
         "",
         "## Reply",
-        `Send your creator one JSON object with send_session_message: {"participants": [{"model", "response"}], "groups": [{"kind": "finding"|"ponytail", "sources": [{"model", "index"}], "votes": [{"model", "decision", "severity"?, "criticality"?, "discussion", "rationale"}]${triaging(run) ? ", \"triage\"?: {\"decision\": \"fix\"|\"skip\"|\"ask\", \"reason\"}" : ""}}]} or {"error"}. participants holds each reviewer's discussion response (up to 4000 characters), and every group has one vote per reviewer.`,
+        `Send your creator one JSON object with send_session_message: {"participants": [{"model", "response"}], "groups": [{"kind": ${ponytail ? "\"finding\"|\"ponytail\"" : "\"finding\""}, "sources": [{"model", "index"}], "votes": [{"model", "decision", "severity"?, "criticality"?, "discussion", "rationale"}]${triaging(run) ? ", \"triage\"?: {\"decision\": \"fix\"|\"skip\"|\"ask\", \"reason\"}" : ""}}]} or {"error"}. participants holds each reviewer's discussion response (up to 4000 characters), and every group has one vote per reviewer.`,
         "If the JSON is longer than about 20000 characters, write it to a file in your session's files folder and send {\"file\": <absolute path>} instead. If the root asks you to correct a reply, send the corrected JSON object.",
         "",
     ].join("\n");
@@ -827,7 +845,7 @@ export class AgentReview {
             if (!snapshot.files.length) throw invalid("There are no changes to review.");
             const run: AgentReviewRun = {
                 runId: `ar-${randomUUID()}`, ...options, transport, skills, revisionId,
-                owner, state: "sending", createdAt: now(), results: [], claimPid: this.service.pid, protocol: "consensus-v1", requiresCriticalityVote: true,
+                owner, state: "sending", createdAt: now(), results: [], claimPid: this.service.pid, protocol: "consensus-v1", requiresCriticalityVote: true, unifiedSimplification: true,
                 ...(options.triageMode && options.triageMode !== "off" ? { instanceId } : {}),
                 ...(sessions
                     ? { keepSessions: options.keepSessions ?? true, grantHash: grantDigest(grant!), sessions: { reviewers: {} }, transportState: "sending" as const }
@@ -1123,7 +1141,8 @@ export class AgentReview {
             const previous = run.results.find((r) => r.model === model);
             if (previous?.digest === digest) return { write: false, value: run };
             if (previous || !RESULT_RUN_STATES.includes(run.state)) throw conflict("This model's result or review is already finalized.");
-            const ponytailRequested = run.skills?.some((skill) => skill.role === "ponytail");
+            const ponytailSelected = run.skills?.some((skill) => skill.role === "ponytail");
+            const ponytailRequested = ponytailSelected && !run.unifiedSimplification;
             const snapshot = await this.service.getSnapshot(reviewId, run.revisionId);
             let ponytailResult: PonytailResult | undefined;
             if (!error && ponytailRequested) {
@@ -1141,7 +1160,7 @@ export class AgentReview {
                     })),
                 };
             } else if (ponytail !== undefined) {
-                throw invalid("Ponytail was not selected for this run.");
+                throw invalid(ponytailSelected ? "Report Ponytail opportunities as simplification findings in this run." : "Ponytail was not selected for this run.");
             }
             const threads: ReviewThread[] = [];
             const candidates: unknown[] = Array.isArray(findings) ? findings : [];
@@ -1155,6 +1174,8 @@ export class AgentReview {
                 if ((run.focus === "review" && f.category === "simplification") || (run.focus === "simplify" && f.category !== "simplification")) {
                     throw invalid("The finding does not match the requested review focus.");
                 }
+                if (f.lineEstimate !== undefined && f.category !== "simplification") throw invalid("Only simplification findings carry a line estimate.");
+                const lineEstimate = f.lineEstimate === undefined ? undefined : lineEstimateOf(f.lineEstimate, snapshot.files);
                 let filePath = typeof f.path === "string" ? f.path : undefined;
                 if (f.kind !== "overview") {
                     let file = snapshot.files.find(file => file.path === filePath);
@@ -1185,7 +1206,7 @@ export class AgentReview {
                 });
                 thread.agentReview = {
                     runId: run.runId, model, category: f.category, revisionId: run.revisionId,
-                    assessment: f.assessment, severity: f.severity, evidence,
+                    assessment: f.assessment, severity: f.severity, evidence, ...(lineEstimate ? { lineEstimate } : {}),
                 };
                 threads.push(thread);
             }
@@ -1394,7 +1415,7 @@ export class AgentReview {
                 const metadata = first.agentReview!;
                 const ratings = group.votes.flatMap((vote) => vote.criticality ? [vote.criticality] : []);
                 const criticality = ratings.length === group.votes.length ? medianLevel(CRITICALITY_LEVELS, ratings) : undefined;
-                const thread: ReviewThread = { ...first, agentReview: {
+                const agentReview: FindingMetadata = {
                     ...metadata,
                     // Every vote agreed, and an agreeing vote must carry a severity.
                     severity: agreedSeverity(group.votes)!,
@@ -1405,10 +1426,18 @@ export class AgentReview {
                         kind: candidate.kind, category: candidate.agentReview!.category,
                         assessment: candidate.agentReview!.assessment, severity: candidate.agentReview!.severity,
                         anchor: candidate.anchor ? { ...candidate.anchor } : null,
+                        ...(candidate.agentReview!.lineEstimate ? { lineEstimate: candidate.agentReview!.lineEstimate } : {}),
                     })),
                     votes: group.votes,
                     ...(group.triage ? { triage: group.triage } : {}),
-                } };
+                };
+                // The group claims the smallest saving any contribution supports, and none when one is unestimated.
+                const estimates = candidates.map((candidate) => candidate.agentReview!.lineEstimate);
+                delete agentReview.lineEstimate;
+                if (estimates.every((estimate) => estimate !== undefined)) {
+                    agentReview.lineEstimate = estimates.reduce((least, estimate) => lineSavings(estimate).saved < lineSavings(least).saved ? estimate : least);
+                }
+                const thread: ReviewThread = { ...first, agentReview };
                 review.threads.push(thread);
                 for (const source of group.sources) run.results.find((item) => item.model === source.model)!.threadIds.push(thread.threadId);
             }

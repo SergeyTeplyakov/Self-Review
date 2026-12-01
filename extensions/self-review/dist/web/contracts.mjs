@@ -19,12 +19,17 @@ export const SUGGESTED_REVIEWERS = ["mai-code-2", "gpt-6.2-sol", "gpt-6.2-astra"
 export function isRecord(value) {
     return value !== null && typeof value === "object" && !Array.isArray(value);
 }
-export function isPonytailLineEstimate(value) {
+export function isLineEstimate(value) {
     return isRecord(value) && typeof value.replacementLines === "number" && Number.isSafeInteger(value.replacementLines)
         && value.replacementLines >= 0 && value.replacementLines <= 1_000_000
         && Array.isArray(value.ranges) && value.ranges.length <= 20 && value.ranges.every((range) => isRecord(range) && typeof range.path === "string" && range.path.length > 0
         && typeof range.startLine === "number" && Number.isSafeInteger(range.startLine) && range.startLine > 0
         && typeof range.endLine === "number" && Number.isSafeInteger(range.endLine) && range.endLine >= range.startLine);
+}
+/** The added lines an estimate replaces, and how many fewer lines the change has once it is applied. */
+export function lineSavings(estimate) {
+    const replaced = estimate.ranges.reduce((n, r) => n + r.endLine - r.startLine + 1, 0);
+    return { replaced, saved: replaced - estimate.replacementLines };
 }
 export function isDeliveryMode(value) {
     return value === "immediate" || value === "batch" || value === "ask";

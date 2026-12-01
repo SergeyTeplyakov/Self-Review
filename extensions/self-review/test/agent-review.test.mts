@@ -25,6 +25,11 @@ const agreed = (reviewers: string[], severity = "required"): ConsensusVote[] => 
     model, decision: "agree", severity, criticality: "medium", discussion: "Reviewed the candidate and evidence.", rationale: "The recommendation is useful and supported.",
 }));
 const participants = (reviewers: string[]) => reviewers.map((model) => ({ model, response: "Discussed all candidates." }));
+// Runs started before simplification absorbed Ponytail keep a separate Ponytail report.
+const markLegacyPonytail = (store: InstanceType<typeof Store>) => store.updateReview("review", (review) => {
+    delete first(required(required(review).agentReviews)).unifiedSimplification;
+    return { review: required(review) };
+});
 
 async function finalizeAll(agent: AgentReviewType, reviewId: string, runId: string, groups?: ConsensusGroup[]) {
     const run = (await agent.input(reviewId, { runId })).run;
@@ -459,7 +464,8 @@ test("per-review skill overrides do not change defaults and Ponytail creates one
     assert.ok(run.skills);
     assert.equal(run.skills[0]?.role, "ponytail");
     assert.match(required(f.sent[0]).prompt ?? "", /not the always-on ponytail coding mode/);
-    assert.match(required(f.sent[0]).prompt ?? "", /not as inline findings/);
+    assert.match(required(f.sent[0]).prompt ?? "", /Report Ponytail opportunities as ordinary findings with category simplification/);
+    await markLegacyPonytail(f.store);
     const ponytail = { status: "used", summary: "Applied the bundled ponytail-review text; inspected both sides. No tests run.", benefits: [
         { proposal: "Reuse the existing formatter.", benefit: "Avoid maintaining two equivalent formatting paths.", evidence: finding.evidence,
             lineEstimate: { ranges: [{ path: "notes.md", startLine: 1, endLine: 1 }], replacementLines: 0 } },
@@ -475,7 +481,7 @@ test("per-review skill overrides do not change defaults and Ponytail creates one
     for (const ranges of [[{ ...range, endLine: 2 }], [range, range]]) {
         await assert.rejects(f.agent.report("review", { ...report, ponytail: { ...ponytail, benefits: [{
             ...ponytail.benefits[0], lineEstimate: { ranges, replacementLines: 0 },
-        }] } }), /Ponytail line estimate/);
+        }] } }), /line estimate/i);
     }
     await assert.rejects(f.agent.report("review", { ...report, ponytail: { ...ponytail, status: "unavailable" } }), /unavailable must have none/);
     await f.agent.report("review", { ...report, ponytail });
@@ -510,6 +516,7 @@ test("distinct agreed Ponytail groups remain separate opportunities in the overv
     const f = await fixture(t);
     setReviewSkills(f.agent, new ReviewSkills({ store: f.store }));
     const run = await f.agent.start("review", { ...input, skillNames: ["ponytail-review"] }, "c");
+    await markLegacyPonytail(f.store);
     const benefits = [
         { proposal: "Reuse the formatter.", benefit: "Avoid duplicate formatting.", evidence: finding.evidence },
         { proposal: "Remove the redundant conversion.", benefit: "Avoid unnecessary work.", evidence: finding.evidence },
@@ -531,6 +538,7 @@ test("Ponytail absence and failure are visible without fabricating a top-level b
     const f = await fixture(t);
     setReviewSkills(f.agent, new ReviewSkills({ store: f.store }));
     const run = await f.agent.start("review", { ...input, skillNames: ["ponytail-review"] }, "c");
+    await markLegacyPonytail(f.store);
     const report = { runId: run.runId, findings: [], summary };
     await f.agent.report("review", { ...report, model: models[0], ponytail: { status: "used", summary: "Loaded the skill; no supported benefits.", benefits: [] } });
     await f.agent.report("review", { ...report, model: models[1], ponytail: { status: "unavailable", summary: "Skill loading failed in this reviewer.", benefits: [] } });
@@ -545,6 +553,7 @@ test("Ponytail opportunities are not published when any reviewer is uncertain", 
     const f = await fixture(t);
     setReviewSkills(f.agent, new ReviewSkills({ store: f.store }));
     const run = await f.agent.start("review", { ...input, skillNames: ["ponytail-review"] }, "c");
+    await markLegacyPonytail(f.store);
     const ponytail = { status: "used", summary: "Inspected the diff.", benefits: [
         { proposal: "Reuse the helper.", benefit: "Avoid duplicate maintenance.", evidence: finding.evidence },
     ] };
@@ -566,6 +575,30 @@ test("empty skill override opts out despite saved defaults", async (t) => {
     assert.deepEqual(run.skills, []);
     assert.deepEqual((await f.store.readSettings()).reviewSkills, ["ponytail-review"]);
     await assert.rejects(f.agent.report("review", { runId: run.runId, model: models[0], findings: [], summary, ponytail: { status: "used", summary, benefits: [] } }), /not selected/);
+});
+
+test("new runs report Ponytail as simplification findings and publish the most conservative line estimate", async (t) => {
+    const f = await fixture(t);
+    setReviewSkills(f.agent, new ReviewSkills({ store: f.store }));
+    const run = await f.agent.start("review", { ...input, skillNames: ["ponytail-review"] }, "c");
+    assert.match(required(f.sent[0]).prompt ?? "", /lineEstimate:\{ranges/);
+    const report = { runId: run.runId, summary };
+    await assert.rejects(f.agent.report("review", { ...report, model: models[0], findings: [], ponytail: { status: "used", summary, benefits: [] } }),
+        /as simplification findings/);
+    const range = { path: "notes.md", startLine: 1, endLine: 1 };
+    await assert.rejects(f.agent.report("review", { ...report, model: models[0], findings: [{ ...finding, lineEstimate: { ranges: [range], replacementLines: 0 } }] }),
+        /Only simplification findings carry a line estimate/);
+    const simplification = (body: string, replacementLines?: number) => ({ ...finding, category: "simplification", severity: "optional", body,
+        ...(replacementLines === undefined ? {} : { lineEstimate: { ranges: [range], replacementLines } }) });
+    await f.agent.report("review", { ...report, model: models[0], findings: [simplification("Inline the helper.", 0), simplification("Reuse the formatter.", 0)] });
+    await f.agent.report("review", { ...report, model: models[1], findings: [simplification("Inline the helper.", 1), simplification("Reuse the formatter.")] });
+    await finalizeAll(f.agent, "review", run.runId, [0, 1].map((index) => ({
+        kind: "finding", sources: models.map((model) => ({ model, index })), votes: agreed(models, "optional"),
+    })));
+    const [estimated, unestimated] = (await f.service.getReview("review")).threads.map((thread) => required(thread.agentReview));
+    assert.deepEqual(estimated?.lineEstimate, { ranges: [range], replacementLines: 1 }, "the smallest saving any reviewer supports");
+    assert.deepEqual(estimated?.contributions?.map((c) => c.lineEstimate?.replacementLines), [0, 1]);
+    assert.equal(unestimated?.lineEstimate, undefined, "one unestimated contribution leaves the group unestimated");
 });
 test("saved-default runs use the same validated, revision-pinned pipeline and never ask for models again", async (t) => {
     const f = await fixture(t);
@@ -595,6 +628,7 @@ test("maximum Ponytail evidence stays available without overflowing the single o
     setReviewSkills(f.agent, new ReviewSkills({ store: f.store }));
     const reviewers = ["a", "b", "c", "d"];
     const run = await f.agent.start("review", { ...input, models: reviewers, skillNames: ["ponytail-review"] }, "c");
+    await markLegacyPonytail(f.store);
     for (const model of reviewers) {
         await f.agent.report("review", {
             runId: run.runId, model, findings: [], summary,
