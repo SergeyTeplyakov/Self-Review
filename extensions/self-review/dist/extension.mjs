@@ -213,6 +213,8 @@ async function ensureServer(instanceId, reviewId) {
 }
 async function openReview(ctx) {
     const input = inputOf(ctx);
+    if (input.designPreview !== undefined && input.designPreview !== true && input.designPreview !== false)
+        throw new CanvasError("invalid_input", "designPreview must be a boolean.");
     if (input.title !== undefined && typeof input.title !== "string")
         throw new CanvasError("invalid_input", "title must be a string.");
     const title = input.title;
@@ -262,7 +264,7 @@ async function openReview(ctx) {
     const active = review.threads.filter((t) => t.status === "active" && !archived.has(t.threadId)).length;
     return {
         title: `Review: ${review.title}`,
-        url: entry.server.url,
+        url: input.designPreview ? `${entry.server.url}&variant=dense` : entry.server.url,
         status: `${review.currentRevisionId ?? "no revision"} · ${active} active thread${active === 1 ? "" : "s"}`,
     };
 }
@@ -797,6 +799,7 @@ session = await joinSession({
                     exclude: { type: "array", items: { type: "string" }, description: "Pathspecs to exclude, e.g. agency.toml." },
                     includeUntracked: { type: "boolean", description: "Include untracked files (default true)." },
                     context: { type: "integer", minimum: 0, maximum: 50, description: "Context lines around changes (default 5)." },
+                    designPreview: { type: "boolean", description: "Opt in to the read-only review design lab in this panel. Default false; never changes the review or runs agents." },
                 },
                 additionalProperties: false,
             },

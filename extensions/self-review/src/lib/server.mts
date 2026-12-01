@@ -37,6 +37,9 @@ const STATIC: Record<string, [file: string, contentType: string]> = {
     "/settings-api.mjs": ["settings-api.mjs", "text/javascript; charset=utf-8"],
     "/review-commands.mjs": ["review-commands.mjs", "text/javascript; charset=utf-8"],
     "/agent-reviews-view.mjs": ["agent-reviews-view.mjs", "text/javascript; charset=utf-8"],
+    "/review-design-prototype-view.mjs": ["review-design-prototype-view.mjs", "text/javascript; charset=utf-8"],
+    "/review-design-prototype.mjs": ["review-design-prototype.mjs", "text/javascript; charset=utf-8"],
+    "/review-design-prototype.css": ["review-design-prototype.css", "text/css; charset=utf-8"],
 };
 const ASSET_FILES = [...new Set(Object.values(STATIC).map(([file]) => file))];
 const ASSET_DEBOUNCE_MS = 250;

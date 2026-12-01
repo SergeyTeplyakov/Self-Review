@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <meta name="description" content="An interactive, offline explanation of Self-Review: independent reviewers, shared evidence, unanimous findings, and your decisions.">
+    <title>Inside an agentic review · Self-Review</title>
+    <link rel="stylesheet" href="./styles.css">
+    <script type="module" src="./demo.js"></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#walkthrough">Skip to interactive walkthrough</a>
+    <div class="page">
+      <header class="masthead">
+        <a class="wordmark" href="#top" aria-label="Self-Review, top of page"><span class="logo" aria-hidden="true">⌘</span> Self-Review <span class="wordmark-note">/ field guide</span></a>
+        <span class="simulation-label"><span aria-hidden="true"></span> Interactive simulation</span>
+      </header>
+      <main id="top">
+        <section class="hero" aria-labelledby="title">
+          <div>
+            <p class="eyebrow">Inside the agentic review</p>
+            <h1 id="title">Independent eyes.<br><span>Shared evidence.</span> Your decision.</h1>
+          </div>
+          <p class="hero-copy">Follow a change from a pinned diff to a finding you can act on. Three reviewers work in parallel. Agreement is earned together.<br><strong>No agents run here. No code leaves your browser.</strong></p>
+        </section>
+
+        <section id="walkthrough" class="walkthrough" aria-labelledby="walkthrough-title">
+          <h2 id="walkthrough-title" class="sr-only">Interactive review walkthrough</h2>
+          <div class="toolbar">
+            <div class="playback" aria-label="Playback controls">
+              <button id="play" class="primary" type="button" disabled>Play walkthrough</button>
+              <button id="back" type="button" aria-label="Previous step" disabled>←</button>
+              <button id="next" type="button" aria-label="Next step" disabled>→</button>
+              <button id="restart" type="button" disabled>Restart</button>
+            </div>
+            <div class="scenario-control">
+              <label for="scenario">Explore a path</label>
+              <select id="scenario" disabled>
+                <option value="happy">Review → decisions</option>
+                <option value="stop">Stop a running review</option>
+                <option value="error">A reviewer fails</option>
+              </select>
+            </div>
+          </div>
+          <ol id="steps" class="steps" aria-label="Walkthrough steps"></ol>
+          <div class="step-heading">
+            <div><p id="step-count" class="eyebrow">A guided tour</p><h2 id="step-title">From parallel review to shared findings</h2></div>
+            <span id="run-status" class="status-pill">Simulation only</span>
+          </div>
+          <p id="step-description" class="step-description">Enable JavaScript to play the simulation. The explanation and full process remain available below.</p>
+          <p id="announcement" class="sr-only" aria-live="polite" aria-atomic="true"></p>
+
+          <div class="workspace">
+            <section class="map-panel" aria-label="Review flow diagram">
+              <div class="map-heading"><span class="eyebrow">The session map</span><span>Choose a node to look inside ↗</span></div>
+              <div id="flow" class="flow">
+                <svg id="connections" class="connections" aria-hidden="true"></svg>
+                <button class="node request" data-node="request" type="button" disabled>
+                  <span class="node-top"><span class="node-icon" aria-hidden="true">01</span><span class="node-status">Pinned input</span></span>
+                  <strong>Review request</strong><span>Same diff. Same scope. Same goal.</span>
+                </button>
+                <button class="node root" data-node="root" type="button" disabled>
+                  <span class="node-top"><span class="node-icon" aria-hidden="true">02</span><span class="node-status">Coordinator</span></span>
+                  <strong>Root session</strong><span>Launches, records, finalizes.</span>
+                </button>
+                <button class="node reviewer reviewer-a" data-node="reviewer-a" type="button" disabled>
+                  <span class="node-top"><span class="node-icon" aria-hidden="true">A</span><span class="node-status">Independent</span></span>
+                  <strong>mai-code-2</strong><span>Example reviewer A</span>
+                </button>
+                <button class="node reviewer reviewer-b" data-node="reviewer-b" type="button" disabled>
+                  <span class="node-top"><span class="node-icon" aria-hidden="true">B</span><span class="node-status">Independent</span></span>
+                  <strong>gpt-6.2-sol</strong><span>Example reviewer B</span>
+                </button>
+                <button class="node reviewer reviewer-c" data-node="reviewer-c" type="button" disabled>
+                  <span class="node-top"><span class="node-icon" aria-hidden="true">C</span><span class="node-status">Independent</span></span>
+                  <strong>gpt-6.2-astra</strong><span>Example reviewer C</span>
+                </button>
+                <span class="flow-caption fork-caption">FORK · independent read-only review</span>
+                <span class="flow-caption join-caption" id="join-caption">JOIN · reports return through the root</span>
+                <button class="node consensus" data-node="consensus" type="button" disabled>
+                  <span class="node-top"><span class="node-icon" aria-hidden="true">03</span><span class="node-status">Discussion + votes</span></span>
+                  <strong>Consensus child</strong><span>Groups duplicates. Rejoins the same reviewers.</span>
+                </button>
+                <span class="flow-caption publish-caption">Root finalizes → provider checks every vote</span>
+                <button class="node published" data-node="published" type="button" disabled>
+                  <span class="node-top"><span class="node-icon" aria-hidden="true">✓</span><span class="node-status">Unanimous only</span></span>
+                  <strong>Published findings</strong><span>Visible in your local review.</span>
+                </button>
+                <button class="node withheld" data-node="withheld" type="button" disabled>
+                  <span class="node-top"><span class="node-icon" aria-hidden="true">−</span><span class="node-status">Not unanimous</span></span>
+                  <strong>Not published</strong><span>Claims and vote reasons retained.</span>
+                </button>
+                <span class="flow-caption decision-caption">Two different questions · neither is another reviewer vote</span>
+                <button class="node triage" data-node="triage" type="button" disabled>
+                  <span class="node-top"><span class="node-icon" aria-hidden="true">↗</span><span class="node-status">What happens next?</span></span>
+                  <strong>Fix / skip / ask</strong><span>Action depends on your policy.</span>
+                </button>
+                <button class="node usefulness" data-node="usefulness" type="button" disabled>
+                  <span class="node-top"><span class="node-icon" aria-hidden="true">☆</span><span class="node-status">Was this useful?</span></span>
+                  <strong>Your usefulness vote</strong><span>Useful or not useful. Independently.</span>
+                </button>
+              </div>
+              <div class="legend"><span><i class="legend-active"></i> Current stage</span><span><i class="legend-complete"></i> Reached</span><span>Model labels are examples, not requirements.</span></div>
+            </section>
+            <aside class="inspector" aria-labelledby="inspector-title">
+              <p class="eyebrow">Under the hood</p>
+              <h3 id="inspector-title">The pinned request</h3>
+              <p id="inspector-role">The provider captures the review scope and revision before reviewers start.</p>
+              <dl>
+                <dt>Input</dt><dd id="inspector-input">Diff, base and head, paths, focus, goal or spec, and repository standards.</dd>
+                <dt>Output</dt><dd id="inspector-output">A reviewer brief and pinned diff, followed by one kickoff to the owning conversation.</dd>
+              </dl>
+              <div class="inspector-note"><span class="eyebrow">The important boundary</span><p id="inspector-boundary">A later working-tree edit does not silently replace the pinned diff.</p></div>
+              <div id="stage-note" class="stage-note"></div>
+              <p class="small-print">This map shows <strong>review sub-sessions</strong>, the default path. Background agents are an alternative transport, not additional reviewers.</p>
+            </aside>
+          </div>
+        </section>
+
+        <section class="evidence" aria-labelledby="evidence-title">
+          <div class="section-heading">
+            <div><p class="eyebrow">Follow the evidence</p><h2 id="evidence-title">A proposal is not a vote.</h2></div>
+            <p>Entirely invented examples. No source code, stored reviews, or real session IDs are used.</p>
+          </div>
+          <div id="evidence-summary" class="evidence-summary">The sample evidence appears as you advance the walkthrough.</div>
+          <div class="policy-control">
+            <label for="policy">After-review policy <span>(simulation)</span></label>
+            <select id="policy" disabled>
+              <option value="ask">Ask me before fixing</option>
+              <option value="fix">Discuss and fix clear findings</option>
+              <option value="read-only">Read-only review</option>
+            </select>
+          </div>
+          <div id="findings" class="findings"></div>
+          <p class="evidence-footnote">Publication means a finding is recorded in the local review, not posted to GitHub. It is <strong>not approval to fix</strong>, and agreement does not prove correctness.</p>
+        </section>
+
+        <section class="reading" aria-labelledby="reading-title">
+          <h2 id="reading-title">The short version</h2>
+          <ol>
+            <li><strong>Pin the question.</strong> Save the diff, scope, goal and standards. The owning conversation creates one root coordinating session.</li>
+            <li><strong>Fan out.</strong> The root tracks launches and creates one independent read-only sub-session per selected model. Each reports candidates with evidence; zero findings is valid.</li>
+            <li><strong>Join, then challenge.</strong> After all reports succeed, the root starts a consensus child. It groups only equivalent issues and remedies, asks the same reviewers to discuss, shares their responses, and obtains each reviewer’s final vote on every group.</li>
+            <li><strong>Publish selectively.</strong> The root submits the result. The provider requires every selected reviewer to agree. Disagreement or uncertainty keeps a group unpublished; missing participation is an error, never inferred agreement.</li>
+            <li><strong>Decide what to do.</strong> Unless read-only, the consensus child also records fix / skip / ask decisions for agreed findings. The provider routes eligible fixes according to the chosen policy. Questions return to you through the owning conversation.</li>
+            <li><strong>Rate usefulness separately.</strong> Your Useful / Not useful vote overrides the child’s usefulness assessment for that finding. It does not change the reviewers’ votes or authorize a fix.</li>
+          </ol>
+          <details><summary>What Stop and errors actually mean</summary>
+            <p><strong>Stop is a handshake, not a cosmetic toggle.</strong> The root archives its review children and confirms. The provider waits until launches are settled and required session shutdowns are verified. Unreadable or missing logs leave the run Stopping. If the root cannot confirm, the owning conversation handles the fallback. Unrelated work is not stopped.</p>
+            <p><strong>An unavailable reviewer is not a clean review.</strong> Successful reports remain saved, but a failed report blocks consensus. A missing discussion or vote also prevents successful finalization. Errors are reported explicitly; neither another model nor the consensus child may invent the missing participation.</p>
+          </details>
+          <details><summary>Scope, simplifications, and source of truth</summary>
+            <p>This compact guide focuses on normal findings in the sub-session path. Optional Ponytail opportunities have a separate unanimously agreed overview note, not approvable inline fixes. Background runs use the same selected reviewers for discussion and voting but have different dispatch, triage, and stop mechanics.</p>
+            <p>Maintainers: verify this guide against <code>docs/architecture.md</code>, the README’s “Review sub-sessions” section, <code>src/lib/agent-review.mts</code> and <code>types/review.d.ts</code> in the Self-Review extension. The local README includes build, test, and hosting instructions.</p>
+          </details>
+        </section>
+      </main>
+      <footer><span>Self-Review · a human-led review loop</span><span>Static. Offline-capable. No telemetry. No agent calls.</span></footer>
+      <noscript><p class="noscript">JavaScript is off. Read “The short version” above for the complete accessible explanation. Playback and node inspection require JavaScript.</p></noscript>
+    </div>
+  </body>
+</html>

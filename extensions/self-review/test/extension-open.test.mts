@@ -101,6 +101,11 @@ test("reopening a retired commit review without a usable origin keeps its path f
             const snapshot = required(await store.readSnapshot(reopenedId, reopened.currentRevisionId));
             assert.deepEqual(snapshot.files.map((f) => f.path), ["src/keep.ts"], `${instanceId}: the fallback review is not widened`);
         }
+        const preview = await canvas.open({ instanceId: "no-origin", input: { designPreview: true }, session: { workingDirectory: repo } });
+        assert.equal(new URL(preview.url).searchParams.get("variant"), "dense");
+        const standard = await canvas.open({ instanceId: "no-origin", input: {}, session: { workingDirectory: repo } });
+        assert.equal(new URL(standard.url).searchParams.get("variant"), null, "normal panels never opt into the prototype");
+        await assert.rejects(canvas.open({ instanceId: "no-origin", input: { designPreview: "yes" }, session: { workingDirectory: repo } }), /boolean/);
         assert.ok(host.logs.some(({ message, level }) => level === "warning" && message.includes("historical single-commit review")));
     } finally {
         for (const instanceId of ["no-origin", "gone-origin"]) await canvas.onClose?.({ instanceId });

@@ -1,9 +1,13 @@
 // Self review canvas client: renders the diff, inline threads, and composers; talks to the
 // per-instance loopback server with the token from the URL.
 import { createSettingsApi } from "./settings-api.mjs";
+import { isCriticality, isPonytailLineEstimate } from "./contracts.mjs";
 import { REVIEW_COMMANDS, reviewCommandSuggestions } from "./review-commands.mjs";
-import { agentReviewsView, isActiveAgentRun } from "./agent-reviews-view.mjs";
-import type { AgentCommentsView, AgentFinding, AgentReviewsView, AgentRunView } from "./agent-reviews-view.mjs";
+import { agentReviewsView, FINDING_SEVERITIES, isActiveAgentRun } from "./agent-reviews-view.mjs";
+import { isReviewDesign, REVIEW_DESIGNS, reviewDesignView } from "./review-design-prototype-view.mjs";
+import { reviewDesignHtml } from "./review-design-prototype.mjs";
+import type { DesignState } from "./review-design-prototype-view.mjs";
+import type { AgentCommentsView, AgentFinding, AgentReviewsView, AgentRunView, AgreementView, ProposalView, ReviewerView } from "./agent-reviews-view.mjs";
 import type { FindingTriage, InstructionMapping, PullRequestInfo, PullRequestStatus, ReviewCompletion, ReviewScope, TriageMode } from "../../types/contracts.js";
 import type {
     AgentReviewResult, AgentReviewRun, ConsensusVote, DiffSide, FindingEvidence, FindingMetadata, Lesson, Review, ReviewAnchor, ReviewGit,
@@ -299,6 +303,7 @@ function isMessage(value: unknown): value is ReviewMessage {
 function isFinding(value: unknown): value is FindingMetadata {
     if (!isRecord(value) || typeof value.model !== "string" || typeof value.category !== "string"
         || typeof value.assessment !== "string" || typeof value.severity !== "string"
+        || (value.criticality !== undefined && !isCriticality(value.criticality))
         || typeof value.revisionId !== "string" || typeof value.runId !== "string"
         || !isOptionalString(value.approvalMessageId)
         || (value.usefulness !== undefined && value.usefulness !== "useful" && value.usefulness !== "not-useful")) return false;
@@ -310,6 +315,7 @@ function isFinding(value: unknown): value is FindingMetadata {
     if (value.votes !== undefined && (!Array.isArray(value.votes) || !value.votes.every((vote) =>
         isRecord(vote) && typeof vote.model === "string" && ["agree", "disagree", "uncertain"].includes(String(vote.decision))
         && isOptionalString(vote.severity)
+        && (vote.criticality == null || isCriticality(vote.criticality))
         && typeof vote.discussion === "string" && typeof vote.rationale === "string"))) return false;
     if (value.triage !== undefined && (!isRecord(value.triage) || !["fix", "skip", "ask"].includes(String(value.triage.decision))
         || typeof value.triage.reason !== "string")) return false;
@@ -354,6 +360,7 @@ function isAgentReviewRun(value: unknown): value is AgentReviewRun {
     if (value.skills !== undefined && (!Array.isArray(value.skills) || !value.skills.every((skill) =>
         isRecord(skill) && typeof skill.name === "string" && isOptionalString(skill.release)))) return false;
     if (value.protocol !== undefined && value.protocol !== "consensus-v1") return false;
+    if (value.requiresCriticalityVote !== undefined && value.requiresCriticalityVote !== true) return false;
     if (value.triage !== undefined && (!isRecord(value.triage) || !["requested", "discussing", "completed", "failed"].includes(String(value.triage.state))
         || !isOptionalString(value.triage.childSessionId) || !isOptionalString(value.triage.error))) return false;
     if (value.consensus !== undefined && (!Array.isArray(value.consensus) || !value.consensus.every((group) =>
@@ -363,6 +370,7 @@ function isAgentReviewRun(value: unknown): value is AgentReviewRun {
         && Array.isArray(group.votes) && group.votes.every((vote) => isRecord(vote)
             && typeof vote.model === "string" && ["agree", "disagree", "uncertain"].includes(String(vote.decision))
             && isOptionalString(vote.severity)
+            && (vote.criticality == null || isCriticality(vote.criticality))
             && typeof vote.discussion === "string" && typeof vote.rationale === "string")))) return false;
     if (value.reviewerUsage !== undefined && (!isRecord(value.reviewerUsage) || !Object.values(value.reviewerUsage).every(isReviewerUsage))) return false;
     if (value.transport !== undefined && value.transport !== "sessions" && value.transport !== "background") return false;
@@ -386,6 +394,7 @@ function isAgentReviewRun(value: unknown): value is AgentReviewRun {
             && typeof result.ponytail.summary === "string" && Array.isArray(result.ponytail.benefits)
             && result.ponytail.benefits.every((benefit) => isRecord(benefit)
                 && typeof benefit.proposal === "string" && typeof benefit.benefit === "string"
+                && (benefit.lineEstimate === undefined || isPonytailLineEstimate(benefit.lineEstimate))
                 && isRecord(benefit.evidence) && typeof benefit.evidence.source === "string"
                 && typeof benefit.evidence.baseline === "string" && typeof benefit.evidence.validation === "string");
     });
@@ -560,10 +569,12 @@ function parseSkillCatalog(value: unknown): SkillCatalog {
 }
 
 const TOKEN = new URLSearchParams(location.search).get("t") ?? "";
+const requestedDesign = new URLSearchParams(location.search).get("variant");
+const designPreview = isReviewDesign(requestedDesign);
+const designState: DesignState = { variant: isReviewDesign(requestedDesign) ? requestedDesign : "dense", runId: "", tab: "findings", filter: "all", model: "", selected: "" };
 const STATUSES: ThreadStatus[] = ["active", "resolved", "wontfix", "closed"];
 const STALE_QUEUE_MS = 120000;
 const FINDING_ASSESSMENTS: Record<string, string> = { confirmed: "Confirmed", "pre-existing": "Pre-existing", rejected: "Rejected", unverified: "Unverified" };
-const FINDING_SEVERITIES: Record<string, string> = { critical: "Critical", required: "Required", optional: "Optional", nit: "Nit", fyi: "FYI" };
 // Singular and plural labels; "issue" is the category older runs used for bugs and suggestions alike.
 const FINDING_CATEGORIES: Record<string, [string, string]> = {
     bug: ["bug", "bugs"], suggestion: ["suggestion", "suggestions"], simplification: ["simplification", "simplifications"], issue: ["issue", "issues"],
@@ -1042,6 +1053,7 @@ function uuid() {
 // ---------- API ----------
 
 async function api(method: "GET" | "POST", path: string, body?: unknown): Promise<unknown> {
+    if (designPreview && method !== "GET") throw new Error("This design preview is read-only. Open the normal canvas to make changes.");
     const headers: Record<string, string> = { "X-MR-Token": TOKEN };
     if (state.review) headers["X-MR-Review"] = state.review.reviewId;
     if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -1321,6 +1333,10 @@ let viewRestored = false;
 function restoreView(): void {
     if (viewRestored || !state.review) return;
     viewRestored = true;
+    if (designPreview) {
+        state.view = { type: "agent-comments" };
+        return;
+    }
     try {
         const value: unknown = JSON.parse(sessionStorage.getItem(`sr:${state.review.reviewId}:view`) ?? "null");
         if (isView(value) && (value.type !== "history" || latestCompletion())) state.view = value;
@@ -2035,11 +2051,62 @@ async function runAgentReview(): Promise<void> {
 const currentAgentReviews = (): AgentReviewsView | null => state.review ? agentReviewsView(state.review, hasDraftReply) : null;
 
 function agentCommentsView(): string {
+    if (designPreview && state.review) return reviewDesignHtml(reviewDesignView(state.review, designState), designState, {
+        esc, md, duration: formatDuration, credits: formatCredits, current: agentReviewsHtml, status: agentReviewStatus,
+    });
     const view = currentAgentReviews();
     if (!view) return "";
     return `<div class="agent-reviews-heading"><h2>Agent reviews</h2>${agentReviewButtonHtml()}</div>`
         + `<p class="muted agent-comment-totals">Agent comments: <span aria-live="polite">${esc(view.totalsLabel)}</span>. Each run lists the findings it published; counts exclude replies and manual threads.</p>`
         + agentReviewsHtml();
+}
+
+function updateReviewDesign(action: string, value: string): void {
+    if (!designPreview) return;
+    const previousSelection = designState.selected;
+    const previousModel = designState.model;
+    if (action === "variant" && isReviewDesign(value)) {
+        designState.variant = value;
+        const url = new URL(location.href);
+        url.searchParams.set("variant", value);
+        history.replaceState(null, "", url);
+    } else if (action === "cycle") {
+        const direction = value === "-1" ? -1 : 1;
+        updateReviewDesign("variant", REVIEW_DESIGNS[(REVIEW_DESIGNS.indexOf(designState.variant) + direction + REVIEW_DESIGNS.length) % REVIEW_DESIGNS.length]);
+        return;
+    } else if (action === "run") {
+        designState.runId = value;
+        designState.selected = designState.model = "";
+        designState.filter = "all";
+    } else if (action === "tab" && (value === "findings" || value === "simplifications" || value === "models" || value === "audit")) {
+        designState.tab = value;
+    } else if (action === "filter" && (value === "all" || value === "open" || value === "reported")) {
+        designState.filter = value;
+        designState.tab = "findings";
+        designState.selected = "";
+    } else if (action === "select") {
+        designState.selected = designState.selected === value ? "" : value;
+    } else if (action === "model") {
+        designState.model = value;
+        designState.filter = "all";
+        designState.tab = "findings";
+        designState.selected = "";
+    }
+    renderMain();
+    const selector = action === "select" ? (designState.selected ? ".rd-detail" : `.rd-issue[data-value="${CSS.escape(previousSelection)}"]`)
+        : action === "run" ? "[data-design-run]"
+        : action === "variant" ? '.rd-switcher [aria-pressed="true"]'
+        : action === "model" ? (designState.variant === "dense" ? `.rd-model-btn[aria-label="Filter findings by ${CSS.escape(value || previousModel)}"]` : ".rd-filters")
+        : action === "filter" ? '.rd-filters [aria-pressed="true"]'
+        : action === "tab" && value === "models" && designState.variant === "scorecard" ? ".rd-models"
+        : '.rd-tabs [aria-pressed="true"]';
+    const focus = document.querySelector<HTMLElement>(selector);
+    if (focus) {
+        if (!focus.matches("button, select")) focus.tabIndex = -1;
+        focus.focus({ preventScroll: true });
+        if (action !== "variant" && action !== "run") focus.scrollIntoView({ block: "nearest" });
+    }
+    if (action === "variant" || action === "run") $("#main")?.scrollTo({ top: 0 });
 }
 
 // Open findings first, then the resolved and closed ones in a fold that remembers being opened.
@@ -2156,23 +2223,6 @@ function formatCredits(nanoAiu: number): string {
     return new Intl.NumberFormat(undefined, { maximumSignificantDigits: 3 }).format(nanoAiu / 1_000_000_000);
 }
 
-// Sub-session runs also pay for the root that coordinates them and the consensus session.
-function reviewCostHtml(run: AgentReviewRun): string {
-    const sessions = run.transport === "sessions";
-    const coordinators = sessions ? [run.sessions?.root, run.sessions?.consensus].flatMap((id) => id ? [run.sessionUsage?.[id]] : []) : [];
-    const parts = [...run.models.map((model) => run.reviewerUsage?.[model]), ...coordinators];
-    const usage = parts.flatMap((report) => report && report.status !== "unavailable" && report.totalNanoAiu !== undefined ? [report] : []);
-    if (!usage.length && isActiveAgentRun(run)) return "";
-    const complete = usage.length === parts.length && usage.every(report => report.status === "complete");
-    const amount = formatCredits(usage.reduce((sum, report) => sum + (report.totalNanoAiu ?? 0), 0));
-    const noun = sessions ? "Review" : "Reviewer";
-    const label = !usage.length ? `${noun} cost: unavailable` : complete ? `${noun} total: ${amount} AI credits` : `${noun} subtotal: ${amount} AI credits (partial)`;
-    const title = sessions
-        ? "Host-reported AI credits for the root, reviewer, and consensus sub-sessions. Excludes this conversation's request and implementing fixes."
-        : "Host-reported AI credits for the selected reviewers, including discussion and voting. Excludes the separate child session and implementation.";
-    return ` · <span title="${title}">${label}</span>`;
-}
-
 type SessionRole = "root" | "consensus";
 function sessionRoleActivity(run: AgentReviewRun, role: SessionRole): AgentActivity {
     const id = run.sessions?.[role];
@@ -2195,27 +2245,36 @@ function sessionRoleActivity(run: AgentReviewRun, role: SessionRole): AgentActiv
         : { phase: "incomplete", status: "Not started", detail: "The run ended before consensus started." };
 }
 
+function consensusAgreementsHtml(runId: string, agreements: AgreementView[], mixedOutcomes = false): string {
+    return `<ul class="agent-agreements">${agreements.map(({ key, title, body, location, label, votes, reporters, threadId }) => {
+        const outcome = `${threadId ? "Published" : "Not published"} · ${esc(label)}`;
+        return `<li><details data-history-key="${esc(`agreement:${runId}:${key}`)}"><summary>${esc(title)}${mixedOutcomes ? ` <span class="muted">· ${outcome}</span>` : ""}</summary>`
+            + (mixedOutcomes ? "" : `<p class="muted">${outcome}</p>`)
+            + `<p class="muted">${location ? `${esc(location)} · ` : ""}Proposed by ${esc(reporters.join(", ") || "unknown reviewer")}</p>${md(body)}`
+            + `<ul>${votes.map((vote) => `<li><strong>${esc(vote.model)}</strong>: ${esc(VOTE_LABELS[vote.decision])}`
+                + `${vote.severity ? ` · ${esc(FINDING_SEVERITIES[vote.severity] ?? vote.severity)}` : ""} — ${esc(vote.rationale)}`
+                + (vote.discussion ? `<details><summary>Discussion</summary><p class="review-summary">${esc(vote.discussion)}</p></details>` : "") + `</li>`).join("")}</ul>`
+            + (threadId ? `<button class="link" data-action="jump" data-thread="${esc(threadId)}">Open published comment</button>` : "")
+            + `</details></li>`;
+    }).join("")}</ul>`;
+}
+
 function sessionRoleRowHtml(run: AgentReviewRun, role: SessionRole): string {
     const activity = sessionRoleActivity(run, role);
     const id = run.sessions?.[role];
     const label = role === "root" ? "Root" : "Consensus";
-    return `<li class="agent-activity-row" data-phase="${activity.phase}" data-run="${esc(run.runId)}" data-role="${role}">`
-        + `<span class="agent-activity-icon">${CHILD_SESSION_ICON}</span>`
+    const header = `<span class="agent-activity-icon">${CHILD_SESSION_ICON}</span>`
         + `<span class="agent-activity-label" title="${esc(`${label} sub-session`)}">${label}<span class="muted"> (sub-session)</span></span>`
         + `<span class="agent-activity-status" title="${esc(activity.detail)}">${esc(activity.status)}</span>`
         + (isActiveAgentRun(run) ? "" : rowTimeHtml(sessionTime(run, id, role)))
-        + (id ? usageHtml(run, run.sessionUsage?.[id], `${role} sub-session`, `Reported AI-credit usage for the ${role} sub-session.`) : "")
-        + `</li>`;
+        + (id ? usageHtml(run, run.sessionUsage?.[id], `${role} sub-session`, `Reported AI-credit usage for the ${role} sub-session.`) : "");
+    return `<li class="agent-activity-row" data-phase="${activity.phase}" data-run="${esc(run.runId)}" data-role="${role}">`
+        + header + `</li>`;
 }
 
 function agentRunRowsHtml(run: AgentReviewRun, row: (model: string) => string): string {
     if (run.transport !== "sessions") return run.models.map(row).join("");
     return sessionRoleRowHtml(run, "root") + run.models.map(row).join("") + sessionRoleRowHtml(run, "consensus");
-}
-
-function runTookHtml(run: AgentReviewRun): string {
-    const took = durationBetween(run.createdAt, run.finishedAt);
-    return took ? ` · <span title="From the review request until the run finished">took ${esc(took)}</span>` : "";
 }
 
 function reportedAt(result: AgentReviewResult): string {
@@ -2338,18 +2397,19 @@ function agentRunSummary(run: AgentReviewRun): string {
     return `Active · ${reported} of ${run.models.length} reported`;
 }
 
-function agentActivityRowHtml(run: AgentReviewRun, model: string, details = ""): string {
+function agentActivityRowHtml(run: AgentReviewRun, model: string, details?: string, proposalLabel?: string | null): string {
     const activity = modelActivity(run, model);
     const child = model === FUSION_MODEL || run.transport === "sessions";
     const kind = run.transport === "sessions" ? "sub-session" : "child session";
-    return `<li class="agent-activity-row" data-phase="${activity.phase}" data-run="${esc(run.runId)}" data-model="${esc(model)}">`
-        + `<span class="agent-activity-icon">${child ? CHILD_SESSION_ICON : MODEL_ICON}</span>`
+    const header = `<span class="agent-activity-icon">${child ? CHILD_SESSION_ICON : MODEL_ICON}</span>`
         + `<span class="agent-activity-label" title="${esc(`${model}${child ? ` (${kind})` : ""}`)}">`
         + `<span class="mono">${esc(model)}</span>${child ? `<span class="muted"> (${kind})</span>` : ""}</span>`
-        + `<span class="agent-activity-status" title="${esc(activity.detail)}">${esc(activity.status)}</span>`
+        + `<span class="agent-activity-status" title="${esc(proposalLabel ? "Original proposals from this model's independent review. Publication decisions and votes are under Consensus." : activity.detail)}">${esc(proposalLabel ?? activity.status)}</span>`
         + rowTimeHtml(reviewerTime(run, model))
-        + reviewerUsageHtml(run, model)
-        + (details ? `<div class="agent-activity-result">${details}</div>` : "") + `</li>`;
+        + reviewerUsageHtml(run, model);
+    return `<li class="agent-activity-row" data-phase="${activity.phase}" data-run="${esc(run.runId)}" data-model="${esc(model)}">`
+        + (details !== undefined ? `<details class="agent-reviewer" data-history-key="${esc(`reviewer:${run.runId}:${model}`)}" data-default-open="true" open>`
+            + `<summary><span class="agent-row-heading">${header}</span></summary><div class="agent-activity-result">${details}</div></details>` : header) + `</li>`;
 }
 
 function agentActivityPanelHtml(runs: AgentReviewRun[]): string {
@@ -2474,43 +2534,6 @@ function agentReviewStatus(run: AgentReviewRun): string {
     return "Review closed";
 }
 
-// Each finding counts once; a human vote takes precedence over the child's recommendation.
-function agentReviewQualityHtml(run: AgentReviewRun, findings: AgentFinding[]): string {
-    if (run.state !== "completed") return "";
-    const ratings = findings.map(({ agentReview: f }) => f.usefulness ?? (f.triage?.decision === "fix" ? "useful" : f.triage?.decision === "skip" ? "not-useful" : undefined));
-    const useful = ratings.filter(r => r === "useful").length;
-    const notUseful = ratings.filter(r => r === "not-useful").length;
-    const rated = useful + notUseful;
-    const groups = run.consensus?.filter((group) => group.kind === "finding") ?? [];
-    const agreed = groups.filter((group) => group.votes.every((vote) => vote.decision === "agree"));
-    const severityVoted = agreed.filter((group) => group.votes.every((vote) => vote.severity !== undefined));
-    const split = severityVoted.filter((group) => new Set(group.votes.map((vote) => vote.severity)).size > 1).length;
-    const details: string[] = [];
-    if (!run.consensus) details.push("Older run: no reviewer votes were recorded");
-    else if (!groups.length) details.push("No candidate findings were reported");
-    else {
-        details.push(`${agreed.length} of ${countOf(groups.length, "candidate finding")} had every reviewer's agreement`);
-        details.push(severityVoted.length ? `severity unanimous on ${severityVoted.length - split}, split on ${split}`
-            : agreed.length ? "severity votes were not recorded (older run)" : "no severity to compare");
-    }
-    details.push(`${useful} useful · ${notUseful} not useful · ${findings.length - rated} not rated`);
-    if (run.triage) details.push("Your vote overrides the child assessment for that finding");
-    const label = rated ? `${useful}/${rated} useful`
-        : run.triage ? "Not rated yet" : !run.consensus ? "Not assessed"
-            : !groups.length ? "No findings"
-                : `${agreed.length}/${groups.length} agreed`;
-    return `<span class="agent-review-quality" title="${esc(details.join(" · "))}">Quality: ${esc(label)}</span>`;
-}
-
-function agentReviewCategoriesHtml(findings: AgentFinding[]): string {
-    const counts = new Map<string, number>();
-    for (const { agentReview } of findings) counts.set(agentReview.category, (counts.get(agentReview.category) ?? 0) + 1);
-    const rank = (category: string) => { const index = Object.keys(FINDING_CATEGORIES).indexOf(category); return index < 0 ? Infinity : index; };
-    const parts = [...counts].sort(([a], [b]) => rank(a) - rank(b))
-        .map(([category, count]) => `${count} ${FINDING_CATEGORIES[category]?.[count === 1 ? 0 : 1] ?? category}`);
-    return parts.length ? `<span class="muted agent-review-categories">${esc(parts.join(" · "))}</span>` : "";
-}
-
 // What the consensus sub-session (or the child session, for other runs) decided to do with the published findings.
 function agentReviewDecisionsHtml(run: AgentReviewRun, findings: AgentFinding[]): string {
     if (!run.triage) return "";
@@ -2527,31 +2550,6 @@ function agentReviewDecisionsHtml(run: AgentReviewRun, findings: AgentFinding[])
 
 const VOTE_LABELS: Record<ConsensusVote["decision"], string> = { agree: "confirmed", disagree: "rejected", uncertain: "unsure" };
 
-function candidateSummary(candidate: unknown): { location: string; text: string } {
-    if (!isRecord(candidate)) return { location: "", text: "The reviewer's report for this issue was not saved." };
-    const anchor = isRecord(candidate.anchor) ? candidate.anchor : null;
-    const location = anchor && typeof anchor.path === "string" ? `${anchor.path}${typeof anchor.startLine === "number" ? `:${anchor.startLine}` : ""}` : "";
-    const first = Array.isArray(candidate.messages) && isRecord(candidate.messages[0]) && typeof candidate.messages[0].body === "string" ? candidate.messages[0].body : "";
-    const paragraph = first.trim().split(/\n\s*\n/, 1)[0] ?? "";
-    return { location, text: paragraph.length > 400 ? `${paragraph.slice(0, 399)}…` : paragraph || "No description was saved." };
-}
-
-// Possible issues that some reviewer did not confirm are not published; each shows what was reported and every vote.
-function agentReviewDroppedHtml(run: AgentReviewRun): string {
-    const dropped = (run.consensus ?? []).filter((group) => group.kind === "finding" && group.votes.some((vote) => vote.decision !== "agree"));
-    if (!dropped.length) return "";
-    const items = dropped.map((group) => {
-        const source = group.sources[0];
-        const { location, text } = candidateSummary(source && run.results.find((result) => result.model === source.model)?.candidates?.[source.index]);
-        const reporters = [...new Set(group.sources.map((entry) => entry.model))].join(", ");
-        return `<li><p>${location ? `<span class="mono">${esc(location)}</span> ` : ""}${esc(text)} <span class="muted">Reported by ${esc(reporters)}.</span></p>`
-            + `<ul>${group.votes.map((vote) => `<li><span class="mono">${esc(vote.model)}</span>: ${esc(VOTE_LABELS[vote.decision])} — ${esc(vote.rationale)}</li>`).join("")}</ul></li>`;
-    });
-    const label = dropped.length === 1 ? "1 possible issue was dropped: the reviewers didn't all confirm it"
-        : `${dropped.length} possible issues were dropped: the reviewers didn't all confirm them`;
-    return `<details class="agent-review-dropped" data-history-key="${esc(`agent-dropped:${run.runId}`)}"><summary>${esc(label)}</summary><ul>${items.join("")}</ul></details>`;
-}
-
 // What the reviewers were asked to do: focus, the goal or guidance they were given, and the review skills supplied.
 function agentReviewSetupHtml(run: AgentReviewRun): string {
     const focus = run.focus === "both" ? "Bugs + simplifications" : run.focus === "simplify" ? "Simplifications" : "Bugs";
@@ -2560,6 +2558,7 @@ function agentReviewSetupHtml(run: AgentReviewRun): string {
         + (run.intent ? `<p class="review-summary">Goal and guidance given to reviewers: ${esc(run.intent)}</p>` : "")
         + (skills ? `<p class="review-summary">Review skills: ${skills}</p>` : "")
         + (!run.intent && !skills ? `<p class="muted">No goal, guidance, or review skills were supplied.</p>` : "")
+        + (run.transport === "sessions" ? `<ul class="agent-activity-list">${sessionRoleRowHtml(run, "root")}</ul>` : "")
         + `</details>`;
 }
 
@@ -2580,72 +2579,64 @@ function agentReviewSeverityHtml(findings: AgentFinding[]): string {
     return summaries.length ? `<p class="agent-review-severity">${esc(summaries.join(" · "))}</p>` : "";
 }
 
+function proposalHtml(item: ProposalView): string {
+    return (item.location ? `<p class="mono muted">${esc(item.location)}</p>` : "") + md(item.body)
+        + (item.evidence ? `<dl>${([["source", "Source"], ["baseline", "Baseline"], ["validation", "Validation / limits"]] as const)
+            .map(([key, label]) => `<dt>${label}</dt><dd>${md(item.evidence?.[key] ?? "")}</dd>`).join("")}</dl>` : "");
+}
+
+function independentReviewHtml(run: AgentReviewRun, reviewer: ReviewerView): string {
+    const result = run.results.find((r) => r.model === reviewer.model);
+    const report = reviewer.simplifications;
+    const details = (result?.error ? `<p class="err">${esc(result.error)}</p>` : "")
+        + `<h4>Coverage and verification</h4><p class="review-summary">${esc(result?.summary ?? "No coverage or verification summary recorded.")}</p>`
+        + (reviewer.proposalsNotice ? `<p class="muted">${esc(reviewer.proposalsNotice)}</p>` : "")
+        + `<ol class="agent-proposals">${reviewer.proposals.map((item, index) =>
+            `<li><details data-history-key="${esc(`candidate:${run.runId}:${reviewer.model}:${index}`)}"><summary>`
+            + (item.severity && Object.hasOwn(FINDING_SEVERITIES, item.severity) ? `<span class="badge" title="Severity proposed by this reviewer">${esc(FINDING_SEVERITIES[item.severity])}</span> ` : "")
+            + `${esc(item.title)}</summary>${proposalHtml(item)}</details></li>`).join("")}</ol>`
+        + (report ? `<details data-history-key="${esc(`simplifications:${run.runId}:${reviewer.model}`)}"><summary>Simplification proposals</summary>`
+            + `<p class="review-summary">${esc(report.summary)}</p>`
+            + report.benefits.map((b) => `<section><h4>${esc(b.proposal)}</h4>${proposalHtml({ title: b.proposal, body: b.benefit, evidence: b.evidence, location: "" })}</section>`).join("") + `</details>` : "");
+    return agentActivityRowHtml(run, reviewer.model, details, reviewer.proposalLabel);
+}
+
 function agentReviewsHtml(): string {
     const view = currentAgentReviews();
     const review = state.review;
     if (!view || !review) return "";
     const active = isActiveAgentRun;
-    const card = ({ run: r, findings, countLabel, revisionLabel, expanded, ...comments }: AgentRunView) => {
-        return `<details class="card agent-review-run" data-history-key="${esc(`agent-run:${r.runId}`)}" data-default-open="${expanded}"${expanded ? " open" : ""}>`
-        + `<summary><strong>${esc(agentReviewStatus(r))}</strong> <span class="pill" title="Open findings / all findings this run published">${esc(countLabel)}</span> ${agentReviewCategoriesHtml(findings)} ${agentReviewQualityHtml(r, findings)} <span class="muted">${esc(revisionLabel)}${runTookHtml(r)}${reviewCostHtml(r)}</span></summary>`
-        + agentReviewDecisionsHtml(r, findings)
-        + agentReviewSeverityHtml(findings)
+    const card = ({ run: r, findings, publishedGroups, unpublished, simplifications, ponytailOutcome, consensusLabel, consensusNotice,
+        reviewers, categoryLabel, quality, durationMs, cost, decisionsExpanded, countLabel, revisionLabel, expanded, ...comments }: AgentRunView) => {
+        return `<article class="card agent-review-run" data-run="${esc(r.runId)}"><header class="agent-run-summary">`
+        + `<div class="agent-run-headline"><strong>${esc(agentReviewStatus(r))}</strong><span class="pill" title="Active comments / all findings this run published">${esc(countLabel)}</span>`
+        + (categoryLabel ? `<span>${esc(categoryLabel)}</span>` : "")
+        + (durationMs !== null ? `<span title="Wall-clock time from the request until the run finished">Duration: ${esc(formatDuration(durationMs))}</span>` : "")
+        + `<span title="${esc(cost.detail)}">${esc(cost.label)}${cost.amount !== null ? `: ${esc(formatCredits(cost.amount))}` : ""}</span>`
+        + (ponytailOutcome ? `<span>Ponytail: ${esc(ponytailOutcome)}</span>` : "") + `</div>`
+        + `<span class="agent-run-meta muted">${quality ? `<span class="agent-review-quality" title="${esc(quality.detail)}">Quality: ${esc(quality.label)}</span>` : ""}`
+        + `<span>Revision: ${esc(revisionLabel)}</span></span></header>`
+        + `<details class="agent-run-details" data-history-key="${esc(`agent-run:${r.runId}`)}" data-default-open="${expanded}"${expanded ? " open" : ""}><summary>Run details</summary>`
         + (r.error ? `<p class="err">${esc(r.error)}</p>` : "")
+        + `<details class="agent-run-section" data-history-key="${esc(`independent:${r.runId}`)}" data-default-open="true" open><summary>Independent reviews</summary>`
+        + `<ul class="agent-activity-list">${reviewers.map((reviewer) => independentReviewHtml(r, reviewer)).join("")}</ul></details>`
+        + `<details class="agent-run-section agent-consensus" data-history-key="${esc(`consensus:${r.runId}`)}"><summary>Consensus${consensusLabel ? ` · ${esc(consensusLabel)}` : ""}</summary>`
+        + (r.transport === "sessions" ? `<ul class="agent-activity-list">${sessionRoleRowHtml(r, "consensus")}</ul>` : "")
+        + (consensusNotice ? `<p class="muted">${esc(consensusNotice)}</p>` : "")
+        + publishedGroups.map(({ severity, label, entries }) => `<section class="agent-severity-group" data-severity="${esc(severity)}">`
+            + `<h4>${esc(label)} <span class="muted">· ${countOf(entries.length, "finding")}</span></h4>`
+            + consensusAgreementsHtml(r.runId, entries) + `</section>`).join("")
+        + (unpublished.length ? `<details class="agent-review-dropped" data-history-key="${esc(`agent-dropped:${r.runId}`)}"><summary>Not published · ${countOf(unpublished.length, "finding")}</summary>${consensusAgreementsHtml(r.runId, unpublished)}</details>` : "")
+        + (simplifications.length ? `<details data-history-key="${esc(`consensus-simplifications:${r.runId}`)}"><summary>Simplification proposals</summary>${consensusAgreementsHtml(r.runId, simplifications, true)}</details>` : "")
+        + `</details>`
+        + `<details class="agent-run-section" data-history-key="${esc(`decisions:${r.runId}`)}" data-default-open="${decisionsExpanded}"${decisionsExpanded ? " open" : ""}><summary>Decisions and comment status</summary>`
+        + agentReviewDecisionsHtml(r, findings) + agentReviewSeverityHtml(findings)
         + (findings.length ? `<h4>Comments</h4>${agentRunCommentsHtml(comments, `agent-closed:${r.runId}`)}` : "")
-        + agentReviewDroppedHtml(r)
+        + `</details>`
         + agentReviewSetupHtml(r)
-        + `<h4>Reviewers</h4><ul class="agent-activity-list">${agentRunRowsHtml(r, (model) => {
-            const result = r.results.find((x) => x.model === model);
-            let outcome = "";
-            if (result) {
-                const error = result.error?.trim();
-                if (isFailedResult(result)) {
-                    if (error && shortError(error) !== error) outcome += `<details><summary>Error details</summary><p class="review-summary">${esc(error)}</p></details>`;
-                } else {
-                    const counts: Record<string, number> = {};
-                    for (const id of result.threadIds) {
-                        const assessment = findAnyThread(id)?.agentReview?.assessment;
-                        const key = typeof assessment === "string" && Object.hasOwn(FINDING_ASSESSMENTS, assessment) ? assessment : "unverified";
-                        counts[key] = (counts[key] ?? 0) + 1;
-                    }
-                    if (result.threadIds.length) outcome += Object.keys(FINDING_ASSESSMENTS).filter((key) => counts[key]).map((key) => `${counts[key]} ${key}`).join(", ");
-                    outcome += `<details><summary>Coverage and verification</summary><p class="review-summary">${esc(result.summary ?? "No coverage or verification summary recorded.")}</p></details>`;
-                    if (result.ponytail) {
-                        const report = result.ponytail;
-                        const groupFor = (index: number) => r.consensus?.find((group) => group.kind === "ponytail"
-                            && group.sources.some((source) => source.model === model && source.index === index));
-                        const isAgreed = (index: number) => {
-                            const group = groupFor(index);
-                            return !!group && group.votes.length === r.models.length && group.votes.every((vote) => vote.decision === "agree");
-                        };
-                        const agreedCount = r.protocol === "consensus-v1"
-                            ? report.benefits.filter((_, index) => isAgreed(index)).length : report.benefits.length;
-                        const ponytailStatus = report.status !== "used" ? "unavailable / not loaded"
-                            : r.protocol === "consensus-v1" && active(r) ? "awaiting consensus"
-                                : agreedCount ? `${agreedCount} ${r.protocol === "consensus-v1" ? "agreed" : "supported"} opportunities`
-                                    : r.protocol === "consensus-v1" ? "no agreed opportunities" : "no supported benefits";
-                        outcome += `<details><summary>Ponytail: ${ponytailStatus}</summary>`
-                            + `<p class="review-summary">${esc(report.summary)}</p>`
-                            + report.benefits.map((entry, index) => {
-                                const status = r.protocol !== "consensus-v1" ? ""
-                                    : isAgreed(index) ? "Agreed"
-                                        : groupFor(index) ? "Not agreed (not published)"
-                                            : active(r) ? "Awaiting consensus (not published)" : "Not finalized (not published)";
-                                return `<div class="review-summary"><strong>${esc(entry.proposal)}</strong>${status ? ` <span class="muted">${esc(status)}</span>` : ""}<p>${esc(entry.benefit)}</p><p>Source: ${esc(entry.evidence.source)}<br>Baseline: ${esc(entry.evidence.baseline)}<br>Validation/limits: ${esc(entry.evidence.validation)}</p></div>`;
-                            }).join("")
-                            + (r.consensus?.filter((group) => group.kind === "ponytail"
-                                && group.sources.some((source) => source.model === model)
-                                && group.votes.every((vote) => vote.decision === "agree")).map((group) =>
-                                `<p>${group.votes.map((vote) => `${esc(vote.model)}: ${esc(vote.decision)} — ${esc(vote.rationale)}`).join("<br>")}</p>`).join("") ?? "")
-                            + `</details>`;
-                    }
-                }
-            }
-            return agentActivityRowHtml(r, model, outcome);
-        })}</ul>`
         + (r.state === "stopping" ? `<button data-action="agent-review-stop" data-run="${esc(r.runId)}" title="Retry the stop request if the run remains stopping.">Retry stop request</button>`
             : active(r) ? `<button data-action="agent-review-stop" data-run="${esc(r.runId)}" title="Stop this review and wait for its reviewers to finish before starting another.">Stop review</button>` : "")
-        + `</details>`;
+        + `</details></article>`;
     };
     return `<h3>Review runs</h3>`
         + (view.unreviewedNotice ? `<p class="muted">${esc(view.unreviewedNotice)}</p>` : "")
@@ -4107,6 +4098,14 @@ async function onClick(e: MouseEvent): Promise<void> {
     const value = (name: string) => dataValue(target, name);
     const action = value("action");
     try {
+        if (action.startsWith("design-")) {
+            updateReviewDesign(action.slice(7), value("value"));
+            return;
+        }
+        if (designPreview && target.closest(".rd-lab")) {
+            toast("This design preview is read-only. Use the normal canvas for actions.");
+            return;
+        }
         switch (action) {
             case "remove-image": {
                 const key = value("key");
@@ -4469,6 +4468,10 @@ async function onClick(e: MouseEvent): Promise<void> {
 async function onChange(e: Event): Promise<void> {
     const el = e.target;
     if (!(el instanceof HTMLInputElement || el instanceof HTMLSelectElement)) return;
+    if (designPreview && el instanceof HTMLSelectElement && el.matches("[data-design-run]")) {
+        updateReviewDesign("run", el.value);
+        return;
+    }
     if (state.dialog?.type === "configure" && el.dataset?.index !== undefined) {
         const index = Number(el.dataset.index);
         const mapping = state.dialog.instructionMappings[index];
@@ -4591,6 +4594,10 @@ async function onPaste(event: ClipboardEvent): Promise<void> {
     const files = Array.from(event.clipboardData?.files ?? []).filter((file) => file.type.startsWith("image/"));
     if (!files.length) return;
     event.preventDefault();
+    if (designPreview) {
+        toast("This design preview is read-only. Open the normal canvas to attach images.", true);
+        return;
+    }
     const key = field.dataset.composer;
     const reviewId = state.review.reviewId;
     if (imageUploads.has(key)) return;
@@ -4627,6 +4634,14 @@ async function onPaste(event: ClipboardEvent): Promise<void> {
 }
 
 function onKeyDown(e: KeyboardEvent): void {
+    if (designPreview && state.view.type === "agent-comments" && !state.dialog
+        && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey
+        && (e.key === "ArrowLeft" || e.key === "ArrowRight")
+        && e.target instanceof Element && !e.target.closest("input, textarea, select, [contenteditable], pre")) {
+        e.preventDefault();
+        updateReviewDesign("cycle", e.key === "ArrowLeft" ? "-1" : "1");
+        return;
+    }
     if (state.dialog) {
         if (e.key === "Escape") {
             e.preventDefault();
