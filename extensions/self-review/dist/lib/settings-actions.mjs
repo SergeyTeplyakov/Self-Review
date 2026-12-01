@@ -22,7 +22,7 @@ export function settingsActions({ settings, changed, guard, }) {
         },
         {
             name: "set_agent_review_settings",
-            description: "Save user-selected review defaults across repositories, or clear them with defaults:null. Only on the user's explicit configuration request. Never select paid models on the user's behalf.",
+            description: "Save user-selected review defaults across repositories, or clear them with defaults:null. Only on the user's explicit configuration request. Save only models the user chose.",
             inputSchema: {
                 type: "object",
                 properties: { defaults: { anyOf: [agentReviewSettingsSchema, { type: "null" }] } },

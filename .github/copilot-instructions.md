@@ -50,7 +50,7 @@ Spec and Standards checks without editing the Overview, worktree, or issues.
 
 # Authorization
 
-Completing a change never implies running paid agent reviews, pushing, opening or
+Completing a change never implies running agent reviews, pushing, opening or
 merging a pull request, replacing or reloading the user-wide provider, or
 publishing a release; each needs its own authorization. Invoking `create-pr`
 authorizes the stages its resolved inputs allow.

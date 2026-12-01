@@ -989,7 +989,7 @@ test("agent review is opt-in and its dialog collects models, focus, and guidance
     await click("agent-review");
     const d = required(app.state.dialog);
     assert.equal(d.type, "agent-review");
-    assert.equal(d.models, "", "no paid model is implicitly selected");
+    assert.equal(d.models, "", "no model is implicitly selected");
     assert.equal(d.intent, "");
     assert.equal(d.revisionId, "r1");
     assert.match(app.node("#dialog").innerHTML, /may consume credits/);

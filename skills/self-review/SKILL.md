@@ -89,8 +89,11 @@ publication.
 
 ## Run an opt-in agent review
 
-Only run agent review when the user explicitly requests it. It may consume
-credits. Use the user's exact selected model IDs and review focus. Discover
+Only run agent review when the user explicitly requests it. Each run spends AI
+credits. When you ask the user whether to start one, keep each choice label to
+its action, such as "Run a new agentic review now", and state the cost in the
+question in AI credits, with a figure when you know one, such as "The last run
+used 824 AI credits." Use the user's exact selected model IDs and review focus. Discover
 `get_agent_review_settings` and check for saved user defaults before asking for
 choices. On an explicit review request, use saved defaults with
 `run_agent_review` and `useDefaults: true` without asking again unless the user
@@ -113,8 +116,8 @@ permissions, or approve fixes.
 
 On an explicit configuration request, discover `set_agent_review_settings` to
 save models, focus, optional guidance, and `skipDialog` for this user across
-repositories, or clear them with `defaults: null`. Do not choose paid models on
-the user's behalf. `skipDialog` controls the Run button's configuration dialog;
+repositories, or clear them with `defaults: null`. Save only the models the user
+names. `skipDialog` controls the Run button's configuration dialog;
 it does not cause a review on canvas open.
 
 Discover `run_agent_review`, `get_agent_review`, and `report_agent_review` from

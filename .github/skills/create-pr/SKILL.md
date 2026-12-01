@@ -88,7 +88,7 @@ without changing it. Never retarget a panel another session owns; coordinate
 with its owner. Confirm the canvas captured the pushed head and intended diff,
 and exercise the behavior the change touches. If the canvas cannot be opened or
 verified, report the limitation rather than claiming success. This checkpoint
-does not itself authorize a paid review.
+does not itself authorize an agentic review.
 
 1. Commit only the intended changes, following repository conventions. Before
    pushing, verify the commit and working tree. Push the feature branch normally;

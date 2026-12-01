@@ -24,7 +24,7 @@ verifiable from a primary source is marked **Unverified**.
 - **Legacy decision: GitHub tolerates unrated findings (supports option a).** Copilot severity is
   nullable ("or null if unavailable"), and the insights docs say some comments "can lack a recorded
   severity", so breakdown counts need not sum to the total. No backfill action was found.
-- **No evidence of a user-triggered, paid "rate older findings" action** (option b). The nearest analog is
+- **No evidence of a user-triggered "rate older findings" action that spends AI credits** (option b). The nearest analog is
   an automatic AI evaluation of each Copilot comment when the PR merges (addressed or not).
 - **Re-rating on metadata change is undocumented.** Code scanning translates score to level "when
   displaying alerts"; Dependabot severity belongs to the advisory. Whether existing alerts re-rate is **Unverified**.
@@ -197,7 +197,7 @@ Dismissing with a reason lets you merge; the finding stays in the backlog.
   not user-triggered, and about outcome, not severity; (2) Code Quality runs an AI scan on recently merged
   files ("Recent suggestions") ([docs](https://docs.github.com/en/code-security/how-tos/maintain-quality-code/fix-findings-in-recent-merges)).
   Whether those AI suggestions carry a severity label: **Unverified**.
-- **No paid, user-initiated retro-rating action** was found anywhere in the docs or changelog searched.
+- **No user-initiated retro-rating action that spends AI credits** was found anywhere in the docs or changelog searched.
 
 ## 6. Ordering and filtering
 

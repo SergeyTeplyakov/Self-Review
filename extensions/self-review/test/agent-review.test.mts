@@ -436,7 +436,7 @@ test("user review defaults persist across providers without changing repository 
     const reopened = new SettingsService({ store: new Store(f.root) });
     assert.deepEqual(await reopened.getAgentReview(), defaults);
     assert.deepEqual((await f.store.readSettings()).repos.first, { learning: "suggest", delivery: "batch" });
-    assert.equal(f.sent.length, 0, "configuration never dispatches a paid review");
+    assert.equal(f.sent.length, 0, "configuration never dispatches an agent review");
     const before = await readFile(f.store.settingsFile(), "utf8");
     for (const patch of [{ models: [] }, { models: [...models, models[0]] }, { focus: "fix" }, { skipDialog: "yes" }, { intent: "x".repeat(4001) }]) {
         await assert.rejects(settings.updateAgentReview({ ...defaults, ...patch }));

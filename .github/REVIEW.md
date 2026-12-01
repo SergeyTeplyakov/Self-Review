@@ -3,7 +3,7 @@
 Follow this checklist whenever you review a change to this repository in the
 Self-Review canvas, including step 4 of
 [`create-pr`](skills/create-pr/SKILL.md). It adds to the repository
-instructions and the self-review skill. It does not authorize fixes, paid agent
+instructions and the self-review skill. It does not authorize fixes, agent
 reviews, pushes, or issue changes.
 
 Check the change on two axes and report each under its own heading, so a pass on

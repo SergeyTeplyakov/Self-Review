@@ -241,7 +241,7 @@ Open **Review settings** in the **Agentic review** panel and select the **Review
 
 Addy's skills guide normal review findings. Ponytail review is distinct from the session-wide `ponytail` coding mode: its upstream read-only workflow checks correctness, safety/load/tests, and lean alternatives. In Self-Review, selected reviewers report separately whether they applied it and list only validated simplification opportunities with concrete benefits and source/baseline/validation evidence. After discussion and unanimous agreement, supported opportunities are deduplicated into **one top-level overview note**, not inline comments or approvable fixes. Each agreed group appears once with its contributors; each reviewer's full wording and evidence remain in the run's Ponytail details, including pending and unpublished opportunities labeled by consensus status. Without unanimous participation or agreed benefits, no benefits comment is created; the run shows the limitation. Proposed savings are not implemented or measured outcomes, and upstream benchmark numbers do not establish benefits for your change.
 
-You can still ask for other installed host skills in the review guidance field. Reviews name only skills actually applied. Skills do not authorize mutation tests, automatic fixes, extra model calls, commits, publication, or paid reviews; each run still requires explicit authorization.
+You can still ask for other installed host skills in the review guidance field. Reviews name only skills actually applied. Skills do not authorize mutation tests, automatic fixes, extra model calls, commits, publication, or agent reviews; each run still requires explicit authorization.
 
 The built-in review approach draws on [Addy's evidence-based review and simplification workflows](https://github.com/addyosmani/agent-skills), [Matt Pocock's standards/spec separation](https://github.com/mattpocock/skills/tree/main/skills/engineering/code-review), and [poteto's adversarial review perspectives](https://github.com/poteto/noodle/tree/main/.agents/skills/adversarial-review). It works without installing those skills.
 
@@ -309,7 +309,7 @@ actual worktree and comparison, preserves scope/filters, and reuses a matching
 panel and reads its checkout, scope and revision to verify the result. Open
 panels refresh themselves on checkout changes; manual refresh is a fallback,
 not a per-edit agent responsibility. Read-only work, explicit opt-outs, and comment-processing review loops
-are excluded. Opening a diff never starts a paid agent review or authorizes
+are excluded. Opening a diff never starts an agent review or authorizes
 commits or publication.
 
 This is **advisory agent guidance**, not a guaranteed automatic-open feature:
