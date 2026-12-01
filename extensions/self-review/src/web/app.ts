@@ -2185,7 +2185,7 @@ function agentRunFindingsHtml(d: AgentRunDetail): string {
     const filters = `<div class="ar-filters"><nav aria-label="Finding filters">`
         + agentRunButton(`All · ${d.findings.length}`, "filter", "all", s.filter === "all")
         + agentRunButton(`Open · ${d.open}`, "filter", "open", s.filter === "open")
-        + agentRunButton(`Fix reported · ${d.reported}`, "filter", "reported", s.filter === "reported") + `</nav>`
+        + agentRunButton(`Fixed · ${d.reported}`, "filter", "reported", s.filter === "reported") + `</nav>`
         + (s.model ? `<span>By ${esc(s.model)} ${agentRunButton("Clear", "model", "", null)}</span>` : "")
         + `<span class="ar-subtle">${d.filtered.length} shown</span></div>`;
     const row = (f: RunFinding) => {
@@ -2193,7 +2193,7 @@ function agentRunFindingsHtml(d: AgentRunDetail): string {
         return `<button type="button" class="ar-issue${selected ? " is-selected" : ""}" data-action="agent-run-select" data-value="${esc(f.id)}" aria-expanded="${selected}">`
             + `<span class="ar-issue-top"><span class="ar-tags">${agentRunTagsHtml(f, false)}${f.contributors.map((m) => agentRunChip(d, m)).join("")}`
             + (hasDraftReply(f.id) ? `<span class="ar-tag">Unposted reply</span>` : "") + `</span>`
-            + `<span class="ar-disposition">${esc(f.disposition)}</span></span>`
+            + `<span class="ar-disposition" title="${esc(f.dispositionNote)}">${esc(f.disposition)}</span></span>`
             + `<strong class="ar-issue-title">${esc(f.title)}</strong><span class="ar-path">${esc(f.location)}</span></button>`
             + (selected ? agentFindingDetailHtml(d, f) : "");
     };
@@ -2215,7 +2215,7 @@ function agentFindingDetailHtml(d: AgentRunDetail, f: RunFinding): string {
         + (f.code ? `<pre tabindex="0" aria-label="Code at reviewed revision"><code>${esc(f.code)}</code></pre>`
             + (f.codeTruncated ? `<p class="ar-subtle">First 24 saved lines shown.</p>` : "")
             : `<p class="ar-subtle">No code excerpt was saved for this finding.</p>`) + `</section>`;
-    const fix = `<section class="ar-fix"><h4>${f.fix ? "Fix reported" : "Fix"}</h4>`
+    const fix = `<section class="ar-fix"><h4>Fix</h4>`
         + (f.fix ? md(f.fix.body) + (f.fix.verification
             ? `<details data-history-key="${esc(`ar-checks:${f.id}`)}"><summary>Verification reported</summary>${md(f.fix.verification)}</details>`
             : `<p class="ar-subtle">No verification notes accompanied this change report.</p>`)
@@ -2232,7 +2232,7 @@ function agentFindingDetailHtml(d: AgentRunDetail, f: RunFinding): string {
     const location = t.anchor?.path
         ? `<button class="link" data-action="jump" data-thread="${esc(f.id)}" title="Show in the diff">${esc(f.location)}</button>` : esc(f.location);
     return `<section class="ar-detail" data-thread-id="${esc(f.id)}" aria-label="Finding detail">`
-        + `<div class="ar-detail-top">${agentRunTagsHtml(f, true)}<span class="ar-disposition">${esc(f.disposition)}</span>`
+        + `<div class="ar-detail-top">${agentRunTagsHtml(f, true)}<span class="ar-disposition" title="${esc(f.dispositionNote)}">${esc(f.disposition)}</span>`
         + `${threadStatusSelectHtml(t)}<button type="button" class="ar-close" data-action="agent-run-select" data-value="">Close</button></div>`
         + `<h3>${esc(f.title)}</h3><p class="ar-path">${location} · ${esc(f.revision)}</p>`
         + `<section><h4>Problem</h4>${md(f.body)}</section>${code}${fix}`
@@ -2737,13 +2737,13 @@ function closeAgentActivity(returnFocus: boolean): void {
 }
 
 function agentReviewStatus(run: AgentReviewRun): string {
-    if (run.state === "completed") return "Review complete";
+    if (run.state === "completed") return "Completed";
     if (run.state === "stopping") return "Stopping…";
-    if (run.state === "sending" || run.state === "queued" || run.state === "running") return "Review running";
-    if (run.state === "partial") return "Review incomplete";
-    if (run.state === "failed") return "Review failed";
-    if (run.state === "stopped") return "Review stopped";
-    return "Review closed";
+    if (run.state === "sending" || run.state === "queued" || run.state === "running") return "Running";
+    if (run.state === "partial") return "Incomplete";
+    if (run.state === "failed") return "Failed";
+    if (run.state === "stopped") return "Stopped";
+    return "Closed";
 }
 
 // What the consensus sub-session (or the child session, for other runs) decided to do with the published findings.

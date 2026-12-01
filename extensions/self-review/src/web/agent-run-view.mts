@@ -35,6 +35,7 @@ export interface RunFinding {
     codeTruncated: boolean;
     revision: string;
     disposition: string;
+    dispositionNote: string;
     open: boolean;
     fix: ReviewMessage | null;
     contributors: string[];
@@ -90,8 +91,10 @@ function findingView(thread: ReviewThread): RunFinding {
         codeLabel: anchor?.selectedLines?.length ? "Selected code at review time" : "Saved diff at review time",
         codeTruncated: lines.length > 24,
         revision: finding.revisionId,
-        disposition: thread.status === "active" ? (fix ? "Open · fix reported" : "Open") : fix ? "Fix reported"
-            : thread.status === "wontfix" ? "Won't fix" : thread.status === "resolved" ? "Resolved · no fix report" : "Closed · no fix report",
+        disposition: thread.status === "active" ? (fix ? "Fixed · open" : "Open") : fix ? "Fixed"
+            : thread.status === "wontfix" ? "Won't fix" : thread.status === "resolved" ? "Resolved" : "Closed",
+        dispositionNote: fix ? `An agent reported changing the code${thread.status === "active" ? "; the thread is still open" : ""}. Its notes and verification are under Fix; the canvas does not verify the change.`
+            : thread.status === "active" ? "No code change has been reported." : "Closed without a reported code change.",
         open: thread.status === "active",
         fix,
         contributors,

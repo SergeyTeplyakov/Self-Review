@@ -239,6 +239,7 @@ button.agent-activity-close:hover { background: var(--mr-subtle); color: var(--m
 .ar-run-picker { display: flex; align-items: center; gap: 8px; color: var(--mr-muted); font-size: 12px; min-width: 0; max-width: 100%; }
 .ar-run-picker select { max-width: min(100%, 440px); min-width: 0; background: var(--mr-bg); color: var(--mr-fg); border: 1px solid var(--mr-border); border-radius: 6px; padding: 6px; }
 .ar-run-state { font-weight: 600; color: var(--mr-fg); }
+.ar-run-state[data-state="completed"] { color: var(--mr-green); }
 .ar-run-state[data-state="failed"] { color: var(--mr-red); }
 .ar-run-state[data-state="stopping"], .ar-run-state[data-state="stopped"] { color: var(--mr-yellow); }
 .ar-stop { margin-inline-start: auto; font-size: 11px; padding: 3px 10px; }

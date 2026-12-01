@@ -1427,7 +1427,7 @@ test("a direct reviewer is running until its report is ready; a failed run never
     run.state = "failed";
     run.results = [];
     assert.equal(modelStatus(page(), "model-a")[2], "No report saved");
-    assert.match(page(), /Review failed/);
+    assert.match(page(), /class="ar-run-state" data-state="failed">Failed</);
 });
 
 test("failed and withdrawn history never looks pending, while an older live run still owns both launch buttons", async () => {
@@ -1482,7 +1482,7 @@ test("an older run with open findings stands out in the run picker and lists its
     assert.equal(option(), "r23 · completed · 2 open", "an older run with open findings stands out in the picker");
     app.run('agentRunState.runId = "with-comments"');
     assert.equal(pill(), "2/3 active");
-    assert.match(page(), /data-value="f1".*data-value="f2".*data-value="f3"[^>]*>.*?<span class="ar-disposition">Closed · no fix report<\/span>/s, "closed findings follow open ones");
+    assert.match(page(), /data-value="f1".*data-value="f2".*data-value="f3"[^>]*>.*?<span class="ar-disposition"[^>]*>Closed<\/span>/s, "closed findings follow open ones");
     app.run('agentRunState.filter = "open"');
     assert.doesNotMatch(page(), /data-value="f3"/, "the Open filter hides closed findings");
     app.run('agentRunState.filter = "all"');
@@ -1494,6 +1494,12 @@ test("an older run with open findings stands out in the run picker and lists its
     assert.equal(option(), "r23 · completed", "with no open findings an older run no longer stands out");
     threads[0]!.status = "active";
     assert.equal(option(), "r23 · completed · 1 open", "a reopened finding marks its run again");
+    (threads[0]!.messages as unknown[]).push({ author: "agent", outcome: "changed", body: "Added the timeout." });
+    const disposition = () => page().match(/data-value="f1".*?<span class="ar-disposition"[^>]*>([^<]*)<\/span>/s)?.[1];
+    assert.equal(disposition(), "Fixed · open", "a reported fix on an active thread keeps it open");
+    threads[0]!.status = "resolved";
+    assert.equal(disposition(), "Fixed");
+    assert.match(page(), />Fixed · 1</, "the Fixed filter counts reported fixes");
 });
 
 test("the running button opens a panel listing each active run's models with their phase, without per-model elapsed time", async () => {
@@ -1731,7 +1737,7 @@ test("a completed run heads its summary with counts, severities, AI credits and 
     const html = app.run("agentCommentsView()");
     const findingsHtml = app.run("state.review.threads.map(threadHtml).join('')");
     const head = required(html.match(/<section class="ar-dense-head"[^>]*>(.*?)<\/section>/s)?.[1]);
-    assert.match(head, /Review complete.*2\/3 active.*Bugs: 2 · Simplifications: 1.*2 Required.*Total AI credits: 0\.875.*Duration: 2m 6s/s, "AI credits come before the duration, which goes last");
+    assert.match(head, /Completed.*2\/3 active.*Bugs: 2 · Simplifications: 1.*2 Required.*Total AI credits: 0\.875.*Duration: 2m 6s/s, "AI credits come before the duration, which goes last");
     assert.doesNotMatch(html, /Quality:|Revision:/, "the Useful column and the run picker replace the quality and revision labels");
     assert.equal(modelCells(html, "model-a")[6], "0.875");
     assert.match(html, /<h3>Required · 2<\/h3>.*<h3>Optional · 1<\/h3>/s);

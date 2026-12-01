@@ -1115,7 +1115,7 @@ async function capture(
         await runs.locator('.ar-run[data-run="demo-complete"] .ar-dense-models').filter({ hasText: "9 proposals → 6 distinct → 4 kept" }).waitFor();
         assert.match(await runs.locator(".ar-dense-head").innerText(), /Simplification: Estimated [\d.]+% fewer added lines/);
         await runs.locator('.ar-issue[data-value="demo-finding-timeout"]').click();
-        await runs.locator('.ar-detail[data-thread-id="demo-finding-timeout"]').filter({ hasText: "Fix reported" }).waitFor();
+        await runs.locator('.ar-detail[data-thread-id="demo-finding-timeout"] .ar-disposition').filter({ hasText: "Fixed" }).waitFor();
         await runs.mouse.move(0, 0);
         await fitHeight(runs, 2600);
         await runs.evaluate(() => document.querySelector("#main")?.scrollTo(0, 0));
