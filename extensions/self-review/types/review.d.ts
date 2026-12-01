@@ -73,6 +73,7 @@ export interface ReviewLocation extends ReviewAnchor {
 }
 
 export interface FindingEvidence { source: string; baseline: string; validation: string }
+export type Criticality = "critical" | "high" | "medium" | "low";
 
 export interface FindingContribution {
     model: string;
@@ -90,6 +91,8 @@ export interface ConsensusVote {
     decision: "agree" | "disagree" | "uncertain";
     // The reviewer's final severity for a finding group; absent for Ponytail groups and runs that predate severity votes.
     severity?: string;
+    // Consequence if the finding is real, not merge priority. Null means insufficient evidence.
+    criticality?: Criticality | null;
     discussion: string;
     rationale: string;
 }
@@ -102,6 +105,7 @@ export interface FindingMetadata {
     revisionId: string;
     assessment: string;
     severity: string;
+    criticality?: Criticality;
     evidence: FindingEvidence;
     usefulness?: "useful" | "not-useful";
     triage?: FindingTriage;
@@ -178,6 +182,12 @@ export interface PonytailBenefit {
     proposal: string;
     benefit: string;
     evidence: FindingEvidence;
+    lineEstimate?: PonytailLineEstimate;
+}
+
+export interface PonytailLineEstimate {
+    ranges: { path: string; startLine: number; endLine: number }[];
+    replacementLines: number;
 }
 
 export interface PonytailResult {
@@ -249,6 +259,8 @@ export interface AgentReviewRun extends AgentReviewOptions {
     transportId?: string;
     ponytailThreadId?: string;
     protocol?: "consensus-v1";
+    // An in-flight run started before criticality voting can still finalize its original ballots.
+    requiresCriticalityVote?: true;
     consensusDigest?: string;
     consensus?: ConsensusGroup[];
     discussion?: { model: string; response: string }[];

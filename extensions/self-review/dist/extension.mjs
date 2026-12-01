@@ -15,7 +15,7 @@ import { AgentReview, REVIEW_FOCUSES, FINDING_ASSESSMENTS, FINDING_SEVERITIES, E
 import { startReviewServer } from "./lib/server.mjs";
 import { settingsActions } from "./lib/settings-actions.mjs";
 import { completionHooks } from "./lib/completion-guidance.mjs";
-import { isRecord } from "./web/contracts.mjs";
+import { CRITICALITY_LEVELS, isRecord } from "./web/contracts.mjs";
 import { ReviewSkills } from "./lib/review-skills.mjs";
 const CANVAS_ID = "self-review";
 const WEB_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "web");
@@ -402,6 +402,12 @@ const actions = [
                                 properties: {
                                     proposal: { type: "string", minLength: 1, maxLength: 2000 },
                                     benefit: { type: "string", minLength: 1, maxLength: 2000 },
+                                    lineEstimate: { type: "object", properties: {
+                                            ranges: { type: "array", maxItems: 20, items: { type: "object", properties: {
+                                                        path: { type: "string", minLength: 1 }, startLine: { type: "integer", minimum: 1 }, endLine: { type: "integer", minimum: 1 },
+                                                    }, required: ["path", "startLine", "endLine"], additionalProperties: false } },
+                                            replacementLines: { type: "integer", minimum: 0, maximum: 1000000 },
+                                        }, required: ["ranges", "replacementLines"], additionalProperties: false },
                                     evidence: { type: "object", properties: Object.fromEntries(EVIDENCE_FIELDS.map((key) => [key, { type: "string", minLength: 1, maxLength: 2000 }])), required: EVIDENCE_FIELDS, additionalProperties: false },
                                 }, required: ["proposal", "benefit", "evidence"],
                             } },
@@ -472,6 +478,7 @@ const actions = [
                                     type: "object", properties: {
                                         model: { type: "string" }, decision: { type: "string", enum: ["agree", "disagree", "uncertain"] },
                                         severity: { type: "string", enum: FINDING_SEVERITIES },
+                                        criticality: { enum: [...CRITICALITY_LEVELS, null], description: "Consequence if unfixed, separate from merge priority. Required on new agreeing finding votes; null when evidence is insufficient." },
                                         discussion: { type: "string", minLength: 1, maxLength: 4000 },
                                         rationale: { type: "string", minLength: 1, maxLength: 4000 },
                                     }, required: ["model", "decision", "discussion", "rationale"], additionalProperties: false,

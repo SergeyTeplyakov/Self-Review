@@ -11,6 +11,7 @@ import type {
     SettingsState,
     StoredRepoSettings,
 } from "../../types/contracts.js";
+import type { Criticality, PonytailLineEstimate } from "../../types/review.js";
 
 // Runtime guards are still required: disk, HTTP, and SDK inputs are not trusted by types.
 export class ReviewError extends Error {
@@ -28,11 +29,22 @@ export function isCommentConcurrency(value: unknown): value is number {
     return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= COMMENT_CONCURRENCIES.length;
 }
 export const REVIEW_FOCUSES: import("../../types/contracts.js").ReviewFocus[] = ["review", "simplify", "both"];
+export const CRITICALITY_LEVELS: Criticality[] = ["critical", "high", "medium", "low"];
+export const isCriticality = (value: unknown): value is Criticality => CRITICALITY_LEVELS.some((level) => level === value);
 export const FUSION_REVIEWER = "copilot-fusion";
 export const SUGGESTED_REVIEWERS = ["mai-code-2", "gpt-6.2-sol", "gpt-6.2-astra"];
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
     return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function isPonytailLineEstimate(value: unknown): value is PonytailLineEstimate {
+    return isRecord(value) && typeof value.replacementLines === "number" && Number.isSafeInteger(value.replacementLines)
+        && value.replacementLines >= 0 && value.replacementLines <= 1_000_000
+        && Array.isArray(value.ranges) && value.ranges.length <= 20 && value.ranges.every((range) =>
+            isRecord(range) && typeof range.path === "string" && range.path.length > 0
+            && typeof range.startLine === "number" && Number.isSafeInteger(range.startLine) && range.startLine > 0
+            && typeof range.endLine === "number" && Number.isSafeInteger(range.endLine) && range.endLine >= range.startLine);
 }
 
 export function isDeliveryMode(value: unknown): value is DeliveryMode {

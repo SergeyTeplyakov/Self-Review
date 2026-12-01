@@ -22,7 +22,7 @@ const models: string[] = ["gpt-review-test", "mai-review-test"];
 const input = { models, focus: "both", revisionId: "r1", transport: "background" };
 const summary = "Read the pinned diff and both versions of notes.md. Source inspection only; no tests run and no external skills used.";
 const agreed = (reviewers: string[], severity = "required"): ConsensusVote[] => reviewers.map((model) => ({
-    model, decision: "agree", severity, discussion: "Reviewed the candidate and evidence.", rationale: "The recommendation is useful and supported.",
+    model, decision: "agree", severity, criticality: "medium", discussion: "Reviewed the candidate and evidence.", rationale: "The recommendation is useful and supported.",
 }));
 const participants = (reviewers: string[]) => reviewers.map((model) => ({ model, response: "Discussed all candidates." }));
 
@@ -170,7 +170,7 @@ function fakeReviewTasks(emitUsage?: (agentId: string, phase: "initial" | "discu
             const task = required(tasks.get(id));
             emitUsage?.(id, message.startsWith("Discuss") ? "discussion" : "vote");
             task.latestResponse = JSON.stringify(message.startsWith("Discuss") ? { turn: turn(message), response: "Checked baseline and caller.", merges: [[0, 1]] }
-                : { turn: turn(message), votes: [{ decision: "agree", severity: "required", rationale: "Confirmed against pinned lines.", discussion: "Same issue and remedy." }] });
+                : { turn: turn(message), votes: [{ decision: "agree", severity: "required", criticality: "medium", rationale: "Confirmed against pinned lines.", discussion: "Same issue and remedy." }] });
             return { sent: true };
         },
         cancel: async ({ id }) => { required(tasks.get(id)).status = "cancelled"; return { cancelled: true }; },
@@ -461,7 +461,8 @@ test("per-review skill overrides do not change defaults and Ponytail creates one
     assert.match(required(f.sent[0]).prompt ?? "", /not the always-on ponytail coding mode/);
     assert.match(required(f.sent[0]).prompt ?? "", /not as inline findings/);
     const ponytail = { status: "used", summary: "Applied the bundled ponytail-review text; inspected both sides. No tests run.", benefits: [
-        { proposal: "Reuse the existing formatter.", benefit: "Avoid maintaining two equivalent formatting paths.", evidence: finding.evidence },
+        { proposal: "Reuse the existing formatter.", benefit: "Avoid maintaining two equivalent formatting paths.", evidence: finding.evidence,
+            lineEstimate: { ranges: [{ path: "notes.md", startLine: 1, endLine: 1 }], replacementLines: 0 } },
     ] };
     const secondPonytail = { ...ponytail, benefits: [{
         proposal: "Replace the duplicate formatter with the shared helper.",
@@ -470,6 +471,12 @@ test("per-review skill overrides do not change defaults and Ponytail creates one
     }] };
     const report = { runId: run.runId, model: models[0], findings: [], summary };
     await assert.rejects(f.agent.report("review", report), /Requested Ponytail needs/);
+    const range = { path: "notes.md", startLine: 1, endLine: 1 };
+    for (const ranges of [[{ ...range, endLine: 2 }], [range, range]]) {
+        await assert.rejects(f.agent.report("review", { ...report, ponytail: { ...ponytail, benefits: [{
+            ...ponytail.benefits[0], lineEstimate: { ranges, replacementLines: 0 },
+        }] } }), /Ponytail line estimate/);
+    }
     await assert.rejects(f.agent.report("review", { ...report, ponytail: { ...ponytail, status: "unavailable" } }), /unavailable must have none/);
     await f.agent.report("review", { ...report, ponytail });
     assert.equal((await f.service.getReview("review")).threads.length, 0, "wait for all reviewers before the consolidated note");
@@ -822,8 +829,12 @@ test("final severity votes decide the published severity and whether a grouped f
     await f.agent.report("review", { runId: run.runId, model: models[1], findings: [{ ...finding, kind: "file", severity: "fyi" }], summary });
     const sources = models.map((model) => ({ model, index: 0 }));
     const group: ConsensusGroup = { kind: "finding", sources, votes: agreed(models) };
+    required(group.votes[0]).criticality = "high";
+    required(group.votes[1]).criticality = "low";
     await finalizeAll(f.agent, "review", run.runId, [group]);
     const thread = first((await f.service.getReview("review")).threads);
+    assert.equal(thread.agentReview?.criticality, "low", "a split uses the lower criticality without downgrading merge priority");
+    assert.deepEqual(thread.agentReview?.votes?.map((v) => v.criticality), ["high", "low"]);
     assert.equal(thread.agentReview?.severity, "required", "the FYI reported by one reviewer is superseded by both final votes");
     assert.equal(thread.agentReview?.contributions?.[1]?.severity, "fyi", "the reported severity is retained");
     await f.agent.approve("review", thread.threadId, "r1");
@@ -846,7 +857,7 @@ test("an agreeing finding vote must carry a valid severity, and the median of th
     const run = await f.agent.start("review", { ...input, models: trio }, "c");
     for (const model of trio) await f.agent.report("review", { runId: run.runId, model, findings: [finding], summary });
     const sources = trio.map((model) => ({ model, index: 0 }));
-    const submit = (votes: ConsensusVote[]) => f.agent.finalize("review", {
+    const submit = (votes: unknown[]) => f.agent.finalize("review", {
         runId: run.runId, participants: participants(trio), groups: [{ kind: "finding", sources, votes }],
     });
     const base = agreed(trio);
@@ -854,9 +865,34 @@ test("an agreeing finding vote must carry a valid severity, and the median of th
     Reflect.deleteProperty(unvoted, "severity");
     await assert.rejects(submit([unvoted, ...base.slice(1)]), /must vote its final severity/);
     await assert.rejects(submit([{ ...required(base[0]), severity: "high-confidence" }, ...base.slice(1)]), /Vote severity must be one of/);
+    for (const criticality of [undefined, "required"]) {
+        await assert.rejects(submit([{ ...required(base[0]), criticality }, ...base.slice(1)]), /must rate criticality/);
+    }
     const severities = ["critical", "nit", "optional"];
-    await submit(base.map((vote, index) => ({ ...vote, severity: severities[index] })));
-    assert.equal(first((await f.service.getReview("review")).threads).agentReview?.severity, "optional", "the median, not the most severe vote");
+    const criticalities = ["low", "critical", "medium"];
+    await submit(base.map((vote, index) => ({ ...vote, severity: severities[index], criticality: criticalities[index] })));
+    const result = first((await f.service.getReview("review")).threads).agentReview;
+    assert.equal(result?.severity, "optional", "the median, not the most severe vote");
+    assert.equal(result?.criticality, "medium", "a critical vote does not dominate the median");
+});
+
+test("unknown criticality and pre-upgrade ballots publish the finding without guessing a criticality", async (t) => {
+    for (const legacy of [false, true]) {
+        const f = await fixture(t);
+        const run = await f.agent.start("review", input, "c");
+        if (legacy) await f.store.updateReview("review", (review) => {
+            delete first(required(required(review).agentReviews)).requiresCriticalityVote;
+            return { review: required(review) };
+        });
+        for (const model of models) await f.agent.report("review", { runId: run.runId, model, findings: [finding], summary });
+        const votes = agreed(models);
+        if (legacy) delete required(votes[0]).criticality;
+        else required(votes[0]).criticality = null;
+        await finalizeAll(f.agent, "review", run.runId, [{ kind: "finding", sources: models.map((model) => ({ model, index: 0 })), votes }]);
+        const metadata = required(first((await f.service.getReview("review")).threads).agentReview);
+        assert.equal(metadata.criticality, undefined);
+        assert.deepEqual(metadata.votes?.map((v) => v.criticality), [legacy ? undefined : null, "medium"]);
+    }
 });
 
 test("a disagreeing finding vote needs no severity", async (t) => {
