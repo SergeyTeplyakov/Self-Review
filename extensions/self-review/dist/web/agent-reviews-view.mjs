@@ -18,7 +18,6 @@ function proposal(thread) {
         body,
         location: anchor ? `${anchor.path}${anchor.startLine != null ? `:${anchor.startLine}` : ""}` : "",
         evidence: thread?.agentReview?.evidence ?? null,
-        severity: thread?.agentReview?.severity,
     };
 }
 function ponytailOutcome(run, simplifications) {
@@ -47,12 +46,6 @@ function ponytailOutcome(run, simplifications) {
 function consensusView(run, findings) {
     const entry = (key, content, reporters, votes, threadId) => ({
         key, ...content, reporters, votes, threadId,
-        label: votes.length ? `${votes.filter((vote) => vote.decision === "agree").length}/${run.models.length} agreed` : "No votes recorded",
-    });
-    const agreements = findings.map((thread) => entry(thread.threadId, proposal(thread), [...new Set(thread.agentReview.contributions?.map((c) => c.model) ?? [thread.agentReview.model])], thread.agentReview.votes ?? [], thread.threadId));
-    const publishedGroups = [...Object.keys(FINDING_SEVERITIES), "unreported"].flatMap((severity) => {
-        const entries = agreements.filter((a) => (a.severity && Object.hasOwn(FINDING_SEVERITIES, a.severity) ? a.severity : "unreported") === severity);
-        return entries.length ? [{ severity, label: FINDING_SEVERITIES[severity] ?? "Severity not reported", entries }] : [];
     });
     const unpublished = [];
     const simplifications = [];
@@ -62,46 +55,24 @@ function consensusView(run, findings) {
         const reporters = [...new Set(group.sources.map((s) => s.model))];
         if (group.kind === "finding") {
             const candidate = result && result.candidates?.[source.index];
-            if (agreements.some((a) => a.threadId === candidate?.threadId))
+            if (findings.some((f) => f.threadId === candidate?.threadId))
                 continue;
             unpublished.push(entry(`group:${index}`, proposal(candidate), reporters, group.votes, null));
         }
         else if (group.kind === "ponytail") {
-            const benefit = result && result.ponytail?.benefits[source.index];
+            const contributions = group.sources.flatMap(({ model, index: i }) => {
+                const benefit = run.results.find((r) => r.model === model)?.ponytail?.benefits[i];
+                return benefit ? [{ model, title: benefit.proposal, body: benefit.benefit, location: "", evidence: benefit.evidence ?? null }] : [];
+            });
+            const lead = contributions[0];
             const published = Boolean(run.ponytailThreadId) && run.models.length > 0
                 && group.votes.length === run.models.length && group.votes.every((v) => v.decision === "agree");
-            simplifications.push(entry(`proposal:${index}`, {
-                title: benefit?.proposal ?? "Proposal text unavailable", body: benefit?.benefit ?? "", location: "", evidence: benefit?.evidence ?? null,
-            }, reporters, group.votes, published ? run.ponytailThreadId : null));
+            simplifications.push({ ...entry(`proposal:${index}`, {
+                    title: lead?.title ?? "Proposal text unavailable", body: lead?.body ?? "", location: "", evidence: lead?.evidence ?? null,
+                }, reporters, group.votes, published ? run.ponytailThreadId : null), contributions });
         }
     }
-    return {
-        publishedGroups, unpublished, simplifications,
-        ponytailOutcome: ponytailOutcome(run, simplifications),
-        consensusLabel: run.consensus
-            ? `${agreements.length} published · ${unpublished.length} not published`
-            : agreements.length ? `${agreements.length} published` : "",
-        consensusNotice: run.consensus ? null : isActiveAgentRun(run)
-            ? "Waiting for discussion and voting to finish."
-            : "No consensus record was saved for this run.",
-    };
-}
-function reviewerView(run, model, findings) {
-    const result = run.results.find((r) => r.model === model);
-    const candidates = result?.candidates;
-    const direct = result && run.protocol !== "consensus-v1"
-        ? findings.filter((f) => result.threadIds.includes(f.threadId)) : [];
-    return {
-        model,
-        proposalLabel: !result || result.state === "failed" || result.error ? null
-            : candidates ? `${candidates.length} proposed`
-                : run.protocol === "consensus-v1" ? "Report saved · original proposals unavailable"
-                    : `${result.threadIds.length} published`,
-        proposals: (candidates ?? direct).map(proposal),
-        proposalsNotice: !result ? "No report has been saved yet."
-            : !candidates && run.protocol === "consensus-v1" ? "The original candidate findings were not saved for this older run." : null,
-        simplifications: result?.ponytail ?? null,
-    };
+    return { unpublished, simplifications, ponytailOutcome: ponytailOutcome(run, simplifications) };
 }
 function categoryLabel(findings) {
     const counts = new Map();
@@ -110,19 +81,6 @@ function categoryLabel(findings) {
     const names = { bug: "Bugs", simplification: "Simplifications", suggestion: "Suggestions", issue: "Issues (legacy)" };
     return [...new Set([...Object.keys(names), ...counts.keys()])].filter((k) => counts.get(k))
         .map((k) => `${names[k] ?? k}: ${counts.get(k)}`).join(" · ");
-}
-function quality(run, findings) {
-    if (run.state !== "completed")
-        return null;
-    const ratings = findings.map(({ agentReview: f }) => f.usefulness
-        ?? (f.triage?.decision === "fix" ? "useful" : f.triage?.decision === "skip" ? "not-useful" : undefined));
-    const useful = ratings.filter((r) => r === "useful").length;
-    const notUseful = ratings.filter((r) => r === "not-useful").length;
-    const rated = useful + notUseful;
-    return {
-        label: rated ? `${useful}/${rated} rated useful` : findings.length ? "Not rated" : "No published findings",
-        detail: `${useful} useful · ${notUseful} not useful · ${findings.length - rated} not rated. Uses fix/skip assessments until you vote; your vote takes precedence. Reviewer agreement is shown under Consensus.`,
-    };
 }
 function runCost(run) {
     const sessions = run.transport === "sessions";
@@ -148,25 +106,19 @@ export function agentReviewsView(review, hasDraftReply) {
             byRun.set(finding.agentReview.runId, [finding]);
     }
     const recorded = review.agentReviews ?? [];
-    const runs = [...recorded].reverse().map((run, index) => {
+    const runs = [...recorded].reverse().map((run) => {
         const own = byRun.get(run.runId) ?? [];
         const view = comments(own, hasDraftReply);
-        const older = run.revisionId !== review.currentRevisionId;
         return {
             run,
             findings: own,
             ...consensusView(run, own),
-            reviewers: run.models.map((model) => reviewerView(run, model, own)),
             categoryLabel: categoryLabel(own),
-            quality: quality(run, own),
             durationMs: run.finishedAt && Number.isFinite(Date.parse(run.finishedAt) - Date.parse(run.createdAt))
                 && Date.parse(run.finishedAt) >= Date.parse(run.createdAt) ? Date.parse(run.finishedAt) - Date.parse(run.createdAt) : null,
             cost: runCost(run),
-            decisionsExpanded: view.open.length > 0 || view.closedExpanded,
             ...view,
             countLabel: own.length ? `${view.open.length}/${own.length} active` : "0 findings",
-            revisionLabel: `${run.revisionId}${older ? " (older diff)" : ""}`,
-            expanded: index === 0 || isActiveAgentRun(run) || view.open.length > 0 || view.closedExpanded,
         };
     });
     const runIds = new Set(recorded.map((run) => run.runId));
@@ -176,7 +128,6 @@ export function agentReviewsView(review, hasDraftReply) {
         open,
         total: findings.length,
         badge: findings.length ? `${open}/${findings.length}` : "0",
-        totalsLabel: findings.length ? `${open}/${findings.length} active` : "none yet",
         unreviewedNotice: recorded.some((run) => run.revisionId === review.currentRevisionId) ? null
             : `No review has run on ${review.currentRevisionId ?? "this revision"}.`,
         runs,

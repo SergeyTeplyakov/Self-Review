@@ -1,7 +1,7 @@
 import type { AgentReviewRun, ConsensusVote, FindingEvidence, FindingMetadata, Review, ReviewThread } from "../../types/review.js";
 
-// View model for the Agent reviews page: which runs it lists, which comments each run owns, the counts, and what
-// starts expanded. Rendering reads these fields and decides none of them.
+// Run-level facts for the Agent reviews page: which runs are recorded, which findings each run owns, what consensus
+// did not publish, its simplifications, its cost and duration. agent-run-view.mts builds the page from these.
 
 export type AgentFinding = ReviewThread & { agentReview: FindingMetadata };
 
@@ -9,10 +9,16 @@ export const FINDING_SEVERITIES: Readonly<Record<string, string>> = { critical: 
 
 export interface AgreementView extends ProposalView {
     key: string;
-    label: string;
     votes: ConsensusVote[];
     reporters: string[];
     threadId: string | null;
+}
+
+/** A simplification keeps each reviewer's own wording: consensus can group several reviewers' proposals into one. */
+export type ModelProposal = ProposalView & { model: string };
+
+export interface SimplificationView extends AgreementView {
+    contributions: ModelProposal[];
 }
 
 export interface ProposalView {
@@ -20,15 +26,6 @@ export interface ProposalView {
     body: string;
     location: string;
     evidence: FindingEvidence | null;
-    severity?: string;
-}
-
-export interface ReviewerView {
-    model: string;
-    proposalLabel: string | null;
-    proposals: ProposalView[];
-    proposalsNotice: string | null;
-    simplifications: NonNullable<AgentReviewRun["results"][number]["ponytail"]> | null;
 }
 
 export interface RunCostView {
@@ -50,24 +47,15 @@ export interface AgentRunView extends AgentCommentsView {
     run: AgentReviewRun;
     /** Every finding the run published. */
     findings: AgentFinding[];
-    publishedGroups: { severity: string; label: string; entries: AgreementView[] }[];
+    /** Consensus groups that published no finding. */
     unpublished: AgreementView[];
-    simplifications: AgreementView[];
+    simplifications: SimplificationView[];
     ponytailOutcome: string | null;
-    consensusLabel: string;
-    consensusNotice: string | null;
-    reviewers: ReviewerView[];
     categoryLabel: string;
-    quality: { label: string; detail: string } | null;
     durationMs: number | null;
     cost: RunCostView;
-    decisionsExpanded: boolean;
     /** "2/5 active", or "0 findings" when the run published none. */
     countLabel: string;
-    /** The revision the run reviewed, marked when it is not the current one. */
-    revisionLabel: string;
-    /** The run starts expanded: it is the newest or still active, has open findings, or holds an unposted reply. */
-    expanded: boolean;
 }
 
 export interface AgentReviewsView {
@@ -77,8 +65,6 @@ export interface AgentReviewsView {
     total: number;
     /** The sidebar badge: "open/total", or "0" when there are no findings. */
     badge: string;
-    /** The page's totals: "3/14 active", or "none yet" when there are no findings. */
-    totalsLabel: string;
     /** Set when no run reviewed the current revision. */
     unreviewedNotice: string | null;
     /** Newest first. */
@@ -110,7 +96,6 @@ function proposal(thread: ReviewThread | undefined): ProposalView {
         body,
         location: anchor ? `${anchor.path}${anchor.startLine != null ? `:${anchor.startLine}` : ""}` : "",
         evidence: thread?.agentReview?.evidence ?? null,
-        severity: thread?.agentReview?.severity,
     };
 }
 
@@ -132,62 +117,31 @@ function ponytailOutcome(run: AgentReviewRun, simplifications: AgreementView[]):
 function consensusView(run: AgentReviewRun, findings: AgentFinding[]) {
     const entry = (key: string, content: ProposalView, reporters: string[], votes: ConsensusVote[], threadId: string | null): AgreementView => ({
         key, ...content, reporters, votes, threadId,
-        label: votes.length ? `${votes.filter((vote) => vote.decision === "agree").length}/${run.models.length} agreed` : "No votes recorded",
-    });
-    const agreements = findings.map((thread) => entry(thread.threadId, proposal(thread),
-        [...new Set(thread.agentReview.contributions?.map((c) => c.model) ?? [thread.agentReview.model])],
-        thread.agentReview.votes ?? [], thread.threadId));
-    const publishedGroups = [...Object.keys(FINDING_SEVERITIES), "unreported"].flatMap((severity) => {
-        const entries = agreements.filter((a) => (a.severity && Object.hasOwn(FINDING_SEVERITIES, a.severity) ? a.severity : "unreported") === severity);
-        return entries.length ? [{ severity, label: FINDING_SEVERITIES[severity] ?? "Severity not reported", entries }] : [];
     });
     const unpublished: AgreementView[] = [];
-    const simplifications: AgreementView[] = [];
+    const simplifications: SimplificationView[] = [];
     for (const [index, group] of (run.consensus ?? []).entries()) {
         const source = group.sources[0];
         const result = source && run.results.find((r) => r.model === source.model);
         const reporters = [...new Set(group.sources.map((s) => s.model))];
         if (group.kind === "finding") {
             const candidate = result && result.candidates?.[source.index];
-            if (agreements.some((a) => a.threadId === candidate?.threadId)) continue;
+            if (findings.some((f) => f.threadId === candidate?.threadId)) continue;
             unpublished.push(entry(`group:${index}`, proposal(candidate), reporters, group.votes, null));
         } else if (group.kind === "ponytail") {
-            const benefit = result && result.ponytail?.benefits[source.index];
+            const contributions = group.sources.flatMap(({ model, index: i }) => {
+                const benefit = run.results.find((r) => r.model === model)?.ponytail?.benefits[i];
+                return benefit ? [{ model, title: benefit.proposal, body: benefit.benefit, location: "", evidence: benefit.evidence ?? null }] : [];
+            });
+            const lead = contributions[0];
             const published = Boolean(run.ponytailThreadId) && run.models.length > 0
                 && group.votes.length === run.models.length && group.votes.every((v) => v.decision === "agree");
-            simplifications.push(entry(`proposal:${index}`, {
-                title: benefit?.proposal ?? "Proposal text unavailable", body: benefit?.benefit ?? "", location: "", evidence: benefit?.evidence ?? null,
-            }, reporters, group.votes, published ? run.ponytailThreadId! : null));
+            simplifications.push({ ...entry(`proposal:${index}`, {
+                title: lead?.title ?? "Proposal text unavailable", body: lead?.body ?? "", location: "", evidence: lead?.evidence ?? null,
+            }, reporters, group.votes, published ? run.ponytailThreadId! : null), contributions });
         }
     }
-    return {
-        publishedGroups, unpublished, simplifications,
-        ponytailOutcome: ponytailOutcome(run, simplifications),
-        consensusLabel: run.consensus
-            ? `${agreements.length} published · ${unpublished.length} not published`
-            : agreements.length ? `${agreements.length} published` : "",
-        consensusNotice: run.consensus ? null : isActiveAgentRun(run)
-            ? "Waiting for discussion and voting to finish."
-            : "No consensus record was saved for this run.",
-    };
-}
-
-function reviewerView(run: AgentReviewRun, model: string, findings: AgentFinding[]): ReviewerView {
-    const result = run.results.find((r) => r.model === model);
-    const candidates = result?.candidates;
-    const direct = result && run.protocol !== "consensus-v1"
-        ? findings.filter((f) => result.threadIds.includes(f.threadId)) : [];
-    return {
-        model,
-        proposalLabel: !result || result.state === "failed" || result.error ? null
-            : candidates ? `${candidates.length} proposed`
-                : run.protocol === "consensus-v1" ? "Report saved · original proposals unavailable"
-                    : `${result.threadIds.length} published`,
-        proposals: (candidates ?? direct).map(proposal),
-        proposalsNotice: !result ? "No report has been saved yet."
-            : !candidates && run.protocol === "consensus-v1" ? "The original candidate findings were not saved for this older run." : null,
-        simplifications: result?.ponytail ?? null,
-    };
+    return { unpublished, simplifications, ponytailOutcome: ponytailOutcome(run, simplifications) };
 }
 
 function categoryLabel(findings: AgentFinding[]): string {
@@ -196,19 +150,6 @@ function categoryLabel(findings: AgentFinding[]): string {
     const names: Record<string, string> = { bug: "Bugs", simplification: "Simplifications", suggestion: "Suggestions", issue: "Issues (legacy)" };
     return [...new Set([...Object.keys(names), ...counts.keys()])].filter((k) => counts.get(k))
         .map((k) => `${names[k] ?? k}: ${counts.get(k)}`).join(" · ");
-}
-
-function quality(run: AgentReviewRun, findings: AgentFinding[]): AgentRunView["quality"] {
-    if (run.state !== "completed") return null;
-    const ratings = findings.map(({ agentReview: f }) => f.usefulness
-        ?? (f.triage?.decision === "fix" ? "useful" : f.triage?.decision === "skip" ? "not-useful" : undefined));
-    const useful = ratings.filter((r) => r === "useful").length;
-    const notUseful = ratings.filter((r) => r === "not-useful").length;
-    const rated = useful + notUseful;
-    return {
-        label: rated ? `${useful}/${rated} rated useful` : findings.length ? "Not rated" : "No published findings",
-        detail: `${useful} useful · ${notUseful} not useful · ${findings.length - rated} not rated. Uses fix/skip assessments until you vote; your vote takes precedence. Reviewer agreement is shown under Consensus.`,
-    };
 }
 
 function runCost(run: AgentReviewRun): RunCostView {
@@ -234,25 +175,19 @@ export function agentReviewsView(review: Review, hasDraftReply: (threadId: strin
         else byRun.set(finding.agentReview.runId, [finding]);
     }
     const recorded = review.agentReviews ?? [];
-    const runs = [...recorded].reverse().map((run, index): AgentRunView => {
+    const runs = [...recorded].reverse().map((run): AgentRunView => {
         const own = byRun.get(run.runId) ?? [];
         const view = comments(own, hasDraftReply);
-        const older = run.revisionId !== review.currentRevisionId;
         return {
             run,
             findings: own,
             ...consensusView(run, own),
-            reviewers: run.models.map((model) => reviewerView(run, model, own)),
             categoryLabel: categoryLabel(own),
-            quality: quality(run, own),
             durationMs: run.finishedAt && Number.isFinite(Date.parse(run.finishedAt) - Date.parse(run.createdAt))
                 && Date.parse(run.finishedAt) >= Date.parse(run.createdAt) ? Date.parse(run.finishedAt) - Date.parse(run.createdAt) : null,
             cost: runCost(run),
-            decisionsExpanded: view.open.length > 0 || view.closedExpanded,
             ...view,
             countLabel: own.length ? `${view.open.length}/${own.length} active` : "0 findings",
-            revisionLabel: `${run.revisionId}${older ? " (older diff)" : ""}`,
-            expanded: index === 0 || isActiveAgentRun(run) || view.open.length > 0 || view.closedExpanded,
         };
     });
     const runIds = new Set(recorded.map((run) => run.runId));
@@ -262,7 +197,6 @@ export function agentReviewsView(review: Review, hasDraftReply: (threadId: strin
         open,
         total: findings.length,
         badge: findings.length ? `${open}/${findings.length}` : "0",
-        totalsLabel: findings.length ? `${open}/${findings.length} active` : "none yet",
         unreviewedNotice: recorded.some((run) => run.revisionId === review.currentRevisionId) ? null
             : `No review has run on ${review.currentRevisionId ?? "this revision"}.`,
         runs,

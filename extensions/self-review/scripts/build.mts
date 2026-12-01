@@ -33,7 +33,7 @@ function build(staged: string) {
         ], { cwd: repositoryRoot, stdio: "inherit" });
     }
 
-    for (const asset of ["index.html", "styles.css", "review-design-prototype.css"]) {
+    for (const asset of ["index.html", "styles.css"]) {
         copyFileSync(path.join(extensionRoot, "web", asset), path.join(webOutput, asset));
     }
     for (const directory of ["bundled-skills", "review-commands"]) {

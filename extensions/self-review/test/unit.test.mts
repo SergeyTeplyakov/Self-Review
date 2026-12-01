@@ -5,7 +5,7 @@ import vm from "node:vm";
 import os from "node:os";
 import path from "node:path";
 import {
-    Store, agentReviewsView, reviewDesignView, buildCommentPrompt, buildBatchPrompt, hunkAnchorRange, hunkExcerpt, marker, migrateLegacyDataRoot,
+    Store, agentReviewsView, agentRunView, buildCommentPrompt, buildBatchPrompt, hunkAnchorRange, hunkExcerpt, marker, migrateLegacyDataRoot,
     parseReviewCommand, reviewCommandSuggestions,
     parseUnifiedDiff, relocate, selectedLines, synthesizeAddedFile,
 } from "./modules.mjs";
@@ -13,7 +13,9 @@ import { loadApp } from "./load-app.mjs";
 import type { CommentPromptInput } from "../src/lib/prompt.mjs";
 import type { Lesson, Review, ReviewMessage, ReviewThread } from "../src/lib/review-service.mjs";
 import type { AgentReviewRun, ConsensusVote } from "../types/review.js";
-import type { DesignState } from "../src/web/review-design-prototype-view.mjs";
+import type { AgentRunState } from "../src/web/agent-run-view.mjs";
+
+const runDetail = (review: Review, state: AgentRunState) => agentRunView(review, state, () => false).detail;
 
 const DIFF = [
     "diff --git a/src/a.cs b/src/a.cs",
@@ -712,8 +714,8 @@ test("syntax and line-number colors retain WCAG AA contrast on light and dark di
     }
 });
 
-test("review design prototypes distinguish fix reports, resolution, rating source and discovery", () => {
-    const state: DesignState = { variant: "dense", runId: "", tab: "findings", filter: "all", model: "", selected: "" };
+test("agent run view distinguishes fix reports, resolution, rating source and discovery", () => {
+    const state: AgentRunState = { runId: "", filter: "all", model: "", selected: "" };
     const evidence = { source: "source", baseline: "base", validation: "checks" };
     const finding = (id: string, severity: string, models: string[]) => threadFixture({
         threadId: id, status: "resolved", messages: [messageFixture({ body: "A short problem. Followed by its full rationale." })],
@@ -735,9 +737,9 @@ test("review design prototypes distinguish fix reports, resolution, rating sourc
         createdAt: "2026-01-01T00:00:00Z", models: ["a", "b"], focus: "both", intent: "", results: [] };
     const review = reviewFixture({ agentReviews: [run], threads: [shared, resolved, reported] });
     const before = JSON.stringify(review);
-    const v = required(reviewDesignView(review, state));
+    const v = required(runDetail(review, state));
     assert.deepEqual([v.reported, v.resolved, v.reportWithChecks], [1, 3, 1], "closing a discussion does not manufacture a fix report");
-    assert.deepEqual([v.useful, v.rated, v.humanRated, v.ratingPercent], [2, 3, 1, 67], "the human vote overrides the agent");
+    assert.deepEqual([v.useful, v.rated, v.humanRated], [2, 3, 1], "the human vote overrides the agent");
     assert.deepEqual(v.models.map((m) => [m.model, m.sole, m.shared]), [["a", 1, 1], ["b", 1, 1]], "votes and duplicate origins do not create extra discoveries");
     assert.deepEqual(v.findings.map((f) => f.id), ["resolved", "shared", "reported"], "severity ordering uses the stored final severity");
     assert.equal(v.findings[0]?.location, "src/review.ts:7");
@@ -754,18 +756,25 @@ test("review design prototypes distinguish fix reports, resolution, rating sourc
     mild.agentReview!.criticality = "medium";
     const severe = finding("severe", "required", ["b"]);
     severe.agentReview!.criticality = "critical";
-    const byCriticality = required(reviewDesignView(reviewFixture({ agentReviews: [run], threads: [finding("unrated", "required", ["a"]), mild, severe] }), state));
+    const byCriticality = required(runDetail(reviewFixture({ agentReviews: [run], threads: [finding("unrated", "required", ["a"]), mild, severe] }), state));
     assert.deepEqual(byCriticality.findings.map((f) => f.id), ["severe", "mild", "unrated"], "criticality orders findings within a merge priority");
     assert.deepEqual([v.models[0]?.ms, v.models[0]?.credits, v.coordination.length], [null, null, 0], "unrecorded time and billing stay unknown");
-    assert.equal(required(reviewDesignView(review, { ...state, model: "a" })).filtered.length, 2);
-    assert.equal(required(reviewDesignView(review, { ...state, filter: "open" })).filtered.length, 0);
-    assert.equal(required(reviewDesignView(review, { ...state, filter: "reported" })).filtered[0]?.id, "reported");
-    assert.equal(required(reviewDesignView(review, { ...state, variant: "workbench" })).selected, null, "list/detail starts without an implicit selection");
-    assert.equal(JSON.stringify(review), before, "preview derives values without changing the stored review");
+    assert.equal(required(runDetail(review, { ...state, model: "a" })).filtered.length, 2);
+    assert.equal(required(runDetail(review, { ...state, filter: "open" })).filtered.length, 0);
+    assert.equal(required(runDetail(review, { ...state, filter: "reported" })).filtered[0]?.id, "reported");
+    assert.equal(v.selected, null, "no finding is expanded until the user picks one");
+    assert.equal(required(runDetail(review, { ...state, selected: "shared" })).selected?.id, "shared");
+    assert.equal(required(runDetail(review, { ...state, model: "b", selected: "reported" })).selected, null, "a filtered-out finding is not shown expanded");
+    assert.equal(JSON.stringify(review), before, "the view derives values without changing the stored review");
     run.state = "failed";
-    assert.equal(required(reviewDesignView(review, state)).ratingPercent, null, "an incomplete run has no final score");
-    assert.equal(required(reviewDesignView(review, state)).outcome, "Review did not complete");
-    assert.equal(reviewDesignView(reviewFixture(), state), null);
+    assert.equal(required(runDetail(review, state)).complete, false, "an incomplete run is not reported as complete");
+    const pending: AgentReviewRun = { ...run, runId: "pending", state: "running",
+        results: [{ model: "a", digest: "", state: "completed", threadIds: [], finishedAt: "", candidates: [finding("candidate", "required", ["a"])] }] };
+    const undecided = required(runDetail(reviewFixture({ agentReviews: [pending] }), state));
+    assert.deepEqual([undecided.decided, undecided.models[0]?.proposals, undecided.models[0]?.rejected], [false, 1, null],
+        "before consensus, proposals are not counted as rejected");
+    assert.equal(v.decided, true, "published findings mean consensus decided, even without a consensus record");
+    assert.equal(runDetail(reviewFixture(), state), null);
 });
 
 test("dense reduction uses net savings against pinned additions, not votes or duplicate proposals", () => {
@@ -778,7 +787,7 @@ test("dense reduction uses net savings against pinned additions, not votes or du
                 lineEstimate: { ranges: [{ path: "f.ts", startLine: 10, endLine: 25 }], replacementLines: i ? 4 : 2 } }],
         } })) };
     const review = reviewFixture({ agentReviews: [run], revisions: [{ revisionId: "r1", fingerprint: "", createdAt: "", headCommit: "", baseCommit: "", files: 1, additions: 60, deletions: 100 }] });
-    const read = () => required(reviewDesignView(review, { variant: "dense", runId: "run", tab: "findings", filter: "all", model: "", selected: "" })).reduction;
+    const read = () => required(runDetail(review, { runId: "run", filter: "all", model: "", selected: "" })).reduction;
     assert.equal(read().label, "Estimated 20% fewer added lines", "use the more conservative estimate once");
     run.consensus!.push({ kind: "ponytail", sources: [{ model: "b", index: 1 }], votes: votes.map((v) => ({ ...v, decision: "uncertain" })) });
     const benefits = run.results[1]!.ponytail!.benefits;
@@ -792,7 +801,19 @@ test("dense reduction uses net savings against pinned additions, not votes or du
     assert.match(read().detail, /baseline/);
 });
 
-test("agent reviews view groups findings under their runs with active/total counts and initial expansion", async (t) => {
+test("dense run labels runs without a start time and keeps unvoted simplifications as each reviewer's own records", () => {
+    const benefit = { proposal: "Inline the helper", benefit: "One fewer indirection", evidence: { source: "s", baseline: "b", validation: "v" } };
+    const run: AgentReviewRun = { runId: "legacy", revisionId: "r1", owner: "owner", state: "partial", createdAt: "", claimPid: 1,
+        models: ["a"], focus: "both", intent: "",
+        results: [{ model: "a", digest: "", state: "completed", threadIds: [], finishedAt: "", ponytail: { status: "used", summary: "", benefits: [benefit] } }] };
+    const read = () => required(runDetail(reviewFixture({ agentReviews: [run] }), { runId: "", filter: "all", model: "", selected: "" }));
+    assert.equal(read().runs[0]?.label, "r1 · partial", "a run recorded without a start time shows no date");
+    assert.deepEqual(read().unvotedSimplifications, [{ model: "a", title: "Inline the helper", body: "One fewer indirection", location: "", evidence: benefit.evidence }]);
+    run.consensus = [];
+    assert.deepEqual(read().unvotedSimplifications, [], "once votes are recorded, proposals appear only as voted results");
+});
+
+test("agent reviews view groups findings under their runs with active/total counts", async (t) => {
     const run = (runId: string, revisionId: string, state = "completed") => ({ runId, revisionId, state, focus: "review", models: ["m"], results: [] });
     const finding = (threadId: string, runId: string, status = "active") => ({
         threadId, kind: "overview", status, messages: [], agentReview: { runId, revisionId: "r1", severity: "required" },
@@ -834,20 +855,13 @@ test("agent reviews view groups findings under their runs with active/total coun
         const get = (overrides: Partial<AgentReviewRun> = {}, threads = [finding]) => required(agentReviewsView(
             reviewFixture({ agentReviews: [{ ...run, ...overrides }], threads }), () => false).runs[0]);
         const view = get();
-        assert.deepEqual(view.reviewers.map((r) => r.proposalLabel), ["2 proposed", "1 proposed"]);
-        assert.deepEqual(view.reviewers[0]?.proposals.map((p) => p.body), ["A real bug. This second sentence explains the evidence.", "A suspected bug"]);
         assert.equal(view.categoryLabel, "Bugs: 1", "duplicates, rejected candidates, and the separate overview do not inflate category counts");
         assert.equal(view.countLabel, "0/1 active");
         assert.equal(view.durationMs, 126_000);
         assert.equal(view.cost.label, "Total AI credits");
         assert.equal(view.cost.amount, 370);
-        assert.equal(view.quality?.label, "1/1 rated useful");
-        assert.equal(view.consensusLabel, "1 published · 1 not published");
-        assert.deepEqual(view.publishedGroups[0]?.entries.map((v) => [v.title, v.label, v.reporters, v.threadId]), [["A real bug.", "2/2 agreed", ["a", "b"], "a"]]);
-        const inSeverity = (severity: string) => ({ ...finding, threadId: severity, agentReview: { ...required(finding.agentReview), severity } });
-        assert.deepEqual(get({}, ["optional", "fyi", "unknown", "critical", "required", "nit"].map(inSeverity)).publishedGroups.map((g) => g.label),
-            ["Critical", "Required", "Optional", "Nit", "FYI", "Severity not reported"]);
-        assert.deepEqual(view.unpublished.map((v) => [v.title, v.label, v.threadId]), [["A suspected bug", "1/2 agreed", null]]);
+        assert.deepEqual(view.unpublished.map((v) => [v.title, v.reporters, v.votes.map((vote) => vote.decision), v.threadId]),
+            [["A suspected bug", ["a"], ["agree", "uncertain"], null]], "the published group is not repeated as unpublished");
         assert.deepEqual(view.simplifications.map((v) => [v.title, v.threadId]), [["Simpler helper", "overview"]]);
         assert.equal(view.ponytailOutcome, "1 agreed simplification", "two reviewers proposed the same published opportunity");
         const noOverview = { ponytailThreadId: undefined, consensus: [] };
@@ -856,43 +870,30 @@ test("agent reviews view groups findings under their runs with active/total coun
         assert.equal(get({ ...noOverview, results: run.results.map((r) => ({ ...r, ponytail: { status: "unavailable", summary: "", benefits: [] } })) }).ponytailOutcome, "Unavailable");
         assert.equal(get({ ...noOverview, consensus: undefined, state: "running" }).ponytailOutcome, "Awaiting consensus");
         assert.equal(get({ protocol: undefined, consensus: undefined }).ponytailOutcome, "Overview published");
-        assert.equal(view.decisionsExpanded, false);
-        assert.equal(get({}, [{ ...finding, status: "active" }]).decisionsExpanded, true);
-        assert.equal(get({ state: "running" }).quality, null);
-        assert.equal(get({ state: "failed" }).quality, null);
         assert.equal(get({ state: "running" }).cost.label, "AI credits subtotal (partial)");
         assert.equal(get({ reviewerUsage: {} }).cost.amount, 70);
         assert.equal(get({ reviewerUsage: {} }).cost.label, "AI credits subtotal (partial)");
         assert.equal(get({ reviewerUsage: {}, sessionUsage: {} }).cost.amount, null);
         assert.equal(get({ finishedAt: "2025-01-01T00:00:00Z" }).durationMs, null);
-        const legacy = get({ consensus: undefined, results: run.results.map((r) => ({ ...r, candidates: undefined })) },
-            [{ ...finding, agentReview: { ...required(finding.agentReview), votes: undefined, triage: undefined } }]);
-        assert.equal(legacy.reviewers[0]?.proposalLabel, "Report saved · original proposals unavailable");
-        assert.equal(legacy.publishedGroups[0]?.entries[0]?.label, "No votes recorded");
-        assert.equal(legacy.quality?.label, "Not rated");
+        const legacy = get({ consensus: undefined, results: run.results.map((r) => ({ ...r, candidates: undefined })) });
+        assert.deepEqual([legacy.unpublished, legacy.simplifications], [[], []], "a run without consensus has nothing unpublished");
     });
     const view = (threads: unknown[], agentReviews: unknown[], drafts: string[] = []) => agentReviewsView({
         reviewId: "r", currentRevisionId: "r2", threads: [...threads, { threadId: "manual", kind: "overview", status: "active", messages: [] }], agentReviews,
     } as unknown as Review, (threadId) => drafts.includes(threadId));
 
     const empty = view([], []);
-    assert.deepEqual([empty.open, empty.total, empty.badge, empty.totalsLabel, empty.runs.length, empty.orphans], [0, 0, "0", "none yet", 0, null]);
+    assert.deepEqual([empty.open, empty.total, empty.badge, empty.runs.length, empty.orphans], [0, 0, "0", 0, null]);
     assert.equal(empty.unreviewedNotice, "No review has run on r2.");
 
     const threads = [finding("a1", "old"), finding("a2", "old", "resolved"), finding("b1", "mid", "closed"), finding("x1", "gone", "wontfix")];
     const result = view(threads, [run("old", "r1"), run("mid", "r1"), run("new", "r2")]);
-    assert.deepEqual([result.open, result.total, result.badge, result.totalsLabel, result.unreviewedNotice], [1, 4, "1/4", "1/4 active", null], "manual threads are not findings");
-    assert.deepEqual(result.runs.map((entry) => [entry.run.runId, entry.countLabel, entry.revisionLabel, entry.expanded]), [
-        ["new", "0 findings", "r2", true],
-        ["mid", "0/1 active", "r1 (older diff)", false],
-        ["old", "1/2 active", "r1 (older diff)", true],
-    ], "newest first; the newest run and runs with open findings start expanded");
+    assert.deepEqual([result.open, result.total, result.badge, result.unreviewedNotice], [1, 4, "1/4", null], "manual threads are not findings");
+    assert.deepEqual(result.runs.map((entry) => [entry.run.runId, entry.countLabel]), [["new", "0 findings"], ["mid", "0/1 active"], ["old", "1/2 active"]], "newest first");
     const old = result.runs[2]!;
     assert.deepEqual([old.open.map((t) => t.threadId), old.closed.map((t) => t.threadId), old.closedExpanded], [["a1"], ["a2"], false]);
     assert.deepEqual(result.orphans && [result.orphans.open.length, result.orphans.closed.map((t) => t.threadId)], [0, ["x1"]]);
 
     const drafted = view(threads, [run("mid", "r1"), run("new", "r2")], ["b1"]).runs[1]!;
-    assert.deepEqual([drafted.run.runId, drafted.closedExpanded, drafted.expanded], ["mid", true, true], "an unposted reply keeps its closed fold open");
-    const stopping = view([], [run("busy", "r1", "stopping"), run("new", "r2")]).runs[1]!;
-    assert.deepEqual([stopping.run.runId, stopping.expanded], ["busy", true], "an active run starts expanded");
+    assert.deepEqual([drafted.run.runId, drafted.closedExpanded], ["mid", true], "an unposted reply keeps its closed fold open");
 });

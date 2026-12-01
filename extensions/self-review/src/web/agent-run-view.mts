@@ -1,5 +1,7 @@
-// Read-only design experiment: information hierarchies over the same stored review.
+// View model for the Agent reviews page: one selected run summarized as a header, a per-model table, findings grouped
+// by merge priority, simplifications and a review log. Rendering reads these fields and decides none of them.
 import type { AgentReviewRun, Criticality, PonytailLineEstimate, Review, ReviewMessage, ReviewThread } from "../../types/review.js";
+import type { AgentReviewsView, ModelProposal } from "./agent-reviews-view.mjs";
 import { agentReviewsView, FINDING_SEVERITIES, isActiveAgentRun } from "./agent-reviews-view.mjs";
 import { CRITICALITY_LEVELS } from "./contracts.mjs";
 
@@ -7,20 +9,17 @@ export const CRITICALITY_LABELS: Record<Criticality, string> = { critical: "Crit
 // Unrated findings sort after every rated level.
 const criticalityRank = (level: Criticality | null) => level ? CRITICALITY_LEVELS.indexOf(level) : CRITICALITY_LEVELS.length;
 
-export const REVIEW_DESIGNS = ["dense", "brief", "workbench", "scorecard", "current"] as const;
-export type ReviewDesign = typeof REVIEW_DESIGNS[number];
-export const isReviewDesign = (value: unknown): value is ReviewDesign => REVIEW_DESIGNS.some((v) => v === value);
-export type DesignTab = "findings" | "simplifications" | "models" | "audit";
-export interface DesignState {
-    variant: ReviewDesign;
+export type AgentRunFilter = "all" | "open" | "reported";
+export const isAgentRunFilter = (value: unknown): value is AgentRunFilter => value === "all" || value === "open" || value === "reported";
+/** What the user picked on the page: the run, the finding filter, a model filter and the expanded finding. */
+export interface AgentRunState {
     runId: string;
-    tab: DesignTab;
-    filter: "all" | "open" | "reported";
+    filter: AgentRunFilter;
     model: string;
     selected: string;
 }
 
-export interface DesignFinding {
+export interface RunFinding {
     id: string;
     title: string;
     body: string;
@@ -66,7 +65,7 @@ function confidenceOf(finding: NonNullable<ReviewThread["agentReview"]>) {
     return { agree, voters: votes.length, confidence: level, confidenceNote: note };
 }
 
-function findingView(thread: ReviewThread): DesignFinding {
+function findingView(thread: ReviewThread): RunFinding {
     const finding = thread.agentReview!;
     const body = thread.messages[0]?.body ?? "";
     const first = body.trim().split(/\r?\n|(?<=[.!?])\s+/, 1)[0] || "Finding description not recorded";
@@ -120,7 +119,7 @@ function sessionFigures(run: AgentReviewRun, id: string | undefined) {
 }
 
 // "gpt-6.2-sol" reads as "sol"; a collision falls back to the full name. Full names stay in titles.
-export function shortModels(models: string[]): Record<string, string> {
+function shortModels(models: string[]): Record<string, string> {
     const short = models.map((m) => m.replace(/^gpt-[\d.]+-/, ""));
     return Object.fromEntries(models.map((m, i) => [m, short.filter((s) => s === short[i]).length > 1 ? m : short[i]]));
 }
@@ -165,10 +164,20 @@ function estimatedReduction(run: AgentReviewRun, additions: number | undefined) 
         detail: `${replaced} reviewed added lines replaced by an estimated ${replacements}; baseline: ${additions} added lines in ${run.revisionId}. Each agreed proposal counts once. Not a measured saving.` };
 }
 
-export function reviewDesignView(review: Review, state: DesignState) {
-    const all = agentReviewsView(review, () => false);
-    const selectedRun = all.runs.find((r) => r.run.runId === state.runId) ?? all.runs[0] ?? null;
-    if (!selectedRun) return null;
+export interface AgentRunPage {
+    /** Every recorded run, plus notices and comments from runs that are no longer recorded. */
+    reviews: AgentReviewsView;
+    /** The selected run, or null when no run is recorded. */
+    detail: ReturnType<typeof runDetail> | null;
+}
+
+export function agentRunView(review: Review, state: AgentRunState, hasDraftReply: (threadId: string) => boolean): AgentRunPage {
+    const reviews = agentReviewsView(review, hasDraftReply);
+    const selectedRun = reviews.runs.find((r) => r.run.runId === state.runId) ?? reviews.runs[0];
+    return { reviews, detail: selectedRun ? runDetail(review, reviews, selectedRun, state) : null };
+}
+
+function runDetail(review: Review, all: AgentReviewsView, selectedRun: AgentReviewsView["runs"][number], state: AgentRunState) {
     const run = selectedRun.run;
     const findings = selectedRun.findings.map(findingView).sort((a, b) =>
         Number(b.open) - Number(a.open)
@@ -179,6 +188,8 @@ export function reviewDesignView(review: Review, state: DesignState) {
         && (!state.model || f.contributors.includes(state.model)));
     const selected = filtered.find((f) => f.id === state.selected) ?? null;
     const complete = run.state === "completed";
+    // Until consensus has decided (or a legacy run published findings), nothing is kept or rejected yet.
+    const decided = Boolean(run.consensus) || findings.length > 0;
     const ratings = findings.map(({ thread }) => ({
         human: thread.agentReview!.usefulness,
         effective: thread.agentReview!.usefulness ?? (thread.agentReview!.triage?.decision === "fix" ? "useful"
@@ -190,13 +201,16 @@ export function reviewDesignView(review: Review, state: DesignState) {
     const reported = findings.filter((f) => f.fix !== null).length;
     const reportWithChecks = findings.filter((f) => f.fix?.verification?.trim()).length;
     const open = findings.filter((f) => f.open).length;
+    const active = isActiveAgentRun(run);
     const names = shortModels(run.models);
     const models = run.models.map((model, index) => {
         const result = run.results.find((r) => r.model === model);
         const contributed = findings.filter((f) => f.contributors.includes(model));
-        const session = sessionFigures(run, run.sessions?.reviewers[model]);
+        // A sub-session reviewer is timed once it reports; until then its working time is still growing.
+        const untimed = run.transport === "sessions" && active && !result?.finishedAt;
+        const session = sessionFigures(run, untimed ? undefined : run.sessions?.reviewers[model]);
         const working = session.ms;
-        const ms = working ?? elapsed(run.transport === "sessions" ? run.launches?.[`reviewer:${model}`]?.startedAt
+        const ms = untimed ? null : working ?? elapsed(run.transport === "sessions" ? run.launches?.[`reviewer:${model}`]?.startedAt
             : run.workers ? run.createdAt : undefined, result?.finishedAt);
         const billing = run.reviewerUsage?.[model];
         const proposals = result?.candidates?.length ?? null;
@@ -209,17 +223,21 @@ export function reviewDesignView(review: Review, state: DesignState) {
             shared: contributed.filter((f) => f.contributors.length > 1).length,
             reported: contributed.filter((f) => f.fix).length,
             useful, notUseful, unrated: contributed.length - useful - notUseful,
-            rejected: proposals === null ? null : Math.max(0, proposals - contributed.length),
+            rejected: proposals === null || !decided ? null : Math.max(0, proposals - contributed.length),
             opportunities, ms, reviewMs: working !== null ? session.reviewMs : null, laterMs: working !== null ? session.laterMs : null,
             timeLabel: working !== null ? "Working time, including discussion" : "Time to initial report",
             credits: billing?.status !== "unavailable" ? billing?.totalNanoAiu ?? null : null,
             partial: billing?.status === "partial",
-            summary: result?.summary ?? result?.error ?? "No report saved.",
+            summary: result ? result.summary ?? result.error ?? "No coverage or verification summary recorded." : "No report saved.",
             failed: result?.state === "failed",
         };
     });
     const coordination = run.transport === "sessions"
-        ? (["root", "consensus"] as const).map((role) => ({ role, ...sessionFigures(run, run.sessions?.[role]), present: Boolean(run.sessions?.[role]) }))
+        // Coordinator times are shown once the run ends, when they are complete.
+        ? (["root", "consensus"] as const).map((role) => {
+            const figures = sessionFigures(run, run.sessions?.[role]);
+            return { role, ...figures, ms: active ? null : figures.ms, present: Boolean(run.sessions?.[role]) };
+        })
         : [];
     const proposalTotal = models.every((m) => m.proposals !== null) ? models.reduce((s, m) => s + (m.proposals ?? 0), 0) : null;
     const groupTotal = run.consensus?.filter((g) => g.kind === "finding").length ?? null;
@@ -233,30 +251,30 @@ export function reviewDesignView(review: Review, state: DesignState) {
         const count = findings.filter((f) => f.criticality === level).length;
         return count ? [{ level, label: level ? CRITICALITY_LABELS[level] : "Not rated", count }] : [];
     });
-    const grouped = new Map<string, DesignFinding[]>();
-    for (const finding of filtered) grouped.set(finding.file, [...grouped.get(finding.file) ?? [], finding]);
     const opportunityCount = selectedRun.simplifications.filter((s) => s.threadId !== null).length;
     const hasPonytail = Boolean(selectedRun.ponytailOutcome);
+    // Like findings, simplifications are shown only once the reviewers have voted on them.
+    const simplificationEmpty = run.consensus ? "No simplification proposals were recorded."
+        : isActiveAgentRun(run) ? "Simplifications appear after the reviewers report, discuss and vote."
+        : run.protocol === "consensus-v1" ? "This run ended before the reviewers voted on simplifications."
+        : "This run did not record votes on simplifications.";
+    // Without votes, each reviewer's own proposals are kept as records rather than presented as results.
+    const unvotedSimplifications: ModelProposal[] = run.consensus ? [] : run.results.flatMap((r) => (r.ponytail?.benefits ?? [])
+        .map((b) => ({ model: r.model, title: b.proposal, body: b.benefit, location: "", evidence: b.evidence ?? null })));
     return {
-        run, complete, active: isActiveAgentRun(run), selectedRun, findings, filtered, selected,
-        files: [...grouped].map(([file, entries]) => ({ file, entries })),
+        run, complete, active, decided, stopping: run.state === "stopping", selectedRun, findings, filtered, selected,
         severityGroups, severityCounts, criticalityCounts, coordination, proposalTotal, groupTotal,
-        runs: all.runs.map(({ run: r }) => ({ id: r.runId, label: `${r.revisionId} · ${r.state} · ${r.createdAt.slice(0, 16).replace("T", " ")}` })),
+        // Open counts let an older run with unresolved findings stand out in the run picker.
+        // The client accepts legacy runs recorded without a start time.
+        runs: all.runs.map(({ run: r, open: openThreads }) => ({ id: r.runId,
+            label: [r.revisionId, r.state, r.createdAt ? r.createdAt.slice(0, 16).replace("T", " ") : "", openThreads.length ? `${openThreads.length} open` : ""]
+                .filter(Boolean).join(" · ") })),
         open, reported, reportWithChecks,
         resolved: findings.filter((f) => f.thread.status === "resolved").length,
         useful, rated, humanRated,
-        ratingPercent: complete && rated > 0 ? Math.round(100 * useful / rated) : null,
         ratingSource: `${humanRated} human rating${humanRated === 1 ? "" : "s"} · ${rated - humanRated} agent assessment${rated - humanRated === 1 ? "" : "s"} · ${findings.length - rated} unrated`,
-        models, hasPonytail, opportunityCount, reduction: estimatedReduction(run, review.revisions.find((r) => r.revisionId === run.revisionId)?.additions),
-        opportunityTotal: complete && run.consensus ? selectedRun.simplifications.length : null,
-        outcome: !complete ? (isActiveAgentRun(run) ? "Review still in progress" : "Review did not complete")
-            : !findings.length ? "No issues published" : open ? `${open} finding${open === 1 ? " needs" : "s need"} attention`
-                : reported === findings.length ? `${reported} fixes reported` : "No open finding threads",
-        note: !complete ? run.error ?? "Partial evidence is available below. This is not a clean review result."
-            : reported ? `${reported} of ${findings.length} findings have a change report; ${reportWithChecks} include verification notes.`
-                : `${findings.length} published findings. Closed threads are not treated as verified fixes.`,
-        older: run.revisionId !== review.currentRevisionId,
+        models, hasPonytail, simplificationEmpty, unvotedSimplifications, opportunityCount, reduction: estimatedReduction(run, review.revisions.find((r) => r.revisionId === run.revisionId)?.additions),
     };
 }
 
-export type ReviewDesignView = NonNullable<ReturnType<typeof reviewDesignView>>;
+export type AgentRunDetail = NonNullable<AgentRunPage["detail"]>;

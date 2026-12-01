@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
-import { agentReviewsView, createSettingsApi, FINDING_SEVERITIES, isActiveAgentRun, isCriticality, isPonytailLineEstimate, isReviewDesign, REVIEW_DESIGNS, reviewDesignView, reviewDesignHtml, REVIEW_COMMANDS, reviewCommandSuggestions } from "./modules.mjs";
+import { agentReviewsView, agentRunView, createSettingsApi, CRITICALITY_LABELS, FINDING_SEVERITIES, isActiveAgentRun, isAgentRunFilter, isCriticality, isPonytailLineEstimate, REVIEW_COMMANDS, reviewCommandSuggestions } from "./modules.mjs";
 
 export class MockElement {
     readonly tagName: string;
@@ -74,8 +74,7 @@ export async function loadApp(context: vm.Context) {
         'import { isCriticality, isPonytailLineEstimate } from "./contracts.mjs";',
         'import { REVIEW_COMMANDS, reviewCommandSuggestions } from "./review-commands.mjs";',
         'import { agentReviewsView, FINDING_SEVERITIES, isActiveAgentRun } from "./agent-reviews-view.mjs";',
-        'import { isReviewDesign, REVIEW_DESIGNS, reviewDesignView } from "./review-design-prototype-view.mjs";',
-        'import { reviewDesignHtml } from "./review-design-prototype.mjs";',
+        'import { agentRunView, CRITICALITY_LABELS, isAgentRunFilter } from "./agent-run-view.mjs";',
     ];
     if (!declarations.every((declaration) => source.includes(declaration))) throw new Error("Update the renderer test harness for its module imports.");
     Object.assign(context, {
@@ -85,7 +84,7 @@ export async function loadApp(context: vm.Context) {
         agentReviewsView,
         FINDING_SEVERITIES,
         isCriticality, isPonytailLineEstimate,
-        isReviewDesign, REVIEW_DESIGNS, reviewDesignView, reviewDesignHtml,
+        agentRunView, CRITICALITY_LABELS, isAgentRunFilter,
         isActiveAgentRun,
         URL,
         Element: MockElement,
