@@ -760,8 +760,8 @@ function demoAgentRuns(review: { currentRevisionId: string; revisions: Array<{ r
     ];
 }
 
-// A completed three-model run for the Agent reviews page: four published findings (one fixed and resolved, one skipped,
-// one waiting for the user), two unpublished proposals, two agreed simplifications with line estimates, and per-model
+// A completed three-model run for the Agent reviews page: six published findings (two of them simplifications with line
+// estimates; fixed and resolved, skipped, or waiting for the user), three unpublished proposals, and per-model
 // working time and AI credits. Like demoAgentRuns, it exists only in the state the browser loads.
 function demoCompletedRun(review: { currentRevisionId: string }) {
     const ago = (seconds: number) => new Date(Date.now() - seconds * 1000).toISOString();
@@ -788,6 +788,7 @@ function demoCompletedRun(review: { currentRevisionId: string }) {
         anchor: ReturnType<typeof range>; body: string; category: string; severity: string; criticality: string; status: string;
         contributors: string[]; evidence: ReturnType<typeof evidence>; votes: ReturnType<typeof vote>[];
         triage: { decision: "fix" | "skip" | "ask"; reason: string }; usefulness?: "useful"; replies?: object[];
+        lineEstimate?: { ranges: Array<{ path: string; startLine: number; endLine: number }>; replacementLines: number };
     }) => ({
         threadId, kind: "line", status: spec.status, author: "agent", createdAt: ago(170), anchor: spec.anchor,
         location: { ...spec.anchor, state: "current" },
@@ -797,6 +798,7 @@ function demoCompletedRun(review: { currentRevisionId: string }) {
             criticality: spec.criticality, evidence: spec.evidence, triage: spec.triage, votes: spec.votes,
             contributions: spec.contributors.map((model) => ({ model, body: spec.body, evidence: spec.evidence })),
             ...(spec.usefulness ? { usefulness: spec.usefulness } : {}),
+            ...(spec.lineEstimate ? { lineEstimate: spec.lineEstimate } : {}),
         },
     });
     const timeout = finding("demo-finding-timeout", {
@@ -859,30 +861,40 @@ function demoCompletedRun(review: { currentRevisionId: string }) {
         "The retry loop has no overall deadline. With four attempts and a 5 s cap, one request can block for about 15 s plus four timeouts.");
     const truncated = dropped("demo-candidate-truncate", range("src/http/client.ts", "super(`HTTP ${status}"),
         "`HttpError` keeps only 200 characters of the body, which can cut off the server's error detail.");
-    const benefit = (proposal: string, text: string, ranges: Array<{ path: string; startLine: number; endLine: number }>, replacementLines: number) =>
-        ({ proposal, benefit: text, evidence: evidence("Ponytail review of the added lines.", "Same behavior.", "Covered by retry.test.ts."),
-            lineEstimate: { ranges, replacementLines } });
-    const span = (filePath: string, from: string, to: string) => {
-        const { path: p, startLine, endLine } = range(filePath, from, to);
-        return [{ path: p, startLine, endLine }];
-    };
-    const parse = span("src/http/retry.ts", "const seconds = Number(value);", "return Number.isNaN(date)");
-    const loop = span("test/retry.test.ts", "for (let attempt = 1; attempt <= 6; attempt++)", "        }");
-    const merge = "Parse `Retry-After` in one expression";
-    const mergeText = "One digit check and one `Date.parse` replace the two branches in `parseRetryAfter`.";
-    const bound = "Assert the jitter bound once with `Math.random` stubbed";
-    const boundText = "A stubbed `Math.random` returning 0.999 checks the cap without looping over attempts.";
+    const estimate = (anchor: ReturnType<typeof range>, replacementLines: number) =>
+        ({ ranges: [{ path: anchor.path, startLine: anchor.startLine, endLine: anchor.endLine }], replacementLines });
+    const simplifyEvidence = evidence("Ponytail review of the added lines.", "Same behavior.", "Covered by retry.test.ts.");
+    const parse = range("src/http/retry.ts", "const seconds = Number(value);", "return Number.isNaN(date)");
+    const loop = range("test/retry.test.ts", "for (let attempt = 1; attempt <= 6; attempt++)", "        }");
+    // The most conservative reviewer estimate is published with each simplification.
+    const merge = finding("demo-simplify-parse", {
+        anchor: parse, body: "Parse `Retry-After` in one expression. One digit check and one `Date.parse` replace the two branches in `parseRetryAfter`.",
+        category: "simplification", severity: "optional", criticality: "low", status: "resolved", contributors: [sol, mai],
+        evidence: simplifyEvidence, lineEstimate: estimate(parse, 2),
+        votes: [mai, sol, astra].map((m) => vote(m, "agree", "Same behavior, fewer branches.", "optional", "low")),
+        triage: { decision: "fix", reason: "Small and behavior-preserving." }, usefulness: "useful",
+        replies: [{ messageId: "demo-simplify-parse-1", author: "agent", outcome: "changed", createdAt: ago(30),
+            body: "`parseRetryAfter` now uses one digit check, then `Date.parse`.", verification: "`npm test -- retry`: 7 passed." }],
+    });
+    const bound = finding("demo-simplify-bound", {
+        anchor: loop, body: "Assert the jitter bound once with `Math.random` stubbed. A stubbed `Math.random` returning 0.999 checks the cap without looping over attempts.",
+        category: "simplification", severity: "optional", criticality: "low", status: "active", contributors: [astra, mai],
+        evidence: simplifyEvidence, lineEstimate: estimate(loop, 2),
+        votes: [mai, sol, astra].map((m) => vote(m, "agree", "Clearer test, same coverage.", "optional", "low")),
+        triage: { decision: "fix", reason: "Test-only and behavior-preserving." },
+    });
+    const statusRange = dropped("demo-candidate-status", range("src/http/retry.ts", "const RETRYABLE_STATUS"),
+        "Replace `RETRYABLE_STATUS` with a range check. `status >= 500 || status === 408 || status === 429` drops the set.");
     const summary = (text: string) => `**Coverage:** ${text}\n\n**Verification:** ran \`npm test\`; read the diff against \`main\`.`;
     const usage = (ms: number[], aiu: number, role: string, model?: string) =>
         ({ role, ...(model ? { model } : {}), status: "complete", totalNanoAiu: aiu * 1_000_000_000, requestMs: ms });
     const sessions = { root: "demo-root", consensus: "demo-consensus", reviewers: { [mai]: "demo-mai", [sol]: "demo-sol", [astra]: "demo-astra" } };
     const credits = { [mai]: 2.4, [sol]: 3.1, [astra]: 1.7 };
-    const agreeAll = (rationale: string) => [mai, sol, astra].map((m) => vote(m, "agree", rationale));
     const run = {
         runId, state: "completed", protocol: "consensus-v1", focus: "both", transport: "sessions", triageMode: "auto", revisionId,
         intent: "Check the retry policy for correctness, and find code it does not need.",
         owner: "demo", claimPid: 0, createdAt: ago(470), finishedAt: ago(45), models: [mai, sol, astra],
-        ponytailThreadId: "demo-simplifications", triage: { state: "completed" }, sessions,
+        unifiedSimplification: true, triage: { state: "completed" }, sessions,
         reviewerUsage: Object.fromEntries(Object.entries(credits).map(([m, aiu]) => [m, { status: "complete", totalNanoAiu: aiu * 1_000_000_000 }])),
         sessionUsage: {
             "demo-root": usage([18_000, 9_000], 0.3, "root"),
@@ -892,19 +904,14 @@ function demoCompletedRun(review: { currentRevisionId: string }) {
             "demo-astra": usage([176_000, 33_000, 19_000], credits[astra], "reviewer", astra),
         },
         results: [
-            { model: mai, digest: "demo", state: "completed", finishedAt: ago(215), threadIds: [timeout.threadId, pureDelay.threadId, lenient.threadId],
-                candidates: [candidate(timeout), candidate(pureDelay), candidate(lenient), deadline], summary: summary("retry.ts, client.ts, config.ts and both test files."),
-                ponytail: { status: "used", summary: "Two small reductions.", benefits: [benefit(merge, mergeText, parse, 1), benefit(bound, boundText, loop, 1)] } },
-            { model: sol, digest: "demo", state: "completed", finishedAt: ago(170), threadIds: [timeout.threadId, pureDelay.threadId],
-                candidates: [candidate(timeout), candidate(pureDelay), truncated], summary: summary("every changed file; traced HttpError through withRetry."),
-                ponytail: { status: "used", summary: "One reduction.", benefits: [benefit(merge, mergeText, parse, 2)] } },
-            { model: astra, digest: "demo", state: "completed", finishedAt: ago(290), threadIds: [pastDate.threadId],
-                candidates: [candidate(pastDate), truncated], summary: summary("retry.ts and client.ts; skimmed the tests."),
-                ponytail: { status: "used", summary: "Two proposals.", benefits: [
-                    benefit(bound, boundText, loop, 2),
-                    benefit("Replace `RETRYABLE_STATUS` with a range check", "`status >= 500 || status === 408 || status === 429` drops the set.",
-                        span("src/http/retry.ts", "const RETRYABLE_STATUS", "const RETRYABLE_STATUS"), 1),
-                ] } },
+            { model: mai, digest: "demo", state: "completed", finishedAt: ago(215),
+                threadIds: [timeout.threadId, pureDelay.threadId, lenient.threadId, merge.threadId, bound.threadId],
+                candidates: [candidate(timeout), candidate(pureDelay), candidate(lenient), deadline, candidate(merge), candidate(bound)],
+                summary: summary("retry.ts, client.ts, config.ts and both test files.") },
+            { model: sol, digest: "demo", state: "completed", finishedAt: ago(170), threadIds: [timeout.threadId, pureDelay.threadId, merge.threadId],
+                candidates: [candidate(timeout), candidate(pureDelay), truncated, candidate(merge)], summary: summary("every changed file; traced HttpError through withRetry.") },
+            { model: astra, digest: "demo", state: "completed", finishedAt: ago(290), threadIds: [pastDate.threadId, bound.threadId],
+                candidates: [candidate(pastDate), truncated, candidate(bound), statusRange], summary: summary("retry.ts and client.ts; skimmed the tests.") },
         ],
         consensus: [
             { kind: "finding", sources: [{ model: mai, index: 0 }, { model: sol, index: 0 }], votes: timeout.agentReview.votes },
@@ -916,13 +923,14 @@ function demoCompletedRun(review: { currentRevisionId: string }) {
                 vote(astra, "disagree", "Out of scope for this change.", "fyi", "low")] },
             { kind: "finding", sources: [{ model: sol, index: 2 }, { model: astra, index: 1 }], votes: [vote(sol, "agree", "Loses detail.", "optional", "low"),
                 vote(astra, "uncertain", "Unchanged by this PR.", "nit", "low"), vote(mai, "disagree", "Pre-existing and intentional.", "fyi", "low")] },
-            { kind: "ponytail", sources: [{ model: sol, index: 0 }, { model: mai, index: 0 }], votes: agreeAll("Same behavior, fewer branches.") },
-            { kind: "ponytail", sources: [{ model: astra, index: 0 }, { model: mai, index: 1 }], votes: agreeAll("Clearer test, same coverage.") },
-            { kind: "ponytail", sources: [{ model: astra, index: 1 }], votes: [vote(astra, "agree", "Shorter."), vote(mai, "agree", "Fine."),
-                vote(sol, "disagree", "The set documents the exact codes; 501 and 505 must not be retried.")] },
+            { kind: "finding", sources: [{ model: mai, index: 4 }, { model: sol, index: 3 }], votes: merge.agentReview.votes },
+            { kind: "finding", sources: [{ model: astra, index: 2 }, { model: mai, index: 5 }], votes: bound.agentReview.votes },
+            { kind: "finding", sources: [{ model: astra, index: 3 }], votes: [vote(astra, "agree", "Shorter.", "optional", "low"),
+                vote(mai, "uncertain", "Shorter, but the set is easier to scan.", "nit", "low"),
+                vote(sol, "disagree", "The set documents the exact codes; 501 and 505 must not be retried.", "fyi", "low")] },
         ],
     };
-    return { run, threads: [timeout, pastDate, lenient, pureDelay] };
+    return { run, threads: [timeout, pastDate, lenient, pureDelay, merge, bound] };
 }
 
 async function capture(
@@ -1112,7 +1120,7 @@ async function capture(
         await runs.goto(url);
         await runs.locator("#side .nav-item").first().waitFor();
         await nav(runs, "agent-comments");
-        await runs.locator('.ar-run[data-run="demo-complete"] .ar-dense-models').filter({ hasText: "9 proposals → 6 distinct → 4 kept" }).waitFor();
+        await runs.locator('.ar-run[data-run="demo-complete"] .ar-dense-models').filter({ hasText: "14 proposals → 9 distinct → 6 kept" }).waitFor();
         assert.match(await runs.locator(".ar-dense-head").innerText(), /Simplification: Estimated [\d.]+% fewer added lines/);
         await runs.locator('.ar-issue[data-value="demo-finding-timeout"]').click();
         await runs.locator('.ar-detail[data-thread-id="demo-finding-timeout"] .ar-disposition').filter({ hasText: "Fixed" }).waitFor();

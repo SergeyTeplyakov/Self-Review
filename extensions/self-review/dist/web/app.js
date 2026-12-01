@@ -1739,7 +1739,7 @@ function reviewSkillsSectionHtml(d) {
     const rows = (d.skillCatalog?.skills ?? []).map((skill) => {
         const source = `${skill.upstream.repository}/blob/${skill.upstream.release}/${skill.upstream.path}`;
         return `<label class="choice skill-choice"><input type="checkbox" name="review-skill" value="${esc(skill.name)}"${names.includes(skill.name) ? " checked" : ""}${disabled ? " disabled" : ""}>`
-            + `<span><span class="skill-group-name">${esc(skill.title)}</span> <code>${esc(skill.name)}</code>${skill.role === "ponytail" ? " - separate top-level benefits note" : " - review guidance"}`
+            + `<span><span class="skill-group-name">${esc(skill.title)}</span> <code>${esc(skill.name)}</code>${skill.role === "ponytail" ? " - simplification findings (simplify or both focus)" : " - review guidance"}`
             + `<span class="choice-hint">${esc(skill.summary)}<br>Bundled with Self-Review: unmodified snapshot of <a href="${esc(source)}" target="_blank" rel="noopener noreferrer">${esc(skill.upstream.repository.replace("https://github.com/", ""))} ${esc(skill.upstream.release)}</a> (file commit ${esc(skill.upstream.fileCommit.slice(0, 7))}). License: ${esc(skill.license.spdx)}.`
             + `${skill.attribution ? `<br>${esc(skill.attribution)}` : ""}</span></span></label>`;
     }).join("");
@@ -1964,6 +1964,7 @@ function agentRunTagsHtml(f, showUnrated) {
         : `${f.confidence[0].toUpperCase()}${f.confidence.slice(1)} confidence${f.voters ? ` · ${f.agree}/${f.voters} agree` : ""}`;
     return `<span class="ar-severity" data-severity="${esc(f.severity)}" title="Merge priority: whether this needs to be addressed before merge">${esc(f.severityLabel)}</span>`
         + tag(f.category, `Category: ${f.category}`)
+        + (f.estimate ? tag(f.estimate.label, f.estimate.detail, ` data-estimate`) : "")
         + (f.criticality ? tag(`Criticality: ${CRITICALITY_LABELS[f.criticality]}`, f.criticalityNote, ` data-criticality="${esc(f.criticality)}"`)
             : showUnrated ? tag("Criticality not rated", f.criticalityNote, ` data-criticality="unrated"`) : "")
         + tag(confidence, f.confidenceNote, f.confidence === "unknown" ? "" : ` data-level="${f.confidence}"`);
@@ -1989,11 +1990,11 @@ function agentRunHeadHtml(d) {
         : d.active ? `<button class="ar-stop" data-action="agent-review-stop" data-run="${esc(run.runId)}" title="Stop this review and wait for its reviewers to finish before starting another.">Stop review</button>` : "";
     return `<section class="ar-dense-head" aria-label="Review summary">`
         + `<strong class="ar-run-state" data-state="${esc(run.state)}">${esc(agentReviewStatus(run))}</strong>`
-        + `<span class="ar-pill" title="Active comments / all findings this run published">${esc(countLabel)}</span>`
+        + `<span class="ar-pill" title="Active / all threads this run published: its findings, plus an older run's simplification report">${esc(countLabel)}</span>`
         + (categoryLabel ? `<span>${esc(categoryLabel)}</span>` : "")
         + d.severityCounts.map((s) => `<span class="ar-sevcount" data-severity="${esc(s.severity)}" title="Findings with this merge priority after consensus">${s.count} ${esc(s.label)}</span>`).join("")
         + criticality
-        + (d.hasPonytail ? `<span title="${esc(d.reduction.detail)}">Simplification: ${esc(d.reduction.label)}</span>` : "")
+        + (d.hasSimplification ? `<span title="${esc(d.reduction.detail)}">Simplification: ${esc(d.reduction.label)}</span>` : "")
         + `<span title="${esc(cost.detail)}">${esc(cost.label)}${cost.amount === null ? "" : `: ${esc(formatCredits(cost.amount))}`}</span>`
         + (durationMs === null ? "" : `<span title="Wall-clock time from the request until the run finished">Duration: ${esc(formatDuration(durationMs))}</span>`)
         + stop + `</section>`
@@ -2135,13 +2136,24 @@ function agentRunProposalHtml(d, p, named) {
         + (p.evidence ? `<details><summary>Evidence</summary>${EVIDENCE_LABELS.map(([key, label]) => p.evidence?.[key] ? `<h4>${label}</h4>${md(p.evidence[key])}` : "").join("")}</details>` : "");
 }
 function agentRunSimplificationsHtml(d) {
-    if (!d.hasPonytail)
+    if (!d.hasSimplification)
         return "";
+    const reduction = `<p class="ar-subtle">${esc(d.reduction.label)}. ${esc(d.reduction.detail)}</p>`;
+    if (d.run.unifiedSimplification) {
+        const items = d.simplificationFindings;
+        return `<section class="ar-dense-simplify" aria-label="Simplification"><h3>Simplification · ${items.length ? `${items.length} agreed` : "none agreed"}</h3>${reduction}`
+            + (items.length ? `<ul class="ar-simplify-list">` + items.map((f) => `<li>`
+                + `<button type="button" class="link" data-action="agent-run-show" data-value="${esc(f.id)}" title="Show this finding">${esc(f.title)}</button>`
+                + ` <span class="ar-tag" data-estimate title="${esc(f.estimate.detail)}">${esc(f.estimate.label)}</span>`
+                + f.contributors.map((m) => agentRunChip(d, m)).join("") + `</li>`).join("") + `</ul>`
+                : `<p class="ar-subtle">${esc(d.simplificationEmpty)}</p>`)
+            + `</section>`;
+    }
     const items = d.selectedRun.simplifications;
     const unvoted = d.unvotedSimplifications;
+    const report = d.selectedRun.report;
     const summary = d.opportunityCount ? `${d.opportunityCount} agreed` : d.selectedRun.ponytailOutcome ?? "No result";
-    return `<section class="ar-dense-simplify" aria-label="Simplification"><h3>Simplification · ${esc(summary)}</h3>`
-        + `<p class="ar-subtle">${esc(d.reduction.label)}. ${esc(d.reduction.detail)}</p>`
+    return `<section class="ar-dense-simplify" aria-label="Simplification"><h3>Simplification · ${esc(summary)}</h3>${reduction}`
         + (items.length ? items.map((s) => `<details class="ar-opportunity" data-history-key="${esc(`ar-pony:${d.run.runId}:${s.key}`)}"><summary>`
             + `<span class="ar-severity">${s.threadId ? "Agreed" : "Not published"}</span> ${esc(s.title)} ${s.reporters.map((m) => agentRunChip(d, m)).join("")}</summary>`
             + (s.contributions.length ? s.contributions.map((p) => agentRunProposalHtml(d, p, s.contributions.length > 1)).join("")
@@ -2152,6 +2164,7 @@ function agentRunSimplificationsHtml(d) {
         + (unvoted.length ? `<details class="ar-opportunity" data-history-key="${esc(`ar-pony:${d.run.runId}:unvoted`)}">`
             + `<summary>Reported, not voted · ${unvoted.length} proposal${unvoted.length === 1 ? "" : "s"}</summary>`
             + unvoted.map((p) => agentRunProposalHtml(d, p, true)).join("") + `</details>` : "")
+        + (report ? `<h4 class="ar-report-head">Simplification report</h4>${threadHtml(report)}` : "")
         + `</section>`;
 }
 // Supporting records, collapsed by default: what each reviewer covered, what consensus dropped, the setup and definitions.
@@ -2202,6 +2215,11 @@ function updateAgentRun(action, value) {
     else if (action === "select") {
         s.selected = s.selected === value ? "" : value;
     }
+    else if (action === "show") {
+        s.filter = "all";
+        s.model = "";
+        s.selected = value;
+    }
     else if (action === "model") {
         s.model = value;
         s.filter = "all";
@@ -2212,9 +2230,10 @@ function updateAgentRun(action, value) {
     }
     renderMain();
     const selector = action === "select" ? (s.selected ? ".ar-detail" : `.ar-issue[data-value="${CSS.escape(previousSelection)}"]`)
-        : action === "run" ? "[data-agent-run]"
-            : action === "model" ? `.ar-model-btn[aria-label="Filter findings by ${CSS.escape(value || previousModel)}"]`
-                : '.ar-filters [aria-pressed="true"]';
+        : action === "show" ? ".ar-detail"
+            : action === "run" ? "[data-agent-run]"
+                : action === "model" ? `.ar-model-btn[aria-label="Filter findings by ${CSS.escape(value || previousModel)}"]`
+                    : '.ar-filters [aria-pressed="true"]';
     const focus = document.querySelector(selector) ?? document.querySelector(".ar-filters, .ar-dense-findings");
     if (focus) {
         if (!focus.matches("button, select"))
@@ -2822,11 +2841,11 @@ function renderSide() {
     const files = state.snapshot?.files ?? [];
     const v = state.view;
     const completion = latestCompletion();
-    const overviewCount = r.threads.filter((t) => t.status === "active" && (t.kind === "overview" || !isPlaced(t))).length;
     const agentReviews = currentAgentReviews();
+    const overviewCount = r.threads.filter((t) => t.status === "active" && (t.kind === "overview" || !isPlaced(t)) && !agentReviews?.reportThreadIds.has(t.threadId)).length;
     const html = [
         `<div class="nav-item${v.type === "overview" ? " active" : ""}" data-action="nav" data-view="overview"><span class="name">Overview</span><span class="count${overviewCount ? "" : " zero"}">${overviewCount}</span></div>`,
-        ...(state.agentReviewAvailable || agentReviews?.total ? [`<div class="nav-item${v.type === "agent-comments" ? " active" : ""}" data-action="nav" data-view="agent-comments"><span class="count" title="Active / all agent findings in this scope, across all revisions; excludes replies and manual threads">${esc(agentReviews?.badge ?? "0")}</span><span class="name">Agent reviews</span></div>`] : []),
+        ...(state.agentReviewAvailable || agentReviews?.total ? [`<div class="nav-item${v.type === "agent-comments" ? " active" : ""}" data-action="nav" data-view="agent-comments"><span class="count" title="Active / all agent findings and older runs' simplification reports in this scope, across all revisions; excludes replies and manual threads">${esc(agentReviews?.badge ?? "0")}</span><span class="name">Agent reviews</span></div>`] : []),
         `<div class="nav-item${v.type === "lessons" ? " active" : ""}" data-action="nav" data-view="lessons"><span class="name">Lessons learned</span><span class="muted">${r.lessons.length}</span></div>`,
         ...(completion ? [`<div class="nav-item history-nav${v.type === "history" ? " active" : ""}" data-action="nav" data-view="history" title="Review history: the diff and comments pull request #${completion.pullRequest.number} delivered"><span class="name">Delivered in PR #${completion.pullRequest.number}</span><span class="muted" title="Comments moved to history">${state.archived.length}</span></div>`] : []),
         `<div class="section">Files (${files.length})</div>`,
@@ -3557,11 +3576,14 @@ function overviewView() {
     const r = state.review;
     if (!r)
         return "";
-    const overall = r.threads.filter((t) => t.kind === "overview" && t.status === "active");
-    const unplaced = r.threads.filter((t) => t.kind !== "overview" && t.status === "active" && !isPlaced(t));
-    const others = r.threads.filter((t) => t.kind !== "overview");
+    // Older runs' simplification reports are shown with their run under Agent reviews.
+    const reports = currentAgentReviews()?.reportThreadIds;
+    const threads = r.threads.filter((t) => !reports?.has(t.threadId));
+    const overall = threads.filter((t) => t.kind === "overview" && t.status === "active");
+    const unplaced = threads.filter((t) => t.kind !== "overview" && t.status === "active" && !isPlaced(t));
+    const others = threads.filter((t) => t.kind !== "overview");
     const active = others.filter((t) => t.status === "active");
-    const done = r.threads.filter((t) => t.status !== "active");
+    const done = threads.filter((t) => t.status !== "active");
     const listRow = (t) => {
         const last = t.messages[t.messages.length - 1];
         const lastUser = [...t.messages].reverse().find((m) => m.author === "user");
@@ -3965,6 +3987,14 @@ function jumpToThread(threadId) {
     state.collapsedThreads.delete(threadId);
     if (t.status !== "active" || t.location?.state === "outdated")
         state.expanded.add(threadId);
+    const reportRun = currentAgentReviews()?.runs.find((r) => r.report?.threadId === threadId);
+    if (reportRun) {
+        Object.assign(agentRunState, { runId: reportRun.run.runId, filter: "all", model: "", selected: "" });
+        navigate({ type: "agent-comments" });
+        state.pendingJump = threadId;
+        revealPendingJump();
+        return;
+    }
     const path = t.location?.path;
     const inFile = t.kind !== "overview" && isPlaced(t) && fileOf(path);
     const unplacedInFile = t.kind !== "overview" && !isPlaced(t) && fileOf(t.location?.path);

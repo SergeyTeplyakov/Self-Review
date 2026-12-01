@@ -51,18 +51,24 @@ export interface AgentRunView extends AgentCommentsView {
     unpublished: AgreementView[];
     simplifications: SimplificationView[];
     ponytailOutcome: string | null;
+    /** An older run's separate Ponytail report thread. Newer runs publish simplifications as findings. */
+    report: ReviewThread | null;
     categoryLabel: string;
     durationMs: number | null;
     cost: RunCostView;
-    /** "2/5 active", or "0 findings" when the run published none. */
+    /** Active findings, plus the report when it is active. */
+    openCount: number;
+    /** "2/5 active" over the findings and the report, or "0 findings" when the run published none. */
     countLabel: string;
 }
 
 export interface AgentReviewsView {
-    /** Active agent findings in this scope, across all revisions. Replies and manual threads are not findings. */
+    /** Active agent findings and run reports in this scope, across all revisions. Replies and manual threads are not counted. */
     open: number;
-    /** All agent findings in this scope, across all revisions. */
+    /** All agent findings and run reports in this scope, across all revisions. */
     total: number;
+    /** Report threads shown under their run instead of in the Overview. */
+    reportThreadIds: ReadonlySet<string>;
     /** The sidebar badge: "open/total", or "0" when there are no findings. */
     badge: string;
     /** Set when no run reviewed the current revision. */
@@ -100,6 +106,7 @@ function proposal(thread: ReviewThread | undefined): ProposalView {
 }
 
 function ponytailOutcome(run: AgentReviewRun, simplifications: AgreementView[]): string | null {
+    if (run.unifiedSimplification) return null; // Its simplifications are findings.
     const reports = run.results.flatMap((r) => r.ponytail ? [r.ponytail] : []);
     if (!reports.length && !simplifications.length && !run.ponytailThreadId && !run.skills?.some((s) => s.role === "ponytail")) return null;
     const published = simplifications.filter((s) => s.threadId !== null).length;
@@ -178,25 +185,34 @@ export function agentReviewsView(review: Review, hasDraftReply: (threadId: strin
     const runs = [...recorded].reverse().map((run): AgentRunView => {
         const own = byRun.get(run.runId) ?? [];
         const view = comments(own, hasDraftReply);
+        const report = review.threads.find((t) => !isFinding(t) && (t.ponytailReport?.runId === run.runId
+            || (run.ponytailThreadId !== undefined && t.threadId === run.ponytailThreadId))) ?? null;
+        const total = own.length + (report ? 1 : 0);
+        const openCount = view.open.length + (report?.status === "active" ? 1 : 0);
         return {
             run,
             findings: own,
             ...consensusView(run, own),
+            report,
             categoryLabel: categoryLabel(own),
             durationMs: run.finishedAt && Number.isFinite(Date.parse(run.finishedAt) - Date.parse(run.createdAt))
                 && Date.parse(run.finishedAt) >= Date.parse(run.createdAt) ? Date.parse(run.finishedAt) - Date.parse(run.createdAt) : null,
             cost: runCost(run),
             ...view,
-            countLabel: own.length ? `${view.open.length}/${own.length} active` : "0 findings",
+            openCount,
+            countLabel: total ? `${openCount}/${total} active` : "0 findings",
         };
     });
     const runIds = new Set(recorded.map((run) => run.runId));
     const orphaned = findings.filter((finding) => !runIds.has(finding.agentReview.runId));
-    const open = findings.filter((thread) => thread.status === "active").length;
+    const reports = runs.flatMap((r) => r.report ? [r.report] : []);
+    const open = [...findings, ...reports].filter((thread) => thread.status === "active").length;
+    const total = findings.length + reports.length;
     return {
         open,
-        total: findings.length,
-        badge: findings.length ? `${open}/${findings.length}` : "0",
+        total,
+        reportThreadIds: new Set(reports.map((t) => t.threadId)),
+        badge: total ? `${open}/${total}` : "0",
         unreviewedNotice: recorded.some((run) => run.revisionId === review.currentRevisionId) ? null
             : `No review has run on ${review.currentRevisionId ?? "this revision"}.`,
         runs,

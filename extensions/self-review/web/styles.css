@@ -333,6 +333,7 @@ button.agent-activity-close:hover { background: var(--mr-subtle); color: var(--m
 .ar-tag[data-criticality="critical"] { color: var(--mr-bg); background: var(--mr-red); border-color: var(--mr-red); font-weight: 600; }
 .ar-tag[data-criticality="high"] { color: var(--mr-red); border-color: var(--mr-red); }
 .ar-tag[data-criticality="medium"] { color: var(--mr-yellow); border-color: var(--mr-yellow); }
+.ar-tag[data-estimate] { text-transform: none; }
 .ar-critcounts [data-criticality="critical"] { color: var(--mr-red); font-weight: 700; }
 .ar-critcounts [data-criticality="high"] { color: var(--mr-red); }
 .ar-critcounts [data-criticality="medium"] { color: var(--mr-yellow); }
@@ -342,6 +343,9 @@ button.agent-activity-close:hover { background: var(--mr-subtle); color: var(--m
 .ar-dense-simplify .ar-opportunity { padding: 8px 10px; margin: 6px 0; }
 .ar-dense-simplify .ar-opportunity summary { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; font-size: 13px; }
 .ar-dense-simplify .ar-proposal { display: flex; align-items: center; gap: 6px; margin: 10px 0 0; font-weight: 600; }
+.ar-dense-simplify .ar-simplify-list { margin: 6px 0 0; padding: 0; list-style: none; }
+.ar-dense-simplify .ar-simplify-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 4px 0; font-size: 13px; }
+.ar-dense-simplify .ar-report-head { margin: 12px 0 4px; font-size: 13px; }
 .ar-log { border: 1px solid var(--mr-border); border-radius: 6px; padding: 8px 12px; color: var(--mr-muted); }
 .ar-log[open] { color: var(--mr-fg); }
 .ar-log > summary { font-size: 12px; }

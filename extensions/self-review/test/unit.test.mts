@@ -801,6 +801,28 @@ test("dense reduction uses net savings against pinned additions, not votes or du
     assert.match(read().detail, /baseline/);
 });
 
+test("unified runs estimate each published simplification finding and only when simplification was reviewed", () => {
+    const simplification = (threadId: string, lineEstimate?: { ranges: { path: string; startLine: number; endLine: number }[]; replacementLines: number }) => threadFixture({
+        threadId, agentReview: { runId: "run", revisionId: "r1", model: "a", severity: "optional", category: "simplification", assessment: "confirmed",
+            evidence: { source: "", baseline: "", validation: "" }, ...(lineEstimate ? { lineEstimate } : {}) },
+    });
+    const run: AgentReviewRun = { runId: "run", revisionId: "r1", owner: "owner", state: "completed", createdAt: "", claimPid: 1,
+        models: ["a"], focus: "both", intent: "", unifiedSimplification: true, consensus: [], results: [] };
+    const review = reviewFixture({ agentReviews: [run], threads: [
+        simplification("s1", { ranges: [{ path: "f.ts", startLine: 1, endLine: 10 }], replacementLines: 4 }),
+        simplification("s2", { ranges: [{ path: "f.ts", startLine: 20, endLine: 25 }], replacementLines: 0 }),
+    ], revisions: [{ revisionId: "r1", fingerprint: "", createdAt: "", headCommit: "", baseCommit: "", files: 1, additions: 60, deletions: 0 }] });
+    const read = () => required(runDetail(review, { runId: "run", filter: "all", model: "", selected: "" }));
+    assert.equal(read().reduction.label, "Estimated 20% fewer added lines", "(10 - 4) + (6 - 0) of 60 added lines");
+    assert.deepEqual(read().simplificationFindings.map((f) => f.estimate?.label).sort(), ["−6 lines", "−6 lines"]);
+    assert.deepEqual([read().hasSimplification, read().opportunityCount, read().models[0]?.opportunities], [true, 2, 2]);
+    review.threads.push(simplification("s3"));
+    assert.equal(read().reduction.label, "Not estimated", "a missing estimate is not zero");
+    assert.equal(read().findings.find((f) => f.id === "s3")?.estimate?.label, "Lines not estimated");
+    run.focus = "review";
+    assert.deepEqual([read().hasSimplification, read().simplificationFindings.length], [false, 0], "a review-only run did not assess simplification");
+});
+
 test("dense run labels runs without a start time and keeps unvoted simplifications as each reviewer's own records", () => {
     const benefit = { proposal: "Inline the helper", benefit: "One fewer indirection", evidence: { source: "s", baseline: "b", validation: "v" } };
     const run: AgentReviewRun = { runId: "legacy", revisionId: "r1", owner: "owner", state: "partial", createdAt: "", claimPid: 1,
@@ -870,6 +892,7 @@ test("agent reviews view groups findings under their runs with active/total coun
         assert.equal(get({ ...noOverview, results: run.results.map((r) => ({ ...r, ponytail: { status: "unavailable", summary: "", benefits: [] } })) }).ponytailOutcome, "Unavailable");
         assert.equal(get({ ...noOverview, consensus: undefined, state: "running" }).ponytailOutcome, "Awaiting consensus");
         assert.equal(get({ protocol: undefined, consensus: undefined }).ponytailOutcome, "Overview published");
+        assert.equal(get({ unifiedSimplification: true }).ponytailOutcome, null, "newer runs publish simplifications as findings");
         assert.equal(get({ state: "running" }).cost.label, "AI credits subtotal (partial)");
         assert.equal(get({ reviewerUsage: {} }).cost.amount, 70);
         assert.equal(get({ reviewerUsage: {} }).cost.label, "AI credits subtotal (partial)");
@@ -896,4 +919,11 @@ test("agent reviews view groups findings under their runs with active/total coun
 
     const drafted = view(threads, [run("mid", "r1"), run("new", "r2")], ["b1"]).runs[1]!;
     assert.deepEqual([drafted.run.runId, drafted.closedExpanded], ["mid", true], "an unposted reply keeps its closed fold open");
+
+    const report = { threadId: "report", kind: "overview", status: "active", messages: [], ponytailReport: { runId: "old", revisionId: "r1" } };
+    const reported = view([...threads, report, { ...report, threadId: "orphan-report", ponytailReport: { runId: "gone", revisionId: "r1" } }], [run("old", "r1")]);
+    assert.deepEqual([reported.open, reported.total, [...reported.reportThreadIds]], [2, 5, ["report"]],
+        "an older run's report counts with that run; a report without a recorded run stays in the Overview");
+    const withReport = reported.runs[0]!;
+    assert.deepEqual([withReport.report?.threadId, withReport.openCount, withReport.countLabel], ["report", 2, "2/3 active"]);
 });

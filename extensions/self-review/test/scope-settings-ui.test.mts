@@ -2036,6 +2036,44 @@ test("Ponytail simplifications label agreed and disputed votes and keep pending 
     }
 });
 
+test("an older run's simplification report moves from the Overview to its run; newer runs list simplification findings with line estimates", async () => {
+    const app = await loadApp();
+    const report = { threadId: "report", kind: "overview", status: "active", ponytailReport: { runId: "legacy", revisionId: "r1" },
+        messages: [{ messageId: "report", author: "agent", body: "Simplification report body", createdAt: "2026-01-01" }] };
+    const simplification = (threadId: string, lineEstimate?: unknown) => ({ threadId, kind: "overview", status: "active",
+        messages: [{ messageId: threadId, author: "agent", body: `Simplify ${threadId}. Rationale.`, createdAt: "2026-01-01" }],
+        agentReview: { runId: "unified", model: "model-a", revisionId: "r1", severity: "optional", category: "simplification", ...(lineEstimate ? { lineEstimate } : {}) } });
+    app.state.review = reviewFixture({
+        agentReviews: [
+            { runId: "legacy", state: "completed", focus: "both", revisionId: "r1", models: ["model-a"],
+                results: [{ model: "model-a", state: "completed", threadIds: [], ponytail: { status: "used", summary: "", benefits: [] } }] },
+            { runId: "unified", state: "completed", focus: "both", revisionId: "r1", protocol: "consensus-v1", unifiedSimplification: true,
+                models: ["model-a"], results: [], consensus: [] },
+        ],
+        threads: [report, simplification("merge", { ranges: [{ path: "f.ts", startLine: 1, endLine: 10 }], replacementLines: 4 }), simplification("inline")],
+    });
+    app.state.agentReviewAvailable = true;
+    app.state.settings = settingsFixture();
+    app.run("renderSide()");
+    const side = app.node("#side").innerHTML;
+    assert.match(side, /<span class="name">Overview<\/span><span class="count">2<\/span>/, "the report no longer counts in the Overview");
+    assert.match(side, /<span class="count"[^>]*>3\/3<\/span><span class="name">Agent reviews<\/span>/, "it counts with the agent findings instead");
+    assert.doesNotMatch(app.run("overviewView()"), /Simplification report body/);
+
+    app.run(`agentRunState.runId = "unified"`);
+    const unified = app.run("agentCommentsView()");
+    assert.match(unified, /<h3>Simplification · 2 agreed<\/h3>/);
+    assert.match(unified, /data-action="agent-run-show" data-value="merge".*?data-estimate[^>]*>−6 lines</s);
+    assert.match(unified, /data-action="agent-run-show" data-value="inline".*?data-estimate[^>]*>Lines not estimated</s);
+    assert.doesNotMatch(unified, /Simplification report/);
+    await clicker(app)("agent-run-show", { value: "inline" });
+    assert.equal(app.run("agentRunState.selected"), "inline", "a listed simplification opens its finding");
+
+    await clicker(app)("jump", { thread: "report" });
+    assert.deepEqual([required(app.state.view).type, app.run("agentRunState.runId")], ["agent-comments", "legacy"], "jumping to a report opens its run");
+    assert.match(app.run("agentCommentsView()"), /<h4 class="ar-report-head">Simplification report<\/h4>.*data-thread-id="report".*Simplification report body/s);
+});
+
 test("agreed finding exposes all reviewer evidence and votes without treating them as HTML", async () => {
     const app = await loadApp();
     const html = app.run<(finding: unknown) => string>("findingEvidenceHtml")({
