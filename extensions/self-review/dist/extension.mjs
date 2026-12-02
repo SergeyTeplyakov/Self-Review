@@ -74,6 +74,11 @@ const agentReview = new AgentReview({
             throw new Error("Self Review session is not ready.");
         return session.rpc.tasks;
     },
+    messageTools: () => {
+        if (!session?.rpc.tools?.execute)
+            throw new Error("This host does not support stop-aware reviewer message dispatch.");
+        return session.rpc.tools;
+    },
     withdrawQueued: async (messageId) => {
         if (!session)
             throw new Error("Self Review session is not ready.");
@@ -398,6 +403,7 @@ const actions = [
             properties: {
                 reviewId: reviewIdProp, runId: { type: "string" }, model: { type: "string" },
                 error: { type: "string", minLength: 1, maxLength: 4000 },
+                notCreated: { const: true, description: "Root only: the creation request failed and you verified that it created no reviewer session. Not for reviewer errors or uncertain creation outcomes." },
                 ponytail: {
                     type: "object", additionalProperties: false,
                     description: "Runs started before Ponytail became simplification findings only; current runs reject it.",
@@ -455,7 +461,7 @@ const actions = [
     },
     {
         name: "finalize_agent_review",
-        description: "Record every selected reviewer's discussion and final votes for every consolidated candidate, or report a discussion failure. Only unanimously agreed candidates are published.",
+        description: "Record every selected reviewer's discussion and final votes for every consolidated candidate, or report a coordination failure. A failure with outstanding sub-session work enters stopping until complete_agent_review_stop confirms shutdown. Only unanimously agreed candidates are published.",
         inputSchema: {
             type: "object",
             properties: {
@@ -550,6 +556,23 @@ const actions = [
         handler: guarded(async (ctx) => {
             const input = inputOf(ctx);
             return agentReview.recordSession(await reviewIdFor(ctx, input), input);
+        }),
+    },
+    {
+        name: "send_agent_review_message",
+        description: "Recorded consensus sub-session only: send a discussion or vote request to a reviewer through the native host, preserving permissions. Refuses new work after Stop and tracks admitted sends until they finish.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                reviewId: reviewIdProp, runId: { type: "string" }, model: { type: "string", minLength: 1, maxLength: 120 },
+                message: { type: "string", minLength: 1, maxLength: 200000 },
+            },
+            required: ["runId", "model", "message"],
+            additionalProperties: false,
+        },
+        handler: guarded(async (ctx) => {
+            const input = inputOf(ctx);
+            return agentReview.sendConsensusMessage(await reviewIdFor(ctx, input), input);
         }),
     },
     {

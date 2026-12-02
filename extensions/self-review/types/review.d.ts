@@ -274,6 +274,7 @@ export interface AgentReviewRun extends AgentReviewOptions {
     // Ponytail opportunities are ordinary simplification findings, and simplification findings carry line estimates.
     // Earlier runs reported Ponytail benefits separately (results[].ponytail, ponytail groups and a report thread).
     unifiedSimplification?: true;
+    // Finalization idempotency key; retained with error while a failed sub-session run drains.
     consensusDigest?: string;
     consensus?: ConsensusGroup[];
     discussion?: { model: string; response: string }[];
@@ -286,6 +287,8 @@ export interface AgentReviewRun extends AgentReviewOptions {
     // Sub-session runs: when the root began each launch, keyed by launchKey(). A pending launch may have created
     // a session that is not recorded yet, so Stop cannot be confirmed until it is recorded or reported as not created.
     launches?: Record<string, ReviewLaunch>;
+    // Consensus follow-ups admitted before Stop must finish dispatching before shutdown is confirmed.
+    pendingMessages?: Record<string, { sessionId: string; startedAt: string; error?: string }>;
 }
 
 export interface ReviewGit {

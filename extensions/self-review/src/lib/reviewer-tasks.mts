@@ -115,6 +115,8 @@ export class ReviewTaskRunner {
 
     private async drain(reviewId: string, run: AgentReviewRun, failure?: string) {
         await this.agent.updateDirect(reviewId, run.runId, current => {
+            // Admission refused after user Stop is cancellation, not a review failure.
+            if (current.state === "stopping" && current.stopRequestedAt) failure = undefined;
             current.state = "stopping";
             if (failure) current.error = failure;
         });
@@ -208,9 +210,9 @@ export class ReviewTaskRunner {
             const turn = randomUUID();
             turns.set(model, turn);
             try {
-                const { agentId } = await rpc.startAgent({ name: workerName(run, index), agentType: "explore", model,
+                const { agentId } = await this.agent.admitDirectTask(id, run.runId, () => rpc.startAgent({ name: workerName(run, index), agentType: "explore", model,
                     description: `Self-Review: ${model} (${run.revisionId})`,
-                    prompt: `${issuePrompt}\nReturn ONLY a JSON object with turn:${JSON.stringify(turn)}, findings, summary${legacyPonytail ? " and the ponytail report" : ""}.` });
+                    prompt: `${issuePrompt}\nReturn ONLY a JSON object with turn:${JSON.stringify(turn)}, findings, summary${legacyPonytail ? " and the ponytail report" : ""}.` }));
                 if (!agentId) throw new Error(`${model}: host did not return a task ID`);
                 ids.set(model, agentId);
                 await this.agent.updateDirect(id, run.runId, current => {
@@ -242,7 +244,7 @@ export class ReviewTaskRunner {
                     const previous = turns.get(model)!;
                     const turn = randomUUID();
                     turns.set(model, turn);
-                    const sent = await rpc.sendMessage({ id: agentId, message: prompts(model, turn) });
+                    const sent = await this.agent.admitDirectTask(id, run.runId, () => rpc.sendMessage({ id: agentId, message: prompts(model, turn) }));
                     if (!sent.sent) throw new Error(`${model}: ${sent.error ?? "could not deliver follow-up"}`);
                     return await readReply(agentId, model, turn, previous, replyControllers.signal);
                 } catch (error) { replyControllers.abort(error); throw error; }
