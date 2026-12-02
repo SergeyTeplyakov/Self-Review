@@ -31,6 +31,19 @@ const markLegacyPonytail = (store: InstanceType<typeof Store>) => store.updateRe
     return { review: required(review) };
 });
 
+async function waitForAssertion(assertion: () => void | Promise<void>): Promise<void> {
+    const start = Date.now();
+    for (;;) {
+        try {
+            await assertion();
+            return;
+        } catch (error) {
+            if (!(error instanceof assert.AssertionError) || Date.now() - start > 5000) throw error;
+        }
+        await new Promise(resolve => setTimeout(resolve, 25));
+    }
+}
+
 async function finalizeAll(agent: AgentReviewType, reviewId: string, runId: string, groups?: ConsensusGroup[]) {
     const run = (await agent.input(reviewId, { runId })).run;
     const all = groups ?? run.results.flatMap((result) => [
@@ -280,7 +293,7 @@ test("direct review uses the same background tasks for discussion and votes, wit
     const { rpc, tasks } = fakeReviewTasks();
     const f = await fixture(t, { tasks: () => rpc });
     const run = await f.agent.start("review", input, "canvas");
-    await t.waitFor(async () => assert.ok((await f.service.getReview("review")).agentReviews?.[0]?.reviewerUsage));
+    await waitForAssertion(async () => assert.ok((await f.service.getReview("review")).agentReviews?.[0]?.reviewerUsage));
     const review = await f.service.getReview("review");
     const done = required(review.agentReviews?.[0]);
     assert.equal(done.state, "completed", done.error);
@@ -327,10 +340,10 @@ for (const phase of ["discussion", "voting"] as const) {
         };
         const f = await fixture(t, { tasks: () => rpc });
         const run = await f.agent.start("review", input, "canvas");
-        await t.waitFor(() => assert.equal(followups.filter(step => step === phase).length, models.length));
+        await waitForAssertion(() => assert.equal(followups.filter(step => step === phase).length, models.length));
         const stopping = f.agent.stop("review", run.runId);
         try {
-            await t.waitFor(async () => assert.equal((await f.service.getReview("review")).agentReviews?.[0]?.state, "stopping"));
+            await waitForAssertion(async () => assert.equal((await f.service.getReview("review")).agentReviews?.[0]?.state, "stopping"));
             await assert.rejects(f.agent.start("review", input, "canvas"), /active agent review/);
         } finally { release(); }
         const stopped = await stopping;
@@ -403,7 +416,7 @@ for (const nextPhase of ["initial review", "voting"] as const) {
             await stopPersisted;
             await assert.rejects(f.agent.start("review", input, "canvas"), /active agent review/);
             releasePhase();
-            await t.waitFor(async () => assert.ok(["stopped", "failed", "partial"].includes(
+            await waitForAssertion(async () => assert.ok(["stopped", "failed", "partial"].includes(
                 (await f.service.getReview("review")).agentReviews?.[0]?.state ?? "")));
             assert.deepEqual(starts, nextPhase === "initial review" ? [] : models);
             assert.deepEqual(followups, nextPhase === "initial review" ? [] : models.map(() => "discussion"));
@@ -439,7 +452,7 @@ test("direct reports appear independently and a bad pinned path cannot discard a
     const run = await f.agent.start("review", input, "canvas");
     const saved = async () => required((await f.service.getReview("review")).agentReviews?.[0]);
     try {
-        await t.waitFor(async () => assert.equal((await saved()).results.length, 1));
+        await waitForAssertion(async () => assert.equal((await saved()).results.length, 1));
         const current = await saved();
         assert.equal(current.state, "running");
         assert.equal(current.results[0]?.model, models[1]);
@@ -447,7 +460,7 @@ test("direct reports appear independently and a bad pinned path cannot discard a
         assert.match(current.results[0]?.summary ?? "", /spec: Checked notes/);
     } finally {
         release();
-        await t.waitFor(async () => assert.ok((await saved()).reviewerUsage));
+        await waitForAssertion(async () => assert.ok((await saved()).reviewerUsage));
     }
     const done = await saved();
     assert.equal(done.runId, run.runId);
@@ -469,7 +482,7 @@ test("an idle initial reply without a turn ID fails that reviewer rather than le
     const f = await fixture(t, { tasks: () => rpc });
     const run = await f.agent.start("review", input, "canvas");
     try {
-        await t.waitFor(async () => {
+        await waitForAssertion(async () => {
             const current = required((await f.service.getReview("review")).agentReviews?.[0]);
             assert.equal(current.state, "partial");
             assert.match(current.results.find(r => r.model === models[0])?.error ?? "", /missing response/);
