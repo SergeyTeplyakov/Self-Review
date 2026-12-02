@@ -142,7 +142,8 @@ Before confirming a sub-session stop, the provider requires:
 2. Every admitted discussion/voting send settled. Unknown delivery leaves a
    visible blocker in `pendingMessages`.
 3. Each recorded reviewer/consensus child's latest lifecycle log event is
-   shutdown, not merely idle.
+   shutdown, not merely idle. Malformed or incomplete records invalidate
+   earlier shutdown evidence until a later valid shutdown record is read.
 
 The root archives its children and calls `complete_agent_review_stop`. It stays
 available to reconcile launch reservations; repeated Stop sends reconciliation

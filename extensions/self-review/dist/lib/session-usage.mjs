@@ -4,6 +4,7 @@ import { createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
 import os from "node:os";
 import path from "node:path";
+import { isRecord } from "../web/contracts.mjs";
 export const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/;
 export function sessionStateRoot() {
     return path.join(os.homedir(), ".copilot", "session-state");
@@ -105,24 +106,29 @@ export async function readSessionActivity(file) {
 // Events that show the session's process is running, or was started or resumed after an earlier shutdown.
 const ACTIVITY_EVENTS = new Set(["session.start", "session.resume", "user.message", "assistant.turn_start", "tool.execution_start"]);
 // The host appends session.shutdown when a session's process ends, for example when it is archived.
-// A session is stopped only when that is its latest lifecycle event; a missing log proves nothing.
+// Incomplete or malformed records invalidate earlier shutdown evidence; a missing log proves nothing.
 export async function readSessionStopped(file) {
     let stopped = false;
     try {
         const lines = createInterface({ input: createReadStream(file, { encoding: "utf8" }), crlfDelay: Infinity });
         for await (const line of lines) {
-            if (!line.includes('"session.') && !line.includes('"user.message"') && !line.includes('"assistant.turn_start"') && !line.includes('"tool.execution_start"'))
-                continue;
-            let type;
+            let event;
             try {
-                type = JSON.parse(line).type;
+                event = JSON.parse(line);
             }
-            catch {
+            catch (error) {
+                if (!(error instanceof SyntaxError))
+                    throw error;
+                stopped = false;
                 continue;
             }
-            if (type === "session.shutdown")
+            if (!isRecord(event) || typeof event.type !== "string") {
+                stopped = false;
+                continue;
+            }
+            if (event.type === "session.shutdown")
                 stopped = true;
-            else if (typeof type === "string" && ACTIVITY_EVENTS.has(type))
+            else if (ACTIVITY_EVENTS.has(event.type))
                 stopped = false;
         }
     }

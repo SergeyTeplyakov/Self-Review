@@ -2402,6 +2402,26 @@ test("a session counts as stopped only when its log's latest lifecycle event is 
     assert.equal(await readSessionStopped(file), false, "a resumed session is running again");
 });
 
+for (const [label, record] of [
+    ["malformed resume", '{"type":"session.resume"'],
+    ["truncated event type", '{"type":"ses'],
+    ["invalid record shape", "null"],
+] as const) {
+    test(`shutdown evidence is invalidated by ${label} until a later valid shutdown`, async t => {
+        const root = await mkdtemp(path.join(os.tmpdir(), "mr-session-stopped-"));
+        t.after(() => rm(root, { recursive: true, force: true }));
+        const file = sessionEventsFile("session-1", root);
+        const shutdown = `${JSON.stringify({ type: "session.shutdown", data: {} })}\n`;
+        await mkdir(path.dirname(file), { recursive: true });
+        await writeFile(file, shutdown);
+        assert.equal(await readSessionStopped(file), true);
+        await appendFile(file, record);
+        assert.equal(await readSessionStopped(file), false, "an unknown record can be a resume in progress");
+        await appendFile(file, `\n${shutdown}`);
+        assert.equal(await readSessionStopped(file), true, "a later valid shutdown restores the evidence");
+    });
+}
+
 test("Stop of a sub-session run goes through its root, and only the root or owner confirms it", async t => {
     const f = await sessionsFixture(t);
     assert.equal((await f.agent.stop("review", f.run.runId)).state, "stopping");

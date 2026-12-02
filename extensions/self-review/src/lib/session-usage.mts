@@ -5,6 +5,7 @@ import { createInterface } from "node:readline";
 import os from "node:os";
 import path from "node:path";
 import type { ReviewerUsage } from "./agent-review.mjs";
+import { isRecord } from "../web/contracts.mjs";
 
 export const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/;
 
@@ -94,18 +95,25 @@ export async function readSessionActivity(file: string): Promise<number[] | unde
 const ACTIVITY_EVENTS = new Set(["session.start", "session.resume", "user.message", "assistant.turn_start", "tool.execution_start"]);
 
 // The host appends session.shutdown when a session's process ends, for example when it is archived.
-// A session is stopped only when that is its latest lifecycle event; a missing log proves nothing.
+// Incomplete or malformed records invalidate earlier shutdown evidence; a missing log proves nothing.
 export async function readSessionStopped(file: string): Promise<boolean> {
     let stopped = false;
     try {
         const lines = createInterface({ input: createReadStream(file, { encoding: "utf8" }), crlfDelay: Infinity });
         for await (const line of lines) {
-            if (!line.includes('"session.') && !line.includes('"user.message"') && !line.includes('"assistant.turn_start"') && !line.includes('"tool.execution_start"')) continue;
-            let type: unknown;
-            try { type = (JSON.parse(line) as { type?: unknown }).type; }
-            catch { continue; }
-            if (type === "session.shutdown") stopped = true;
-            else if (typeof type === "string" && ACTIVITY_EVENTS.has(type)) stopped = false;
+            let event: unknown;
+            try { event = JSON.parse(line); }
+            catch (error) {
+                if (!(error instanceof SyntaxError)) throw error;
+                stopped = false;
+                continue;
+            }
+            if (!isRecord(event) || typeof event.type !== "string") {
+                stopped = false;
+                continue;
+            }
+            if (event.type === "session.shutdown") stopped = true;
+            else if (ACTIVITY_EVENTS.has(event.type)) stopped = false;
         }
     } catch (error) {
         if (missing(error)) return false;
