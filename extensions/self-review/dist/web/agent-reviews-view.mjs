@@ -1,6 +1,78 @@
+import { ACTIVE_RUN_STATES, isAddressedOutcome } from "./contracts.mjs";
+import { discussionCountView } from "./thread-view.mjs";
 export const FINDING_SEVERITIES = { critical: "Critical", required: "Required", optional: "Optional", nit: "Nit", fyi: "FYI" };
-const ACTIVE_RUN_STATES = new Set(["sending", "queued", "running", "stopping"]);
-export const isActiveAgentRun = (run) => ACTIVE_RUN_STATES.has(run.state);
+export function findingResolution(thread) {
+    const after = thread.agentReview?.reopenedAfterMessageId;
+    const messages = after ? thread.messages.slice(thread.messages.findIndex(m => m.messageId === after) + 1) : thread.messages;
+    if (messages.some(m => m.author === "user" && m.delivery && !["replied", "draft"].includes(m.delivery.state)))
+        return null;
+    const report = [...messages].reverse().find((m) => m.author === "agent" && m.outcome && m.outcome !== "answered");
+    return report && isAddressedOutcome(report.outcome) && report.verification?.trim() ? report : null;
+}
+function findingNeedsWork(thread, currentRevisionId, superseded) {
+    if (thread.status !== "active")
+        return false;
+    const approval = findingApproval(thread, currentRevisionId).state;
+    if (approval === "approved")
+        return true; // An accepted fix survives edits and later runs.
+    const finding = thread.agentReview;
+    if (approval === "addressed" || superseded || thread.location?.state === "outdated"
+        || finding.triage?.decision === "skip" || finding.usefulness === "not-useful")
+        return false;
+    return finding.triage?.decision === "ask" || approval === "ready" || approval === "revalidate";
+}
+// Why a finding cannot be approved for its own sake; "" means nothing about the finding itself blocks it.
+function findingBlocker(finding) {
+    if (finding.assessment !== "confirmed")
+        return "Only confirmed findings can be approved; discuss the assessment or run a fresh review.";
+    if (!Object.hasOwn(FINDING_SEVERITIES, finding.severity) || finding.severity === "fyi")
+        return "This finding is not an actionable suggestion; use Discuss.";
+    const fields = ["source", "baseline", "validation"];
+    if (fields.some((key) => typeof finding.evidence?.[key] !== "string" || !finding.evidence[key]?.trim())) {
+        return "Evidence is missing; run a fresh review or use Discuss.";
+    }
+    if (finding.contributions?.some((item) => item.assessment !== undefined && item.assessment !== "confirmed")) {
+        return "A reviewer did not confirm this finding; discuss the assessment.";
+    }
+    const votedSeverities = finding.votes?.flatMap((vote) => vote.severity !== undefined ? [vote.severity] : []) ?? [];
+    if (votedSeverities.some((severity) => !Object.hasOwn(FINDING_SEVERITIES, severity) || severity === "fyi")) {
+        return "A reviewer voted this finding FYI or non-actionable; use Discuss.";
+    }
+    // Final severity votes supersede the reviewers' initial severities.
+    if (!votedSeverities.length && finding.contributions?.some((item) => item.severity !== undefined
+        && (!Object.hasOwn(FINDING_SEVERITIES, item.severity) || item.severity === "fyi"))) {
+        return "A reviewer marked this finding FYI or non-actionable; use Discuss.";
+    }
+    if (finding.contributions?.some((item) => fields.some((key) => typeof item.evidence?.[key] !== "string" || !item.evidence[key]?.trim()))) {
+        return "Reviewer evidence is missing; run a fresh review or use Discuss.";
+    }
+    return "";
+}
+/** The one answer to "can this finding be approved now, and if not, why". Buttons, finding rows and the next-step banner all read it. */
+export function findingApproval(thread, currentRevisionId) {
+    const finding = thread.agentReview;
+    if (!finding)
+        return { state: "blocked", reason: "This is not an agent finding." };
+    if (findingResolution(thread))
+        return { state: "addressed", reason: "The agent reported addressing this finding. Inspect its evidence or continue the discussion." };
+    if (finding.approvalMessageId)
+        return { state: "approved", reason: "Approved and sent to the coding agent." };
+    if (thread.status !== "active")
+        return { state: "closed", reason: "This thread is no longer active; reactivate it to approve." };
+    const blocker = findingBlocker(finding);
+    if (blocker)
+        return { state: "blocked", reason: blocker };
+    if (!currentRevisionId)
+        return { state: "outdated", reason: "The current revision is unavailable. Refresh before approving this finding." };
+    if (finding.revisionId !== currentRevisionId) {
+        if (finding.fileCheck?.revisionId === currentRevisionId && finding.fileCheck.unchanged === true) {
+            return { state: "ready", reason: `The reviewed files are unchanged since ${finding.revisionId}. Send this suggestion to the coding agent; it will check the current context before editing.` };
+        }
+        return { state: "revalidate", reason: `Reviewed on ${finding.revisionId}; current code is ${currentRevisionId}. Recheck this finding against current code before fixing it, without rerunning the full review.` };
+    }
+    return { state: "ready", reason: "Send this suggestion to the coding agent for implementation" };
+}
+export const isActiveAgentRun = (run) => ACTIVE_RUN_STATES.includes(run.state);
 const isFinding = (thread) => Boolean(thread.agentReview);
 function comments(findings, hasDraftReply) {
     const open = findings.filter((thread) => thread.status === "active");
@@ -108,15 +180,21 @@ export function agentReviewsView(review, hasDraftReply) {
             byRun.set(finding.agentReview.runId, [finding]);
     }
     const recorded = review.agentReviews ?? [];
+    // A failed or still-running replacement is not a new verdict on the previous findings.
+    const latestCompleted = recorded.map(run => run.state).lastIndexOf("completed");
+    const currentRuns = new Set(recorded.slice(Math.max(0, latestCompleted)).map(run => run.runId));
+    const outstanding = new Set(findings.filter(thread => findingNeedsWork(thread, review.currentRevisionId, latestCompleted >= 0 && !currentRuns.has(thread.agentReview.runId))).map(thread => thread.threadId));
     const runs = [...recorded].reverse().map((run) => {
         const own = byRun.get(run.runId) ?? [];
         const view = comments(own, hasDraftReply);
         const report = review.threads.find((t) => !isFinding(t) && (t.ponytailReport?.runId === run.runId
             || (run.ponytailThreadId !== undefined && t.threadId === run.ponytailThreadId))) ?? null;
-        const total = own.length + (report ? 1 : 0);
-        const openCount = view.open.length + (report?.status === "active" ? 1 : 0);
+        const total = own.length;
+        const openCount = own.filter(thread => outstanding.has(thread.threadId)).length;
+        const count = discussionCountView({ total, toAddress: openCount });
         return {
             run,
+            codeChanged: !isActiveAgentRun(run) && review.currentRevisionId !== null && run.revisionId !== review.currentRevisionId,
             findings: own,
             ...consensusView(run, own),
             report,
@@ -126,21 +204,17 @@ export function agentReviewsView(review, hasDraftReply) {
             cost: runCost(run),
             ...view,
             openCount,
-            countLabel: total ? `${openCount}/${total} active` : "0 findings",
+            countLabel: count.label,
+            countTitle: count.title,
         };
     });
     const runIds = new Set(recorded.map((run) => run.runId));
     const orphaned = findings.filter((finding) => !runIds.has(finding.agentReview.runId));
     const reports = runs.flatMap((r) => r.report ? [r.report] : []);
-    const open = [...findings, ...reports].filter((thread) => thread.status === "active").length;
-    const total = findings.length + reports.length;
     return {
-        open,
-        total,
+        outstanding,
+        total: findings.length,
         reportThreadIds: new Set(reports.map((t) => t.threadId)),
-        badge: total ? `${open}/${total}` : "0",
-        unreviewedNotice: recorded.some((run) => run.revisionId === review.currentRevisionId) ? null
-            : `No review has run on ${review.currentRevisionId ?? "this revision"}.`,
         runs,
         orphans: orphaned.length ? comments(orphaned, hasDraftReply) : null,
     };

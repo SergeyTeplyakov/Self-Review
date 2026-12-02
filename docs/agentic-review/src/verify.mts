@@ -80,6 +80,8 @@ try {
   check((await retry.locator(".decision").innerText()).includes("Held for your approval"), "Default policy does not authorize fixing");
   await page.locator("#policy").selectOption("fix");
   check((await retry.locator(".decision").innerText()).includes("delivery queue"), "Fix-clear policy explains normal delivery");
+  await page.locator("#policy").selectOption("required");
+  check((await retry.locator(".decision").innerText()).includes("delivery queue"), "Required merge priority qualifies for required-only delivery");
   check((await content(page, '[data-example="note"] .decision')).includes("FYI is not approvable"), "FYI remains ineligible for a fix");
   check((await content(page, '[data-example="expiry"] .decision')).includes("owning conversation"), "Ask questions return through the owner");
   await page.locator("#policy").selectOption("read-only");

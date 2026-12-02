@@ -7,7 +7,7 @@ import path from "node:path";
 import {
     Store, agentReviewsView, agentRunView, buildCommentPrompt, buildBatchPrompt, hunkAnchorRange, hunkExcerpt, marker, migrateLegacyDataRoot,
     parseReviewCommand, reviewCommandSuggestions,
-    parseUnifiedDiff, relocate, selectedLines, synthesizeAddedFile,
+    parseUnifiedDiff, relocate, selectedLines, sidebarCounts, sumDiscussionCounts, synthesizeAddedFile,
 } from "./modules.mjs";
 import { loadApp } from "./load-app.mjs";
 import type { CommentPromptInput } from "../src/lib/prompt.mjs";
@@ -177,7 +177,7 @@ test("every comment kind and follow-up carries the guideline-learning contract i
             assert.match(prompt, /do not infer a preference from a question or tentative suggestion, or duplicate existing guidance/);
             assert.match(prompt, /Do not write instruction files or claim a save/);
             assert.ok(prompt.includes(path.join(os.homedir(), ".copilot", "copilot-instructions.md")));
-            assert.match(prompt, /When resolution is delegated, use set_thread_status/);
+            assert.match(prompt, /automatically resolves the thread once every user comment has been answered/);
             assert.match(prompt, /Outdated alone is not addressed/);
         }
     }
@@ -269,7 +269,7 @@ test("ordinary feedback can propose or refine guidelines while auto-save is off"
     assert.match(prompt, /state the rule and its scope in the reply and include it in lessons/);
     assert.match(prompt, /update its lessonId with the revised rule and scope/);
     assert.match(prompt, /Self-Review routes the rule through the user's path-prefix mapping/);
-    assert.match(prompt, /When resolution is delegated, use set_thread_status/);
+    assert.match(prompt, /automatically resolves the thread once every user comment has been answered/);
 });
 
 test("guidelines raised in the thread are listed regardless of auto-save", () => {
@@ -751,7 +751,6 @@ test("agent run view distinguishes fix reports, resolution, rating source and di
     assert.deepEqual(v.severityGroups.map((g) => [g.severity, g.entries.length]), [["critical", 1], ["required", 1], ["optional", 1]]);
     assert.deepEqual(v.findings.map((f) => f.confidence), ["high", "medium", "low"], "confidence is derived from consensus votes and the recorded assessment");
     assert.deepEqual(v.findings.map((f) => f.criticality), ["low", null, null], "criticality is not inferred from confidence or priority");
-    assert.deepEqual(v.criticalityCounts.map((c) => [c.level, c.count]), [["low", 1], [null, 2]], "unrated findings are counted, not guessed");
     const mild = finding("mild", "required", ["a"]);
     mild.agentReview!.criticality = "medium";
     const severe = finding("severe", "required", ["b"]);
@@ -775,6 +774,195 @@ test("agent run view distinguishes fix reports, resolution, rating source and di
         "before consensus, proposals are not counted as rejected");
     assert.equal(v.decided, true, "published findings mean consensus decided, even without a consensus record");
     assert.equal(runDetail(reviewFixture(), state), null);
+});
+
+test("discussion totals retain closed and stale threads without treating replies or reports as new discussions", () => {
+    const run: AgentReviewRun = { runId: "current", owner: "owner", claimPid: 0, state: "completed", revisionId: "r2",
+        createdAt: "", models: ["a"], focus: "review", intent: "", results: [] };
+    const location = { path: "src/a.ts", revisionId: "r2", state: "current" as const };
+    const finding = (threadId: string) => threadFixture({
+        threadId, location,
+        agentReview: { runId: "current", revisionId: "r2", model: "a", severity: "required", category: "bug", assessment: "confirmed",
+            evidence: { source: "source", baseline: "base", validation: "checks" } },
+    });
+    const open = finding("open");
+    const fixed = finding("fixed");
+    fixed.messages.push(messageFixture({ author: "agent", outcome: "changed", verification: "Regression passed." }));
+    const stale = finding("stale");
+    stale.location = { ...location, state: "outdated" };
+    const older = finding("older");
+    older.agentReview!.runId = "older";
+    older.location = null;
+    older.anchor = { path: "src/b.ts", revisionId: "r1" };
+    const threads = [open, fixed, stale, older,
+        threadFixture({ threadId: "resolved", status: "resolved", location }),
+        threadFixture({ threadId: "closed", status: "closed", location }),
+        threadFixture({ threadId: "renamed", status: "wontfix", anchor: { ...location, path: "src/old.ts" }, location }),
+        threadFixture({ threadId: "question", kind: "overview", messages: [messageFixture({ author: "agent", outcome: "needs-input" })] }),
+        threadFixture({ threadId: "report", kind: "overview" }),
+        threadFixture({ threadId: "orphan-report", kind: "overview", ponytailReport: { runId: "gone", revisionId: "r0" } }),
+    ];
+    const review = reviewFixture({ currentRevisionId: "r2", agentReviews: [{ ...run, runId: "older" }, run], threads });
+    const counts = () => sidebarCounts(threads, agentReviewsView(review, () => false).outstanding, new Set(["report"]),
+        thread => thread.location?.state === "current");
+    const before = JSON.stringify(review);
+    const result = counts();
+    assert.deepEqual(result.files.get("src/a.ts"), { total: 6, toAddress: 1 });
+    assert.deepEqual(result.files.get("src/b.ts"), { total: 1, toAddress: 0 }, "an unavailable current location retains its original path's history");
+    assert.equal(result.files.has("src/old.ts"), false, "renamed threads count at their current location, not twice");
+    assert.deepEqual(result.overview, { total: 3, toAddress: 1 }, "Overview counts the question and two unplaced threads, not reports");
+    assert.deepEqual(sumDiscussionCounts(result.files.values()), { total: 7, toAddress: 1 });
+    assert.equal(JSON.stringify(review), before, "viewing counts does not change thread status or stored data");
+    open.messages.push(messageFixture({ author: "agent", outcome: "answered" }), messageFixture({ author: "agent", outcome: "changed", verification: "Regression passed." }));
+    const after = counts();
+    assert.deepEqual(after.files.get("src/a.ts"), { total: 6, toAddress: 0 }, "fixing removes work, not the discussion");
+    assert.deepEqual(sumDiscussionCounts(after.files.values()), { total: 7, toAddress: 0 }, "replies do not increase folder totals");
+});
+
+test("finding work counts exclude addressed findings while their discussions and evidence remain visible", () => {
+    const run: AgentReviewRun = { runId: "run", owner: "owner", claimPid: 0, state: "completed", revisionId: "r1",
+        createdAt: "", models: ["a"], focus: "review", intent: "", results: [] };
+    const threads = ["changed", "already-fixed", "no-longer-applies", "blocked"].map((outcome, index) => threadFixture({
+        threadId: `finding-${index}`,
+        messages: [messageFixture({ author: "agent", body: "Finding" }),
+            messageFixture({ author: "agent", outcome, body: "Checked current code.", verification: "Compared affected caller." })],
+        agentReview: { runId: "run", revisionId: "r1", model: "a", severity: "required", category: "bug", assessment: "confirmed",
+            approvalMessageId: `approval-${index}`, evidence: { source: "source", baseline: "base", validation: "checks" } },
+    }));
+    const review = reviewFixture({ agentReviews: [run], threads, currentRevisionId: "r2" });
+    const page = agentRunView(review, { runId: "run", filter: "all", model: "", selected: "" }, () => false);
+    const detail = required(page.detail);
+    assert.equal(page.reviews.outstanding.size, 1, "open discussion is not outstanding implementation work");
+    assert.equal(detail.selectedRun.countLabel, "1/4 discussions");
+    assert.equal(detail.status.label, "Needs attention");
+    assert.equal(detail.open, 1);
+    assert.equal(detail.reported, 3);
+    assert.deepEqual(detail.findings.filter(f => !f.open).map(f => f.disposition).sort(),
+        ["Already fixed", "Fixed", "No longer applies"].sort());
+    assert.deepEqual(detail.findings.filter(f => !f.open).map(f => f.approval.state), ["addressed", "addressed", "addressed"]);
+    assert.equal(threads.every(thread => thread.status === "active"), true, "viewing results never resolves a discussion");
+    const pending = required(runDetail(review, { runId: "run", filter: "open", model: "", selected: "" }));
+    assert.deepEqual(pending.filtered.map(f => f.id), ["finding-3"]);
+    threads[1].messages.push(messageFixture({ author: "agent", outcome: "answered", body: "Explained the evidence." }));
+    assert.equal(agentReviewsView(review, () => false).outstanding.size, 1, "a discussion reply does not erase the recheck outcome");
+    threads[1].messages.push(messageFixture({ author: "agent", outcome: "blocked", body: "A new caller still requires a decision." }));
+    assert.equal(agentReviewsView(review, () => false).outstanding.size, 2, "a later unresolved outcome restores outstanding work");
+    delete threads[2].messages[1].verification;
+    assert.equal(agentReviewsView(review, () => false).outstanding.size, 3, "a recheck outcome without evidence cannot hide a finding");
+    delete threads[0].messages[1].verification;
+    assert.equal(agentReviewsView(review, () => false).outstanding.size, 4, "a changed report without verification is not completed work");
+});
+
+test("a completed run follows fix delivery through queued, in progress, blocked and verified completion", () => {
+    const run: AgentReviewRun = { runId: "run", owner: "owner", claimPid: 0, state: "completed", revisionId: "r1",
+        createdAt: "", models: ["a"], focus: "review", intent: "", results: [] };
+    const thread = threadFixture({
+        messages: [messageFixture({ author: "agent", body: "Finding" })],
+        agentReview: { runId: "run", revisionId: "r1", model: "a", severity: "required", category: "bug", assessment: "confirmed",
+            evidence: { source: "source", baseline: "base", validation: "checks" } },
+    });
+    const review = reviewFixture({ agentReviews: [run], threads: [thread], currentRevisionId: "r2" });
+    const expect = (state: string, label: string) => {
+        const before = JSON.stringify(review);
+        const view = required(runDetail(review, { runId: "run", filter: "reported", model: "hidden", selected: "" }));
+        assert.deepEqual(view.status, { state, label });
+        assert.equal(view.runs[0]?.label, `r1 · ${label} · code changed · ${view.selectedRun.countLabel}`);
+        assert.equal(view.filtered.length, 0, "filters must not hide ongoing work from the run status");
+        assert.equal(view.complete, true, "review and consensus remain completed while findings are addressed");
+        assert.equal(view.active, false, "fix work does not make the reviewer transport active again");
+        assert.equal(JSON.stringify(review), before, "display status does not rewrite stored run or finding state");
+    };
+    expect("needs-attention", "Needs attention");
+    for (const state of ["requested", "discussing"] as const) {
+        run.triage = { state };
+        expect("triaging", "Deciding fixes");
+    }
+    run.triage = { state: "failed", error: "No triage reply" };
+    expect("needs-attention", "Needs attention");
+    run.triage = { state: "completed" };
+    const approval = messageFixture({ messageId: "approval", author: "user", reviewIntent: "approve", delivery: { state: "queued" } });
+    thread.agentReview!.approvalMessageId = approval.messageId;
+    thread.messages.push(approval);
+    for (const state of ["saving", "queued"] as const) {
+        approval.delivery!.state = state;
+        expect("fixes-queued", "Fixes queued");
+    }
+    approval.delivery!.state = "processing";
+    for (const parallelPhase of ["analyzing", "ready", "applying"] as const) {
+        approval.delivery!.parallelPhase = parallelPhase;
+        expect("fixing", "Fixes in progress");
+    }
+    for (const state of ["failed", "no-reply", "replied"] as const) {
+        approval.delivery!.state = state;
+        expect("needs-attention", "Needs attention");
+    }
+    thread.messages.push(messageFixture({ author: "agent", outcome: "blocked", body: "Needs host support." }));
+    expect("needs-attention", "Needs attention");
+    const retry = messageFixture({ messageId: "retry", author: "user", delivery: { state: "processing" } });
+    thread.messages.push(retry);
+    expect("fixing", "Fixes in progress");
+    thread.messages.push(messageFixture({ author: "agent", outcome: "changed", verification: "Regression passed." }));
+    expect("fixing", "Fixes in progress");
+    retry.delivery!.state = "replied";
+    expect("completed", "Completed");
+});
+
+test("reopening a finding retires its old outcome without erasing history or hiding a pending follow-up", () => {
+    const run: AgentReviewRun = { runId: "run", owner: "owner", claimPid: 0, state: "completed", revisionId: "r1",
+        createdAt: "", models: ["a"], focus: "review", intent: "", results: [] };
+    const oldFix = messageFixture({ messageId: "old-fix", author: "agent", outcome: "changed", verification: "Original regression passed." });
+    const thread = threadFixture({ status: "resolved", messages: [oldFix],
+        agentReview: { runId: "run", revisionId: "r1", model: "a", severity: "required", category: "bug", assessment: "confirmed",
+            evidence: { source: "source", baseline: "base", validation: "checks" } } });
+    const review = reviewFixture({ agentReviews: [run], threads: [thread] });
+    const finding = () => required(required(runDetail(review, { runId: "run", filter: "all", model: "", selected: "" })).findings[0]);
+    assert.equal(finding().disposition, "Fixed");
+    thread.status = "active";
+    required(thread.agentReview).reopenedAfterMessageId = oldFix.messageId;
+    assert.equal(finding().disposition, "Open");
+    assert.equal(finding().approval.state, "ready", "the old fixed outcome does not mask a reopened finding");
+    const pending = messageFixture({ messageId: "follow-up", delivery: { state: "queued" } });
+    thread.messages.push(pending, messageFixture({ messageId: "new-fix", author: "agent", outcome: "changed", verification: "New regression passed." }));
+    assert.equal(finding().disposition, "Open", "a late fix report cannot hide an unanswered follow-up");
+    required(pending.delivery).state = "replied";
+    thread.status = "resolved";
+    assert.equal(finding().disposition, "Fixed");
+    assert.equal(thread.messages[0], oldFix, "the previous completion remains inspectable");
+});
+
+test("agent run view owns Decisions state, labels and counts independently of finding filters", () => {
+    const run: AgentReviewRun = { runId: "run", owner: "owner", claimPid: 0, state: "completed", revisionId: "r1",
+        createdAt: "", models: ["a"], focus: "review", intent: "", results: [], transport: "sessions" };
+    const findings = (["fix", "skip", "ask", undefined] as const).map((decision, index) => threadFixture({
+        threadId: `finding-${index}`,
+        agentReview: { runId: "run", revisionId: "r1", model: "a", severity: "required", category: "bug", assessment: "confirmed",
+            evidence: { source: "source", baseline: "base", validation: "checks" },
+            ...(decision ? { triage: { decision, reason: "Recorded decision" } } : {}) },
+    }));
+    const review = reviewFixture({ agentReviews: [run], threads: findings });
+    const read = () => required(runDetail(review, { runId: "run", filter: "reported", model: "missing", selected: "" })).decisions;
+    assert.equal(read(), null);
+    run.triage = { state: "requested" };
+    assert.deepEqual(read(), { kind: "pending", message: "The consensus sub-session is deciding what to fix." });
+    run.transport = "background";
+    run.triage = { state: "discussing" };
+    assert.deepEqual(read(), { kind: "pending", message: "The child session is deciding what to fix." });
+    run.triage = { state: "failed", error: "<boom>" };
+    assert.deepEqual(read(), { kind: "failed", message: "The child session could not decide what to fix: <boom>" },
+        "view-model text stays unescaped for the renderer");
+    delete run.triage.error;
+    assert.deepEqual(read(), { kind: "failed", message: "The child session could not decide what to fix." });
+    run.transport = "sessions";
+    run.triage = { state: "completed" };
+    assert.deepEqual(read(), {
+        kind: "completed",
+        message: "Decisions: 1 to fix · 1 skipped · 1 needs your input · 1 undecided",
+        title: "The consensus sub-session decided whether to fix, skip, or ask you about each published finding. Your usefulness votes are recorded separately.",
+    });
+    required(findings[3].agentReview).triage = { decision: "ask", reason: "Needs a decision" };
+    assert.equal(read()?.message, "Decisions: 1 to fix · 1 skipped · 2 need your input");
+    review.threads = [];
+    assert.equal(read()?.message, "Decisions: 0 to fix · 0 skipped · 0 need your input");
 });
 
 test("dense reduction uses net savings against pinned additions, not votes or duplicate proposals", () => {
@@ -829,16 +1017,17 @@ test("dense run labels runs without a start time and keeps unvoted simplificatio
         models: ["a"], focus: "both", intent: "",
         results: [{ model: "a", digest: "", state: "completed", threadIds: [], finishedAt: "", ponytail: { status: "used", summary: "", benefits: [benefit] } }] };
     const read = () => required(runDetail(reviewFixture({ agentReviews: [run] }), { runId: "", filter: "all", model: "", selected: "" }));
-    assert.equal(read().runs[0]?.label, "r1 · partial", "a run recorded without a start time shows no date");
+    assert.equal(read().runs[0]?.label, "r1 · Incomplete · 0/0 discussions", "a run recorded without a start time shows no date");
     assert.deepEqual(read().unvotedSimplifications, [{ model: "a", title: "Inline the helper", body: "One fewer indirection", location: "", evidence: benefit.evidence }]);
     run.consensus = [];
     assert.deepEqual(read().unvotedSimplifications, [], "once votes are recorded, proposals appear only as voted results");
 });
 
-test("agent reviews view groups findings under their runs with active/total counts", async (t) => {
+test("agent reviews view groups findings under their runs with active/total discussion counts", async (t) => {
     const run = (runId: string, revisionId: string, state = "completed") => ({ runId, revisionId, state, focus: "review", models: ["m"], results: [] });
     const finding = (threadId: string, runId: string, status = "active") => ({
-        threadId, kind: "overview", status, messages: [], agentReview: { runId, revisionId: "r1", severity: "required" },
+        threadId, kind: "overview", status, messages: [], agentReview: { runId, revisionId: "r1", severity: "required", assessment: "confirmed",
+            evidence: { source: "source", baseline: "baseline", validation: "validation" } },
     });
 
     await t.test("run impact counts published comments while independent proposals and consensus retain their separate provenance", () => {
@@ -878,7 +1067,7 @@ test("agent reviews view groups findings under their runs with active/total coun
             reviewFixture({ agentReviews: [{ ...run, ...overrides }], threads }), () => false).runs[0]);
         const view = get();
         assert.equal(view.categoryLabel, "Bugs: 1", "duplicates, rejected candidates, and the separate overview do not inflate category counts");
-        assert.equal(view.countLabel, "0/1 active");
+        assert.equal(view.countLabel, "0/1 discussion");
         assert.equal(view.durationMs, 126_000);
         assert.equal(view.cost.label, "Total AI credits");
         assert.equal(view.cost.amount, 370);
@@ -906,13 +1095,13 @@ test("agent reviews view groups findings under their runs with active/total coun
     } as unknown as Review, (threadId) => drafts.includes(threadId));
 
     const empty = view([], []);
-    assert.deepEqual([empty.open, empty.total, empty.badge, empty.runs.length, empty.orphans], [0, 0, "0", 0, null]);
-    assert.equal(empty.unreviewedNotice, "No review has run on r2.");
+    assert.deepEqual([empty.outstanding.size, empty.total, empty.runs.length, empty.orphans], [0, 0, 0, null]);
 
     const threads = [finding("a1", "old"), finding("a2", "old", "resolved"), finding("b1", "mid", "closed"), finding("x1", "gone", "wontfix")];
     const result = view(threads, [run("old", "r1"), run("mid", "r1"), run("new", "r2")]);
-    assert.deepEqual([result.open, result.total, result.badge, result.unreviewedNotice], [1, 4, "1/4", null], "manual threads are not findings");
-    assert.deepEqual(result.runs.map((entry) => [entry.run.runId, entry.countLabel]), [["new", "0 findings"], ["mid", "0/1 active"], ["old", "1/2 active"]], "newest first");
+    assert.deepEqual([result.outstanding.size, result.total], [0, 4], "superseded findings remain in history, not in the work count");
+    assert.deepEqual(result.runs.map((entry) => [entry.run.runId, entry.countLabel]), [["new", "0/0 discussions"], ["mid", "0/1 discussion"], ["old", "0/2 discussions"]], "newest first");
+    assert.deepEqual(result.runs.map((entry) => entry.codeChanged), [false, true, true], "the code-change note does not replace a completed run's status");
     const old = result.runs[2]!;
     assert.deepEqual([old.open.map((t) => t.threadId), old.closed.map((t) => t.threadId), old.closedExpanded], [["a1"], ["a2"], false]);
     assert.deepEqual(result.orphans && [result.orphans.open.length, result.orphans.closed.map((t) => t.threadId)], [0, ["x1"]]);
@@ -922,8 +1111,8 @@ test("agent reviews view groups findings under their runs with active/total coun
 
     const report = { threadId: "report", kind: "overview", status: "active", messages: [], ponytailReport: { runId: "old", revisionId: "r1" } };
     const reported = view([...threads, report, { ...report, threadId: "orphan-report", ponytailReport: { runId: "gone", revisionId: "r1" } }], [run("old", "r1")]);
-    assert.deepEqual([reported.open, reported.total, [...reported.reportThreadIds]], [2, 5, ["report"]],
-        "an older run's report counts with that run; a report without a recorded run stays in the Overview");
+    assert.deepEqual([reported.outstanding.size, reported.total, [...reported.reportThreadIds]], [1, 4, ["report"]],
+        "standalone reports are not actionable findings; a report without a recorded run stays in the Overview");
     const withReport = reported.runs[0]!;
-    assert.deepEqual([withReport.report?.threadId, withReport.openCount, withReport.countLabel], ["report", 2, "2/3 active"]);
+    assert.deepEqual([withReport.report?.threadId, withReport.openCount, withReport.countLabel], ["report", 1, "1/2 discussions"]);
 });

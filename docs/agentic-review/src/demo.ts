@@ -1,6 +1,6 @@
 type NodeId = "request" | "root" | "reviewer-a" | "reviewer-b" | "reviewer-c" | "consensus" | "published" | "withheld" | "triage" | "usefulness";
 type Scenario = "happy" | "stop" | "error";
-type Policy = "ask" | "fix" | "read-only";
+type Policy = "ask" | "fix" | "required" | "read-only";
 type Rating = "useful" | "not-useful";
 type Decision = "agree" | "disagree" | "uncertain";
 type Reviewer = "A" | "B" | "C";
@@ -90,7 +90,7 @@ const happy: Step[] = [
   {
     label: "Decide", title: "Agreement is not permission to edit.", status: "Policy decides", active: ["triage"],
     description: "Unless read-only, the consensus child also supplies fix / skip / ask decisions before finalization. Now the provider applies your after-review policy; publication alone never authorizes a fix.",
-    noteTitle: "Try the policy selector below", note: "Ask me before fixing holds eligible fixes for approval. Fix clear findings routes eligible fixes through the coding session’s delivery queue. Read-only skips triage and fixes.",
+    noteTitle: "Try the policy selector below", note: "Automatically apply all eligible fixes, only Required and Critical fixes, or none. With None, reviewers still decide what to fix. Read-only skips triage as well.",
   },
   {
     label: "Rate", title: "You have the last word on usefulness.", status: "Your assessment", active: ["usefulness"],
@@ -333,7 +333,7 @@ function renderTriage(example: Example): string {
   if (scenario !== "happy" || stepIndex < 6 || example.triage === null) return "";
   if (policy === "read-only") return '<div class="decision"><strong>Read-only</strong>No child triage or fix delivery. You can still rate usefulness.</div>';
   let route = "";
-  if (example.triage === "fix") route = policy === "ask"
+  if (example.triage === "fix") route = policy === "ask" || (policy === "required" && !["required", "critical"].includes(example.severity))
     ? "Held for your approval; nothing is delivered yet."
     : "Eligible fix would enter the coding session’s delivery queue. This simulation changes no code.";
   if (example.triage === "skip") route = "No fix is delivered; an FYI is not approvable.";
@@ -460,7 +460,7 @@ scenarioSelect.addEventListener("change", () => {
 });
 policySelect.addEventListener("change", () => {
   const value = policySelect.value;
-  if (value !== "ask" && value !== "fix" && value !== "read-only") return;
+  if (value !== "ask" && value !== "fix" && value !== "required" && value !== "read-only") return;
   paused();
   policy = value;
   renderEvidence();

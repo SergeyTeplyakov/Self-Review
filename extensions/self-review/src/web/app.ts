@@ -1,13 +1,15 @@
 // Self review canvas client: renders the diff, inline threads, and composers; talks to the
 // per-instance loopback server with the token from the URL.
 import { createSettingsApi } from "./settings-api.mjs";
-import { isCriticality, isLineEstimate } from "./contracts.mjs";
+import { isCriticality, isLineEstimate, isTriageMode, TRIAGE_MODES } from "./contracts.mjs";
 import { REVIEW_COMMANDS, reviewCommandSuggestions } from "./review-commands.mjs";
-import { agentReviewsView, FINDING_SEVERITIES, isActiveAgentRun } from "./agent-reviews-view.mjs";
-import { agentRunView, CRITICALITY_LABELS, isAgentRunFilter } from "./agent-run-view.mjs";
+import { agentReviewsView, FINDING_SEVERITIES, findingApproval, isActiveAgentRun } from "./agent-reviews-view.mjs";
+import { agentRunView, CRITICALITY_LABELS, FIX_POLICY_LABELS, isAgentRunFilter } from "./agent-run-view.mjs";
+import { discussionCountView, sidebarCounts, sumDiscussionCounts, threadView } from "./thread-view.mjs";
+import type { DiscussionCounts } from "./thread-view.mjs";
 import type { AgentRunDetail, AgentRunState, RunFinding } from "./agent-run-view.mjs";
-import type { AgentCommentsView, AgentFinding, AgentReviewsView, ModelProposal } from "./agent-reviews-view.mjs";
-import type { FindingTriage, InstructionMapping, PullRequestInfo, PullRequestStatus, ReviewCompletion, ReviewScope, TriageMode } from "../../types/contracts.js";
+import type { AgentCommentsView, AgentReviewsView, ModelProposal } from "./agent-reviews-view.mjs";
+import type { InstructionMapping, PullRequestInfo, PullRequestStatus, ReviewCompletion, ReviewScope, TriageMode } from "../../types/contracts.js";
 import type {
     AgentReviewResult, AgentReviewRun, ConsensusVote, DiffSide, FindingEvidence, FindingMetadata, Lesson, Review, ReviewAnchor, ReviewGit,
     ReviewLocation, ReviewMessage, ReviewRevision, ReviewThread, ReviewerUsage, SessionUsage, ThreadKind, ThreadStatus,
@@ -1536,17 +1538,12 @@ function render() {
         ? `input[data-image-control="${CSS.escape(active.dataset.imageControl)}"][data-path="${CSS.escape(active.dataset.path ?? "")}"]` : "";
     const main = $("#main");
     if (!main) return;
-    const restorePageLauncher = active instanceof HTMLElement && (
-        (main.contains(active) && active.dataset.action === "agent-activity-toggle")
-        || (agentActivityOpener === "#main" && state.agentActivityOpen && !agentActivityRuns().length && $("#agent-activity-layer")?.contains(active)));
     const scroll = main.scrollTop;
     renderTop();
     renderLoadStatus();
     renderBanner();
     renderSide();
     renderMain();
-    if (restorePageLauncher) $('#main .agent-review-launch')?.focus();
-    if (state.agentActivityOpen && agentActivityOpener === "#main") positionAgentActivity();
     refreshDestinationPreviews();
     const outsideReplies = outsideDraftRepliesHtml();
     if (pinnedComposers.size || outsideReplies) {
@@ -1908,7 +1905,7 @@ function agentReviewDialogHtml(d: AgentReviewDialog): string {
         + `<label class="review-field">Reviewers (two to four model IDs, comma-separated)<input name="review-models" value="${esc(d.models)}" maxlength="483" autocomplete="off"${d.saving ? " disabled" : ""}></label>`
         + `<p class="muted">Use exact model IDs available in your Copilot session, or copilot-fusion to run Copilot Fusion in a child session that reports back later. An unavailable reviewer is reported as a failure, never silently replaced.</p>`
         + `<label class="review-field"><span id="review-focus-label">Focus</span><select name="review-focus" aria-labelledby="review-focus-label"${d.saving ? " disabled" : ""}>${options.map(([value, label]) => `<option value="${value}"${d.focus === value ? " selected" : ""}>${label}</option>`).join("")}</select></label>`
-        + `<label class="review-field">After the review<select name="review-triage"${d.saving ? " disabled" : ""}>${[["auto", "Decide fix, skip, or ask; fix clear findings"], ["ask", "Decide fix, skip, or ask; ask me before fixing"], ["off", "Read-only review; no triage or fixes"]].map(([value, label]) => `<option value="${value}"${d.triageMode === value ? " selected" : ""}>${label}</option>`).join("")}</select></label>`
+        + `<label class="review-field">After the review: automatic fixes<select name="review-triage"${d.saving ? " disabled" : ""}>${TRIAGE_MODES.map(mode => `<option value="${mode}"${d.triageMode === mode ? " selected" : ""}>${esc(FIX_POLICY_LABELS[mode])}</option>`).join("")}</select></label>`
         + `<label class="review-field">Where reviewers work<select name="review-transport"${d.saving ? " disabled" : ""}>${[["sessions", "Review sub-sessions: a root, one per model, and a consensus session"], ["background", "Background agents in this conversation"]].map(([value, label]) => `<option value="${value}"${d.transport === value ? " selected" : ""}>${label}</option>`).join("")}</select></label>`
         + (d.transport === "sessions" ? `<label class="choice"><input type="checkbox" name="review-keep-sessions"${d.keepSessions ? " checked" : ""}${d.saving ? " disabled" : ""}><span>Keep the review sub-sessions afterwards for inspection</span></label>` : "")
         + `<label class="review-field">Goal, spec, or review guidance (optional)<textarea name="review-intent" maxlength="4000" rows="3" placeholder="Acceptance criteria, a spec reference, or focused review guidance"${d.saving ? " disabled" : ""}>${esc(d.intent)}</textarea></label>`
@@ -2052,14 +2049,13 @@ function agentCommentsView(): string {
     const review = state.review;
     if (!review) return "";
     const page = agentRunView(review, agentRunState, hasDraftReply);
-    const notice = page.reviews.unreviewedNotice ? `<p class="muted">${esc(page.reviews.unreviewedNotice)}</p>` : "";
     const orphans = page.reviews.orphans
         ? `<h3>Other agent comments</h3><p class="muted">Findings from runs that are no longer recorded.</p>`
             + agentRunCommentsHtml(page.reviews.orphans, `agent-closed-orphans:${review.reviewId}`)
         : "";
-    const body = page.detail ? agentRunHtml(page.detail, notice)
-        : notice + (orphans ? "" : `<p class="muted">No agentic review has run yet.</p>`);
-    return `<div class="agent-reviews-heading"><h2>Agent reviews</h2>${agentReviewButtonHtml()}</div>${body}${orphans}`;
+    const body = page.detail ? agentRunHtml(page.detail)
+        : page.reviews.runs.length ? "" : `<p class="muted">No agentic review has run yet.</p>`;
+    return `<h2>Agent reviews</h2>${body}${orphans}`;
 }
 
 const agentRunButton = (label: string, action: string, value: string, pressed: boolean | null, extra = "") =>
@@ -2067,53 +2063,74 @@ const agentRunButton = (label: string, action: string, value: string, pressed: b
 
 function agentRunChip(d: AgentRunDetail, model: string, verb = "Proposed by"): string {
     const info = d.models.find((m) => m.model === model);
-    return `<span class="ar-chip" data-m="${info?.index ?? -1}" title="${esc(`${verb} ${model}`)}">${esc(info?.short ?? model)}</span>`;
+    return `<span class="ar-chip" data-m="${info?.index ?? -1}" title="${esc(`${verb} ${model}`)}">${esc(model)}</span>`;
 }
 
-function agentRunTagsHtml(f: RunFinding, showUnrated: boolean): string {
+function agentRunTagsHtml(f: RunFinding): string {
     const tag = (text: string, title: string, attrs = "") => `<span class="ar-tag"${attrs} title="${esc(title)}">${esc(text)}</span>`;
     const confidence = f.confidence === "unknown" ? f.assessmentLabel
         : `${f.confidence[0]!.toUpperCase()}${f.confidence.slice(1)} confidence${f.voters ? ` · ${f.agree}/${f.voters} agree` : ""}`;
-    return `<span class="ar-severity" data-severity="${esc(f.severity)}" title="Merge priority: whether this needs to be addressed before merge">${esc(f.severityLabel)}</span>`
-        + tag(f.category, `Category: ${f.category}`)
+    return tag(f.category, `Category: ${f.category}`)
         + (f.estimate ? tag(f.estimate.label, f.estimate.detail, ` data-estimate`) : "")
-        + (f.criticality ? tag(`Criticality: ${CRITICALITY_LABELS[f.criticality]}`, f.criticalityNote, ` data-criticality="${esc(f.criticality)}"`)
-            : showUnrated ? tag("Criticality not rated", f.criticalityNote, ` data-criticality="unrated"`) : "")
+        + (f.approval.state === "outdated" ? tag("Refresh required", f.approval.reason) : "")
+        + (f.approval.state === "revalidate" ? tag(`Recheck · ${f.revision}`, f.approval.reason, ` data-outdated`) : "")
         + tag(confidence, f.confidenceNote, f.confidence === "unknown" ? "" : ` data-level="${f.confidence}"`);
 }
 
-function agentRunHtml(d: AgentRunDetail, notice: string): string {
+function agentRunHtml(d: AgentRunDetail): string {
     const picker = `<label class="ar-run-picker">Review <select data-agent-run aria-label="Review run">`
         + d.runs.map((r) => `<option value="${esc(r.id)}"${r.id === d.run.runId ? " selected" : ""}>${esc(r.label)}</option>`).join("")
         + `</select></label>`;
-    return `<section class="ar-run ar-dense" data-run="${esc(d.run.runId)}">${picker}${notice}`
+    const rerunDisabled = !state.agentReviewAvailable || state.startingReview || Boolean(state.review?.agentReviews?.some(isActiveAgentRun));
+    const rerunTitle = rerunDisabled
+        ? "Another agentic review must finish before this review can be rerun."
+        : `Start a new review on ${d.currentRevisionId}; this ${d.run.revisionId} report will remain available.`;
+    const changed = d.revisionNote
+        ? `<div class="ar-run-changed"><strong>Code changed since review</strong>`
+            + `<span>${esc(d.revisionNote)}</span>`
+            + `<button data-action="agent-review" title="${esc(rerunTitle)}"${rerunDisabled ? " disabled" : ""}>Rerun</button></div>`
+        : "";
+    return `<section class="ar-run ar-dense" data-run="${esc(d.run.runId)}"><div class="ar-run-toolbar">${picker}${changed}</div>`
         + agentRunHeadHtml(d) + agentRunModelsHtml(d) + agentRunFindingsHtml(d) + agentRunSimplificationsHtml(d) + agentRunLogHtml(d)
         + `</section>`;
 }
 
 function agentRunHeadHtml(d: AgentRunDetail): string {
-    const { run, selectedRun: { cost, countLabel, categoryLabel, durationMs } } = d;
-    const criticality = d.criticalityCounts.length
-        ? `<span class="ar-critcounts" title="Consequence if left unfixed: the median reviewer rating. Separate from merge priority and confidence.">Criticality: `
-            + d.criticalityCounts.map((c) => `<span data-criticality="${esc(c.level ?? "unrated")}">`
-                + `${c.level || d.criticalityCounts.length > 1 ? `${c.count} ` : ""}${esc(c.level ? c.label : c.label.toLowerCase())}</span>`).join(" · ")
-            + `</span>`
-        : "";
+    const { run, selectedRun: { cost, countLabel, countTitle, categoryLabel, durationMs } } = d;
     const stop = d.stopping
         ? `<button class="ar-stop" data-action="agent-review-stop" data-run="${esc(run.runId)}" title="Retry the stop request if the run remains stopping.">Retry stop request</button>`
         : d.active ? `<button class="ar-stop" data-action="agent-review-stop" data-run="${esc(run.runId)}" title="Stop this review and wait for its reviewers to finish before starting another.">Stop review</button>` : "";
     return `<section class="ar-dense-head" aria-label="Review summary">`
-        + `<strong class="ar-run-state" data-state="${esc(run.state)}">${esc(agentReviewStatus(run))}</strong>`
-        + `<span class="ar-pill" title="Active / all threads this run published: its findings, plus an older run's simplification report">${esc(countLabel)}</span>`
+        + `<strong class="ar-run-state" data-state="${esc(d.status.state)}">${esc(d.status.label)}</strong>`
+        + `<span class="ar-pill" title="${esc(countTitle)}">${esc(countLabel)}</span>`
         + (categoryLabel ? `<span>${esc(categoryLabel)}</span>` : "")
         + d.severityCounts.map((s) => `<span class="ar-sevcount" data-severity="${esc(s.severity)}" title="Findings with this merge priority after consensus">${s.count} ${esc(s.label)}</span>`).join("")
-        + criticality
         + (d.hasSimplification ? `<span title="${esc(d.reduction.detail)}">Simplification: ${esc(d.reduction.label)}</span>` : "")
         + `<span title="${esc(cost.detail)}">${esc(cost.label)}${cost.amount === null ? "" : `: ${esc(formatCredits(cost.amount))}`}</span>`
         + (durationMs === null ? "" : `<span title="Wall-clock time from the request until the run finished">Duration: ${esc(formatDuration(durationMs))}</span>`)
         + stop + `</section>`
         + (run.error ? `<p class="err">${esc(run.error)}</p>` : "")
-        + agentReviewDecisionsHtml(run, d.selectedRun.findings);
+        + agentReviewDecisionsHtml(d.decisions)
+        + agentNextStepHtml(d);
+}
+
+// For open findings of a finished run: why nothing was applied, what can be done now, and how to make it automatic.
+function agentNextStepHtml(d: AgentRunDetail): string {
+    const step = d.nextStep;
+    if (!step) return "";
+    const apply = step.ready.length
+        ? `<button class="primary" data-action="agent-apply-findings" data-run="${esc(d.run.runId)}"${state.approving.size ? " disabled" : ""} `
+            + `title="Approve these findings and check their current context before fixing them. Findings consensus skipped or you rated not useful are left out; approve those one by one.">${step.recheck.length ? "Recheck &amp; apply" : "Apply"} ${esc(countOf(step.ready.length, "finding"))}</button>`
+        : "";
+    const settings = state.agentReviewSettings;
+    const always = !state.agentReviewSettingsAvailable ? ""
+        : settings?.triageMode === "auto" ? `<span class="ar-next-note">Automatic fixes are on for new reviews.</span>`
+        : settings?.triageMode === "required" ? `<span class="ar-next-note">New reviews automatically apply Required and Critical fixes only.</span>`
+        : `<button data-action="${settings ? "agent-auto-apply" : "agent-review-configure"}" title="${settings
+            ? "Save “Apply all eligible findings” as your default for new reviews. This review is unchanged."
+            : "Choose what happens after a review, including applying consensus fixes automatically."}">${settings ? "Always apply all eligible findings" : "Set up automatic fixes…"}</button>`;
+    return `<section class="ar-next" data-kind="${step.kind}" aria-label="Next step"><strong>Next step · ${esc(countOf(step.open, "open finding"))}</strong>`
+        + `<p>${esc(step.reason)}</p>${apply || always ? `<div class="ar-next-actions">${apply}${always}</div>` : ""}</section>`;
 }
 
 function agentRunModelsHtml(d: AgentRunDetail): string {
@@ -2141,14 +2158,13 @@ function agentRunModelsHtml(d: AgentRunDetail): string {
             + `, of ${total} ${m.proposals === null ? "published (proposals not recorded)" : "proposed"}. Uses fix/skip assessments until a human votes.`;
         return `<tr class="${filtered ? "is-filtered" : ""}" data-model="${esc(m.model)}"><th scope="row">`
             + `<button type="button" class="ar-model-btn" data-action="agent-run-model" data-value="${esc(filtered ? "" : m.model)}" aria-pressed="${filtered}" `
-            + `title="${esc(`${m.model}. Click to show only its findings.`)}" aria-label="${esc(`Filter findings by ${m.model}`)}"><span class="ar-chip" data-m="${m.index}">${esc(m.short)}</span></button>`
+            + `title="${esc(`${m.model}. Click to show only its findings.`)}" aria-label="${esc(`Filter findings by ${m.model}`)}"><span class="ar-chip" data-m="${m.index}">${esc(m.model)}</span></button>`
             + status(d.complete ? null : modelActivity(run, m.model)) + `</th>`
-            + `<td>${m.proposals ?? "—"}</td><td>${d.decided ? m.published : "—"}</td>`
-            + `<td title="${esc(usefulTitle)}">${d.decided && (m.published || m.proposals) ? `<strong>${m.useful}/${m.published}</strong>` : "—"}`
+            + `<td title="${esc(usefulTitle)}">${d.decided ? `<strong>${m.useful}/${m.published}</strong>` : "—"}`
             + (d.decided ? `<span class="ar-bar" aria-hidden="true">`
                 + seg(m.useful, total, "useful", "useful") + seg(m.notUseful, total, "not-useful", "not useful") + seg(m.unrated, total, "unrated", "not rated")
                 + seg(m.rejected ?? 0, total, "rejected", "not kept by consensus") + `</span>` : "") + `</td>`
-            + `<td class="ar-opt" title="Findings only this model proposed. It does not prove the others could never find them.">${d.decided ? m.sole : "—"}</td><td class="ar-opt">${d.decided ? m.opportunities : "—"}</td>`
+            + `<td>${d.decided ? m.opportunities : "—"}</td>`
             + `<td>${time(m.ms, split, maxMs)}</td><td>${money(m.credits, m.partial, maxCredits)}</td></tr>`;
     }).join("");
     const funnel = d.groupTotal === null ? "No consensus record saved"
@@ -2157,19 +2173,18 @@ function agentRunModelsHtml(d: AgentRunDetail): string {
         const row = d.coordination.find((c) => c.role === role);
         if (!row || (!row.present && !d.active)) return "";
         return `<tr class="ar-join" data-role="${role}"><th scope="row" title="${esc(title)}">${esc(label)}</th>`
-            + `<td colspan="3" class="ar-note">${d.complete ? esc(note) : status(sessionRoleActivity(run, role))}</td><td class="ar-opt"></td><td class="ar-opt"></td>`
+            + `<td colspan="2" class="ar-note">${d.complete ? esc(note) : status(sessionRoleActivity(run, role))}</td>`
             + `<td>${time(row.ms, "Working time, idle time not counted")}</td><td>${money(row.credits, row.partial)}</td></tr>`;
     };
     const cost = d.selectedRun.cost;
-    const total = `<tr class="ar-total"><th scope="row">Total</th><td>${d.proposalTotal ?? "—"}</td><td>${d.decided ? d.findings.length : "—"}</td>`
+    const total = `<tr class="ar-total"><th scope="row">Total</th>`
         + `<td title="Distinct findings rated useful out of those published">${d.rated ? `<strong>${d.useful}/${d.findings.length}</strong>` : "—"}</td>`
-        + `<td class="ar-opt"></td><td class="ar-opt">${d.decided ? d.opportunityCount : "—"}</td>`
+        + `<td>${d.decided ? d.opportunityCount : "—"}</td>`
         + `<td title="Wall-clock time; reviewers ran in parallel, so rows do not add up to it.">${d.selectedRun.durationMs === null ? "—" : esc(formatDuration(d.selectedRun.durationMs))}</td>`
         + `<td>${cost.amount === null ? "—" : esc(formatCredits(cost.amount))}</td></tr>`;
     return `<section class="ar-dense-models" aria-label="Model comparison"><div class="ar-table-scroll"><table><thead><tr>`
-        + `<th>Model</th><th title="Candidate findings this model reported before consensus">Proposed</th><th title="Proposals kept as published findings after consensus">Kept</th>`
-        + `<th title="Kept findings rated useful, with the share of this model's proposals">Useful</th><th class="ar-opt" title="Findings only this model proposed">Only this</th>`
-        + `<th class="ar-opt" title="Agreed simplifications this model proposed">Simpl.</th>`
+        + `<th>Model</th><th title="Useful kept findings / all kept findings, including unrated findings. The bar shows shares of proposals.">Useful</th>`
+        + `<th title="Agreed simplifications this model proposed">Simplifications</th>`
         + `<th title="Working time per reviewer sub-session; they ran in parallel">Time</th><th title="Billing; tokens are not recorded">AI credits</th></tr></thead><tbody>`
         + rows
         + join("consensus", "Consensus", funnel, "Groups the proposals, runs the discussion and votes, decides fix, skip, or ask")
@@ -2188,22 +2203,22 @@ function agentRunFindingsHtml(d: AgentRunDetail): string {
     }
     const filters = `<div class="ar-filters"><nav aria-label="Finding filters">`
         + agentRunButton(`All · ${d.findings.length}`, "filter", "all", s.filter === "all")
-        + agentRunButton(`Open · ${d.open}`, "filter", "open", s.filter === "open")
-        + agentRunButton(`Fixed · ${d.reported}`, "filter", "reported", s.filter === "reported") + `</nav>`
+        + agentRunButton(`To address · ${d.open}`, "filter", "open", s.filter === "open")
+        + agentRunButton(`Addressed · ${d.reported}`, "filter", "reported", s.filter === "reported") + `</nav>`
         + (s.model ? `<span>By ${esc(s.model)} ${agentRunButton("Clear", "model", "", null)}</span>` : "")
         + `<span class="ar-subtle">${d.filtered.length} shown</span></div>`;
     const row = (f: RunFinding) => {
         const selected = f.id === d.selected?.id;
         return `<button type="button" class="ar-issue${selected ? " is-selected" : ""}" data-action="agent-run-select" data-value="${esc(f.id)}" aria-expanded="${selected}">`
-            + `<span class="ar-issue-top"><span class="ar-tags">${agentRunTagsHtml(f, false)}${f.contributors.map((m) => agentRunChip(d, m)).join("")}`
+            + `<span class="ar-issue-top"><span class="ar-tags">${agentRunTagsHtml(f)}${f.contributors.map((m) => agentRunChip(d, m)).join("")}`
             + (hasDraftReply(f.id) ? `<span class="ar-tag">Unposted reply</span>` : "") + `</span>`
             + `<span class="ar-disposition" title="${esc(f.dispositionNote)}">${esc(f.disposition)}</span></span>`
             + `<strong class="ar-issue-title">${esc(f.title)}</strong><span class="ar-path">${esc(f.location)}</span></button>`
             + (selected ? agentFindingDetailHtml(d, f) : "");
     };
-    const groups = d.severityGroups.map((g) => `<section class="ar-sev-group" data-severity="${esc(g.severity)}"><h3>${esc(g.label)} · ${g.entries.length}</h3>`
+    const groups = d.severityGroups.map((g) => `<section class="ar-sev-group" data-severity="${esc(g.severity)}"><h3 title="Merge priority: whether this needs to be addressed before merge">${esc(g.label)} · ${g.entries.length}</h3>`
         + g.entries.map(row).join("") + `</section>`).join("");
-    const empty = `<div class="ar-empty"><p>${s.filter === "open" ? "No open findings match." : "No findings match."}</p>`
+    const empty = `<div class="ar-empty"><p>${s.filter === "open" ? "No outstanding findings match." : "No findings match."}</p>`
         + agentRunButton("Show all findings", "reset", "", null) + `</div>`;
     return `<section class="ar-dense-findings" aria-label="Findings">${filters}${d.filtered.length ? groups : empty}</section>`;
 }
@@ -2214,18 +2229,20 @@ function agentFindingDetailHtml(d: AgentRunDetail, f: RunFinding): string {
     const t = f.thread;
     const finding = t.agentReview!;
     const triage = finding.triage;
-    const discussion = t.messages.slice(1).filter((m) => m !== f.fix);
+    const discussion = t.messages.slice(1).filter((m) => m !== f.resolution);
     const code = `<section class="ar-code"><h4>${esc(f.codeLabel)} <span>${esc(f.revision)}</span></h4>`
         + (f.code ? `<pre tabindex="0" aria-label="Code at reviewed revision"><code>${esc(f.code)}</code></pre>`
             + (f.codeTruncated ? `<p class="ar-subtle">First 24 saved lines shown.</p>` : "")
             : `<p class="ar-subtle">No code excerpt was saved for this finding.</p>`) + `</section>`;
-    const fix = `<section class="ar-fix"><h4>Fix</h4>`
-        + (f.fix ? md(f.fix.body) + (f.fix.verification
-            ? `<details data-history-key="${esc(`ar-checks:${f.id}`)}"><summary>Verification reported</summary>${md(f.fix.verification)}</details>`
-            : `<p class="ar-subtle">No verification notes accompanied this change report.</p>`)
-            : `<p>No implementation report is recorded.${triage?.decision === "fix" ? " Marked for fixing, not yet reported changed." : ""}</p>`)
+    const fix = `<section class="ar-fix"><h4>Outcome</h4>`
+        + (f.resolution ? md(f.resolution.body) + (f.resolution.verification
+            ? `<details data-history-key="${esc(`ar-checks:${f.id}`)}"><summary>Verification reported</summary>${md(f.resolution.verification)}</details>`
+            : `<p class="ar-subtle">No verification notes accompanied this report.</p>`)
+            : `<p>No implementation or recheck outcome is recorded.${triage?.decision === "fix" ? " Marked for fixing, not yet reported addressed." : ""}</p>`)
         + `</section>`;
     const evidence = `<details class="ar-audit" data-history-key="${esc(`ar-evidence:${f.id}`)}"><summary>Evidence & attribution</summary>`
+        + `<p><span class="ar-tag" data-criticality="${esc(f.criticality ?? "unrated")}" title="${esc(f.criticalityNote)}">`
+            + `Criticality: ${esc(f.criticality ? CRITICALITY_LABELS[f.criticality] : "Not rated")}</span></p>`
         + `<p>Originally proposed by ${f.contributors.length ? f.contributors.map((m) => agentRunChip(d, m)).join(" ") : "an unrecorded reviewer"}.</p>`
         + (finding.evidence ? `<dl>${EVIDENCE_LABELS.map(([key, label]) => `<dt>${label}</dt><dd>${typeof finding.evidence?.[key] === "string" ? md(finding.evidence[key]) : "Not recorded"}</dd>`).join("")}</dl>` : "")
         + (finding.votes ?? []).map((vote) => `<details><summary>${esc(vote.model)} · ${esc(VOTE_LABELS[vote.decision] ?? vote.decision)}`
@@ -2236,7 +2253,7 @@ function agentFindingDetailHtml(d: AgentRunDetail, f: RunFinding): string {
     const location = t.anchor?.path
         ? `<button class="link" data-action="jump" data-thread="${esc(f.id)}" title="Show in the diff">${esc(f.location)}</button>` : esc(f.location);
     return `<section class="ar-detail" data-thread-id="${esc(f.id)}" aria-label="Finding detail">`
-        + `<div class="ar-detail-top">${agentRunTagsHtml(f, true)}<span class="ar-disposition" title="${esc(f.dispositionNote)}">${esc(f.disposition)}</span>`
+        + `<div class="ar-detail-top">${agentRunTagsHtml(f)}<span class="ar-disposition" title="${esc(f.dispositionNote)}">${esc(f.disposition)}</span>`
         + `${threadStatusSelectHtml(t)}<button type="button" class="ar-close" data-action="agent-run-select" data-value="">Close</button></div>`
         + `<h3>${esc(f.title)}</h3><p class="ar-path">${location} · ${esc(f.revision)}</p>`
         + `<section><h4>Problem</h4>${md(f.body)}</section>${code}${fix}`
@@ -2276,7 +2293,7 @@ function agentRunSimplificationsHtml(d: AgentRunDetail): string {
             + `<span class="ar-severity">${s.threadId ? "Agreed" : "Not published"}</span> ${esc(s.title)} ${s.reporters.map((m) => agentRunChip(d, m)).join("")}</summary>`
             + (s.contributions.length ? s.contributions.map((p) => agentRunProposalHtml(d, p, s.contributions.length > 1)).join("")
                 : `<p class="ar-subtle">Proposal text unavailable.</p>`)
-            + s.votes.map((vote) => `<p><strong>${esc(d.models.find((m) => m.model === vote.model)?.short ?? vote.model)} · ${esc(VOTE_LABELS[vote.decision] ?? vote.decision)}</strong> ${esc(vote.rationale)}</p>`).join("")
+            + s.votes.map((vote) => `<p><strong>${esc(vote.model)} · ${esc(VOTE_LABELS[vote.decision] ?? vote.decision)}</strong> ${esc(vote.rationale)}</p>`).join("")
             + `</details>`).join("")
             : `<p class="ar-subtle">${esc(d.simplificationEmpty)}</p>`)
         + (unvoted.length ? `<details class="ar-opportunity" data-history-key="${esc(`ar-pony:${d.run.runId}:unvoted`)}">`
@@ -2302,8 +2319,9 @@ function agentRunLogHtml(d: AgentRunDetail): string {
             + `</details>`
         : "";
     const definitions = `<details data-history-key="${esc(`ar-definitions:${run.runId}`)}"><summary>Column and badge definitions</summary>`
-        + `<p><strong>Proposed</strong> is what a model reported before consensus; <strong>Kept</strong> is what consensus published. <strong>Useful</strong> counts kept findings rated useful (your vote, else fix/skip from the discussion). `
-        + `The bar shows useful, not useful, not rated and not kept, as shares of proposals.</p>`
+        + `<p><strong>Useful</strong> shows useful kept findings / all kept findings, including unrated findings. Your vote overrides fix/skip from the discussion. `
+        + `The bar shows useful, not useful, not rated and not kept, as shares of proposals; hover for the counts. <strong>Simplifications</strong> counts agreed simplifications this model proposed. `
+        + `The consensus row summarizes proposals, distinct issues and kept findings. Each finding names the models that proposed it.</p>`
         + `<p><strong>Criticality</strong> rates the consequence if the finding is real and left unfixed: <strong>Critical</strong> for security exposure, data loss or corruption; <strong>High</strong> for a core workflow broken or silently wrong; <strong>Medium</strong> for a wrong result or disrupted workflow with a workaround; <strong>Low</strong> for minor friction or upkeep. `
         + `It is the median of the reviewers' ratings, using the less critical level for an even split. If any rating is missing or unknown, the finding is not rated. Findings are sorted by criticality within each merge priority. `
         + `<strong>Required / Optional</strong> is merge priority. <strong>Confidence</strong> is derived from the assessment and agreement, not the size of the consequence.</p>`
@@ -2374,8 +2392,8 @@ function agentReviewButtonHtml(): string {
     const running = review.agentReviews?.some(isActiveAgentRun);
     const defaults = state.agentReviewSettings;
     const hint = defaults?.skipDialog
-        ? `Run with saved defaults: ${defaults.models.join(", ")} (${defaults.focus}). ${defaults.triageMode === "auto" ? "Triage and automatic fixes." : defaults.triageMode === "ask" ? "Triage; fixes require approval." : "Read-only."} Review and discussion calls may consume credits.`
-        : "Configure and run a read-only review, discussion and vote. These calls may consume credits.";
+        ? `Run with saved defaults: ${defaults.models.join(", ")} (${defaults.focus}). ${FIX_POLICY_LABELS[defaults.triageMode ?? "off"]}. Review and discussion calls may consume credits.`
+        : "Choose the models and what happens after the review, then run it. Review, discussion and voting calls may consume credits.";
     if (running) {
         const stopping = review.agentReviews?.some((run) => run.state === "stopping");
         return `<button class="primary agent-review-launch" data-action="agent-activity-toggle" aria-expanded="${state.agentActivityOpen}" aria-controls="agent-activity-panel" aria-haspopup="dialog" title="${stopping ? "A stop request is in progress. Another review can start when all reviewers have stopped." : "Show what each model is doing. A new review can start when this one finishes."}">${stopping ? "Stopping agentic review…" : "Agentic review running"}</button>`;
@@ -2663,11 +2681,8 @@ function agentActivityPanelHtml(runs: AgentReviewRun[]): string {
 }
 
 let agentActivityMarkup = "";
-let agentActivityOpener: "#top" | "#main" = "#top";
 
-function activityLauncher(): HTMLElement | null {
-    return $(`${agentActivityOpener} .agent-review-launch`) ?? $("#top .agent-review-launch");
-}
+const activityLauncher = (): HTMLElement | null => $("#top .agent-review-launch");
 
 // The panel lives in its own layer outside the header, so header re-renders leave its focus, scroll, and pointer alone.
 // It is rebuilt only when its rows change; elapsed times tick in place.
@@ -2737,9 +2752,8 @@ function syncAgentActivityTimer(): void {
     }
 }
 
-function openAgentActivity(opener: HTMLElement): void {
+function openAgentActivity(): void {
     if (state.dialog || !agentActivityRuns().length) return;
-    agentActivityOpener = $("#main")?.contains(opener) ? "#main" : "#top";
     state.agentActivityOpen = true;
     document.querySelectorAll<HTMLElement>('[data-action="agent-activity-toggle"]').forEach((toggle) => { toggle.ariaExpanded = "true"; });
     renderAgentActivity();
@@ -2757,28 +2771,12 @@ function closeAgentActivity(returnFocus: boolean): void {
     if (returnFocus) activityLauncher()?.focus();
 }
 
-function agentReviewStatus(run: AgentReviewRun): string {
-    if (run.state === "completed") return "Completed";
-    if (run.state === "stopping") return "Stopping…";
-    if (run.state === "sending" || run.state === "queued" || run.state === "running") return "Running";
-    if (run.state === "partial") return "Incomplete";
-    if (run.state === "failed") return "Failed";
-    if (run.state === "stopped") return "Stopped";
-    return "Closed";
-}
-
-// What the consensus sub-session (or the child session, for other runs) decided to do with the published findings.
-function agentReviewDecisionsHtml(run: AgentReviewRun, findings: AgentFinding[]): string {
-    if (!run.triage) return "";
-    const decider = run.transport === "sessions" ? "The consensus sub-session" : "The child session";
-    if (run.triage.state === "failed") return `<p class="err">${decider} could not decide what to fix${run.triage.error ? `: ${esc(run.triage.error)}` : "."}</p>`;
-    if (run.triage.state !== "completed") return `<p class="review-summary">${decider} is deciding what to fix.</p>`;
-    const count = (decision: FindingTriage["decision"]) => findings.filter((thread) => thread.agentReview.triage?.decision === decision).length;
-    const ask = count("ask");
-    const parts = [`${count("fix")} to fix`, `${count("skip")} skipped`, `${ask} need${ask === 1 ? "s" : ""} your input`];
-    const undecided = findings.filter((thread) => !thread.agentReview.triage).length;
-    if (undecided) parts.push(`${undecided} undecided`);
-    return `<p class="review-summary agent-review-decisions" title="${esc(`${decider} decided whether to fix, skip, or ask you about each published finding. Your usefulness votes are recorded separately.`)}">Decisions: ${esc(parts.join(" · "))}</p>`;
+function agentReviewDecisionsHtml(decisions: AgentRunDetail["decisions"]): string {
+    if (!decisions) return "";
+    if (decisions.kind === "completed") {
+        return `<p class="review-summary agent-review-decisions" title="${esc(decisions.title)}">${esc(decisions.message)}</p>`;
+    }
+    return `<p class="${decisions.kind === "failed" ? "err" : "review-summary"}">${esc(decisions.message)}</p>`;
 }
 
 const VOTE_LABELS: Record<ConsensusVote["decision"], string> = { agree: "confirmed", disagree: "rejected", uncertain: "unsure" };
@@ -2875,8 +2873,16 @@ async function switchScope(scope: ReviewScope): Promise<void> {
     }
 }
 
-function activeCount(pathName: string): number {
-    return state.review?.threads.filter((t) => t.status === "active" && t.kind !== "overview" && t.location?.path === pathName).length ?? 0;
+const workBadge = (count: number, title: string) => count ? `<span class="count" title="${esc(title)}">${count} to address</span>` : "";
+
+function discussionCountsHtml(counts: DiscussionCounts | undefined): string {
+    if (!counts?.total) return "";
+    const count = discussionCountView(counts);
+    return `<span class="thread-counts"><span class="discussion-total" title="${esc(count.title)}">${esc(count.label)}</span></span>`;
+}
+
+function navLabelHtml(name: string, counts: DiscussionCounts | undefined): string {
+    return `<span class="nav-label"><span class="name">${esc(name)}</span>${discussionCountsHtml(counts)}</span>`;
 }
 
 const CHEVRON = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
@@ -2898,30 +2904,27 @@ function revealButtonHtml(path: string, place: "tree" | "head"): string {
 
 const statHtml = (adds: number, dels: number) => `<span class="stat"><span class="add">+${adds}</span> <span class="del">−${dels}</span></span>`;
 
-function treeHtml(node: FileTreeNode, depth: number, out: string[]): void {
+function treeHtml(node: FileTreeNode, depth: number, out: string[], counts: ReadonlyMap<string, DiscussionCounts>): void {
     const review = state.review;
     if (!review) return;
     const v = state.view;
     const collapsed = collapsedDirs().has(node.path);
     const files = filesUnder(node.path);
-    const n = files.reduce((sum, f) => sum + activeCount(f.path), 0);
+    const total = sumDiscussionCounts(files.map(f => counts.get(f.path)));
     const title = node.path === "" ? `${review.repoRoot} — ${scopeLabel(scopeOf(review))}` : node.path;
     out.push(`<div class="nav-item tree dir${v.type === "folder" && v.path === node.path ? " active" : ""}" data-action="nav" data-view="folder" data-path="${esc(node.path)}" style="--depth:${depth}" title="${esc(title)}" role="treeitem" aria-expanded="${!collapsed}">`
         + `<span class="twisty${collapsed ? "" : " open"}" data-action="fold" data-path="${esc(node.path)}" title="${collapsed ? "Expand" : "Collapse"}">${CHEVRON}</span>`
         + FOLDER_ICON
-        + `<span class="name">${esc(node.name)}</span>`
-        + `<span class="count${n ? "" : " zero"}">${n}</span>`
+        + navLabelHtml(node.name, total)
         + `</div>`);
     if (collapsed) return;
-    for (const child of node.children) treeHtml(child, depth + 1, out);
+    for (const child of node.children) treeHtml(child, depth + 1, out, counts);
     for (const f of node.files) {
         const letter = STATUS_LETTER[f.status] ?? "M";
-        const fn = activeCount(f.path);
         out.push(`<div class="nav-item tree${v.type === "file" && v.path === f.path ? " active" : ""}" data-action="nav" data-view="file" data-path="${esc(f.path)}" style="--depth:${depth + 1}" title="${esc(f.path)}${f.untracked ? " (untracked)" : ""}" role="treeitem">`
             + `<span class="twisty spacer-twisty"></span>`
             + `<span class="status-letter ${letter}">${letter}</span>`
-            + `<span class="name">${esc(f.path.slice(f.path.lastIndexOf("/") + 1))}</span>`
-            + `<span class="count${fn ? "" : " zero"}">${fn}</span>`
+            + navLabelHtml(f.path.slice(f.path.lastIndexOf("/") + 1), counts.get(f.path))
             + revealButtonHtml(f.path, "tree")
             + `${statHtml(f.additions, f.deletions)}</div>`);
     }
@@ -2960,13 +2963,13 @@ function renderSide(): void {
     const files = state.snapshot?.files ?? [];
     const v = state.view;
     const completion = latestCompletion();
-    const agentReviews = currentAgentReviews();
-    const overviewCount = r.threads.filter((t) => t.status === "active" && (t.kind === "overview" || !isPlaced(t)) && !agentReviews?.reportThreadIds.has(t.threadId)).length;
+    const agentReviews = agentReviewsView(r, hasDraftReply);
+    const counts = sidebarCounts(r.threads, agentReviews.outstanding, agentReviews.reportThreadIds, isPlaced);
     const html = [
-        `<div class="nav-item${v.type === "overview" ? " active" : ""}" data-action="nav" data-view="overview"><span class="name">Overview</span><span class="count${overviewCount ? "" : " zero"}">${overviewCount}</span></div>`,
-        ...(state.agentReviewAvailable || agentReviews?.total ? [`<div class="nav-item${v.type === "agent-comments" ? " active" : ""}" data-action="nav" data-view="agent-comments"><span class="count" title="Active / all agent findings and older runs' simplification reports in this scope, across all revisions; excludes replies and manual threads">${esc(agentReviews?.badge ?? "0")}</span><span class="name">Agent reviews</span></div>`] : []),
-        `<div class="nav-item${v.type === "lessons" ? " active" : ""}" data-action="nav" data-view="lessons"><span class="name">Lessons learned</span><span class="muted">${r.lessons.length}</span></div>`,
-        ...(completion ? [`<div class="nav-item history-nav${v.type === "history" ? " active" : ""}" data-action="nav" data-view="history" title="Review history: the diff and comments pull request #${completion.pullRequest.number} delivered"><span class="name">Delivered in PR #${completion.pullRequest.number}</span><span class="muted" title="Comments moved to history">${state.archived.length}</span></div>`] : []),
+        `<div class="nav-item${v.type === "overview" ? " active" : ""}" title="Review-wide and unplaced discussions; unplaced discussions may also count under their files." data-action="nav" data-view="overview">${navLabelHtml("Overview", counts.overview)}</div>`,
+        ...(state.agentReviewAvailable || agentReviews.total || agentReviews.runs.length ? [`<div class="nav-item${v.type === "agent-comments" ? " active" : ""}" data-action="nav" data-view="agent-comments">${navLabelHtml("Agent reviews", { total: agentReviews.total, toAddress: agentReviews.outstanding.size })}</div>`] : []),
+        `<div class="nav-item${v.type === "lessons" ? " active" : ""}" data-action="nav" data-view="lessons"><span class="name">Lessons learned</span>${workBadge(r.lessons.filter(l => lessonStatus(l) === "proposed").length, "Proposed lessons awaiting a decision")}</div>`,
+        ...(completion ? [`<div class="nav-item history-nav${v.type === "history" ? " active" : ""}" data-action="nav" data-view="history" title="Review history: the diff and comments pull request #${completion.pullRequest.number} delivered"><span class="name">Delivered in PR #${completion.pullRequest.number}</span></div>`] : []),
         `<div class="section">Files (${files.length})</div>`,
         `<div class="tree-scope">${scopeToggleHtml(scopeOf(r))}</div>`,
     ];
@@ -2975,7 +2978,7 @@ function renderSide(): void {
             `<div class="tree-controls"><button class="link" data-action="fold-tree" data-fold="1">Collapse all</button><button class="link" data-action="fold-tree" data-fold="0">Expand all</button></div>`,
             `<div role="tree">`,
         );
-        treeHtml(buildTree(files), 0, html);
+        treeHtml(buildTree(files), 0, html, counts.files);
         html.push(`</div>`);
     } else if (state.snapshot) {
         const after = scopeOf(r) === "all" && r.git?.delivered?.separation === "separated" ? r.git.delivered.pullRequestNumber : null;
@@ -3406,32 +3409,6 @@ function messageHtml(m: ReviewMessage): string {
         + `</div>`;
 }
 
-function findingApprovalIssue(finding: FindingMetadata): string {
-    if (finding.assessment !== "confirmed") return "Only confirmed findings can be approved; discuss the assessment or run a fresh review.";
-    if (!Object.hasOwn(FINDING_SEVERITIES, finding.severity) || finding.severity === "fyi") return "This finding is not an actionable suggestion; use Discuss.";
-    const fields: Array<keyof FindingEvidence> = ["source", "baseline", "validation"];
-    if (fields.some((key) => typeof finding.evidence?.[key] !== "string" || !finding.evidence[key]?.trim())) {
-        return "Evidence is missing; run a fresh review or use Discuss.";
-    }
-    if (finding.contributions?.some((item) => item.assessment !== undefined && item.assessment !== "confirmed")) {
-        return "A reviewer did not confirm this finding; discuss the assessment.";
-    }
-    const votedSeverities = finding.votes?.flatMap((vote) => vote.severity !== undefined ? [vote.severity] : []) ?? [];
-    if (votedSeverities.some((severity) => !Object.hasOwn(FINDING_SEVERITIES, severity) || severity === "fyi")) {
-        return "A reviewer voted this finding FYI or non-actionable; use Discuss.";
-    }
-    // Final severity votes supersede the reviewers' initial severities.
-    if (!votedSeverities.length && finding.contributions?.some((item) => item.severity !== undefined
-        && (!Object.hasOwn(FINDING_SEVERITIES, item.severity) || item.severity === "fyi"))) {
-        return "A reviewer marked this finding FYI or non-actionable; use Discuss.";
-    }
-    if (finding.contributions?.some((item) => fields.some((key) =>
-        typeof item.evidence?.[key] !== "string" || !item.evidence[key]?.trim()))) {
-        return "Reviewer evidence is missing; run a fresh review or use Discuss.";
-    }
-    return "";
-}
-
 function findingEvidenceHtml(finding: FindingMetadata | null | undefined): string {
     if (!finding) return "";
     return `<details class="finding-evidence"><summary>Evidence and verification</summary><dl>`
@@ -3453,7 +3430,7 @@ function findingEvidenceHtml(finding: FindingMetadata | null | undefined): strin
 const replyKey = (threadId: string) => `reply:${threadId}`;
 const hasDraftReply = (threadId: string) => Boolean(getDraft(replyKey(threadId)) || getDraftImages(replyKey(threadId)).length);
 const threadDefaultsCollapsed = (t: ReviewThread) =>
-    (t.status !== "active" || t.location?.state === "outdated") && !hasDraftReply(t.threadId);
+    threadView(t, hasDraftReply(t.threadId)).defaultCollapsed;
 const threadCollapsed = (t: ReviewThread) =>
     state.collapsedThreads.has(t.threadId) || (threadDefaultsCollapsed(t) && !state.expanded.has(t.threadId));
 
@@ -3469,7 +3446,8 @@ function outsideDraftRepliesHtml(): string {
 
 function threadHtml(t: ReviewThread, { showLocation = false }: { showLocation?: boolean } = {}): string {
     const loc: Partial<ReviewLocation> = t.location ?? {};
-    const outdated = loc.state === "outdated";
+    const { anchorChange } = threadView(t, hasDraftReply(t.threadId));
+    const outdated = anchorChange !== null;
     const collapsed = threadCollapsed(t);
     const pending = t.messages.filter((m) => m.delivery && m.delivery.state !== "replied");
     const notInDiff = !outdated && !isPlaced(t);
@@ -3482,7 +3460,7 @@ function threadHtml(t: ReviewThread, { showLocation = false }: { showLocation?: 
         + `<span class="loc">${showLocation ? `<button class="link" data-action="jump" data-thread="${esc(t.threadId)}">${esc(locLabel(t))}</button>` : esc(locLabel(t))}`
         + (moved && anchor ? ` <span class="muted" title="Line numbers changed since ${esc(anchor.revisionId)}">(originally ${esc(lineLabel(anchor))} in ${esc(anchor.revisionId)})</span>` : "")
         + `</span>`
-        + (outdated ? `<span class="badge outdated" title="The commented code changed or was removed">Outdated</span>` : "")
+        + (anchorChange ? `<span class="badge outdated" title="${esc(anchorChange.note)}">${esc(anchorChange.label)}</span>` : "")
         + (notInDiff ? `<span class="badge outdated" title="This location is not part of the current diff">Not in diff</span>` : "")
         + (t.status !== "active" ? `<span class="badge st-${t.status}">${t.status === "wontfix" ? "won't fix" : t.status}</span>` : "")
         + threadStatusSelectHtml(t)
@@ -3510,15 +3488,16 @@ function threadStatusSelectHtml(t: ReviewThread): string {
 function findingActionsHtml(t: ReviewThread): string {
     const finding = t.agentReview;
     if (!finding) return "";
-    const stale = finding.revisionId !== state.review?.currentRevisionId;
-    const approvalIssue = findingApprovalIssue(finding);
+    const approval = findingApproval(t, state.review?.currentRevisionId);
     const rating = state.usefulnessUpdates.has(t.threadId) ? ` disabled aria-busy="true"` : "";
-    return `<div class="finding-actions"><button class="primary" data-action="approve-finding" data-thread="${esc(t.threadId)}" title="${esc(stale ? "Review changed; rerun before approving" : approvalIssue || "Send this suggestion to the coding agent for implementation")}"${finding.approvalMessageId || stale || approvalIssue || t.status !== "active" || state.approving.has(t.threadId) ? " disabled" : ""}>${finding.approvalMessageId ? "Approved" : "Approve"}</button>`
+    const note = approval.state === "outdated" || approval.state === "blocked" || approval.state === "revalidate"
+        ? `<span class="finding-note" data-state="${approval.state}">${esc(approval.reason)}</span>` : "";
+    return `<div class="finding-actions"><button class="primary" data-action="approve-finding" data-thread="${esc(t.threadId)}"${approval.state === "revalidate" ? ` data-revalidate="true"` : ""} title="${esc(approval.reason)}"${(approval.state !== "ready" && approval.state !== "revalidate") || state.approving.has(t.threadId) ? " disabled" : ""}>${approval.state === "addressed" ? "Addressed" : approval.state === "approved" ? "Approved" : approval.state === "revalidate" ? "Recheck &amp; apply" : "Approve"}</button>`
         + `<button data-action="discuss-finding" data-thread="${esc(t.threadId)}">Discuss</button>`
         + `<span class="finding-usefulness" aria-label="Rate this finding's usefulness">`
         + `<button data-action="rate-finding" data-thread="${esc(t.threadId)}" data-usefulness="useful" aria-pressed="${finding.usefulness === "useful"}"${rating}>Useful</button>`
         + `<button data-action="rate-finding" data-thread="${esc(t.threadId)}" data-usefulness="not-useful" aria-pressed="${finding.usefulness === "not-useful"}"${rating}>Not useful</button>`
-        + `</span>${threadStatusButtonHtml(t)}</div>`;
+        + `</span>${threadStatusButtonHtml(t)}${note}</div>`;
 }
 
 async function setFindingUsefulness(threadId: string, usefulness: "useful" | "not-useful"): Promise<void> {
@@ -3932,7 +3911,7 @@ function imageDiffHtml(file: DiffFile): string {
     return `<div ${attrs}>${modes}<div class="image-compare ${mode}" style="${stage}">${layer("old", before)}${layer("new", after)}${swipe}</div>${onion}${legend}</div>`;
 }
 
-function fileView(file: DiffFile, { stacked = false, folded = false }: { stacked?: boolean; folded?: boolean } = {}): string {
+function fileView(file: DiffFile, { stacked = false, folded = false, counts }: { stacked?: boolean; folded?: boolean; counts?: DiscussionCounts } = {}): string {
     const threads = (state.review?.threads ?? []).filter((t) => t.kind !== "overview" && t.location?.path === file.path);
     const placed = new Map<string, ReviewThread[]>();
     const unplaced: ReviewThread[] = [];
@@ -3955,7 +3934,6 @@ function fileView(file: DiffFile, { stacked = false, folded = false }: { stacked
 
     const letter = STATUS_LETTER[file.status] ?? "M";
     const fileKey = `file:${file.path}`;
-    const activeHere = threads.filter((t) => t.status === "active").length;
     const pathHtml = stacked
         ? `<button class="link path-link" data-action="nav" data-view="file" data-path="${esc(file.path)}" title="Open only this file">${esc(file.path)}</button>`
         : esc(file.path);
@@ -3963,7 +3941,7 @@ function fileView(file: DiffFile, { stacked = false, folded = false }: { stacked
         `<div class="file-head${stacked ? " stacked" : ""}">`
         + (stacked ? `<span class="twisty${folded ? "" : " open"}" data-action="fold-file" data-path="${esc(file.path)}" title="${folded ? "Show diff" : "Hide diff"}">${CHEVRON}</span>` : "")
         + `<span class="status-letter ${letter}">${letter}</span><span class="path">${pathHtml}${file.oldPath && file.oldPath !== file.path ? ` <span class="muted">(from ${esc(file.oldPath)})</span>` : ""}${file.untracked ? ` <span class="badge">untracked</span>` : ""}</span>`
-        + (stacked && folded && activeHere ? `<span class="count">${activeHere}</span>` : "")
+        + (stacked && folded ? discussionCountsHtml(counts) : "")
         + `<span class="stat"><span class="add">+${file.additions}</span> <span class="del">−${file.deletions}</span></span>`
         + revealButtonHtml(file.path, "head")
         + `<button data-action="open" data-key="${esc(fileKey)}" data-path="${esc(file.path)}">Comment on file</button></div>`];
@@ -4048,6 +4026,8 @@ function fileView(file: DiffFile, { stacked = false, folded = false }: { stacked
 // Past a row budget, files start folded so huge folders stay responsive.
 function folderView(dir: string): string {
     const files = filesUnder(dir);
+    const reviews = currentAgentReviews();
+    const counts = state.review && reviews ? sidebarCounts(state.review.threads, reviews.outstanding, reviews.reportThreadIds, isPlaced).files : null;
     const adds = files.reduce((s, f) => s + f.additions, 0);
     const dels = files.reduce((s, f) => s + f.deletions, 0);
     const html = [`<div class="folder-head">${FOLDER_ICON}<span class="path">${esc(dir === "" ? repoName() : dir)}</span>`
@@ -4059,7 +4039,7 @@ function folderView(dir: string): string {
         const size = f.hunks.reduce((s, h) => s + h.rows.length, 0);
         const folded = state.fileFold.has(f.path) ? state.fileFold.get(f.path) : rows + size > FOLDER_VIEW_ROW_BUDGET && rows > 0;
         if (!folded) rows += size;
-        html.push(fileView(f, { stacked: true, folded }));
+        html.push(fileView(f, { stacked: true, folded, counts: counts?.get(f.path) }));
     }
     return html.join("");
 }
@@ -4312,7 +4292,7 @@ async function onClick(e: MouseEvent): Promise<void> {
                 break;
             case "agent-activity-toggle":
                 if (state.agentActivityOpen) closeAgentActivity(true);
-                else openAgentActivity(target);
+                else openAgentActivity();
                 break;
             case "agent-activity-close":
                 closeAgentActivity(true);
@@ -4331,19 +4311,66 @@ async function onClick(e: MouseEvent): Promise<void> {
                 break;
             case "approve-finding": {
                 const id = value("thread");
+                const revalidate = value("revalidate") === "true";
                 const review = state.review;
                 if (!review || !id) break;
                 if (state.approving.has(id)) break;
                 state.approving.add(id);
                 render();
                 try {
-                    const res = await api("POST", `threads/${encodeURIComponent(id)}/approve`, { revisionId: review.currentRevisionId });
+                    const res = await api("POST", `threads/${encodeURIComponent(id)}/approve`, { revisionId: review.currentRevisionId, ...(revalidate ? { revalidate: true } : {}) });
                     const message = isRecord(res) && typeof res.error === "string" ? res.error : null;
-                    toast(message ? `Approved, but delivery failed: ${message}. Retry in the thread.` : "Approved and sent to the coding agent", Boolean(message));
+                    toast(message ? `Approved, but delivery failed: ${message}. Retry in the thread.`
+                        : revalidate ? "Sent to the coding agent to recheck before applying" : "Approved and sent to the coding agent", Boolean(message));
                 } finally {
                     state.approving.delete(id);
                     await loadState();
                 }
+                break;
+            }
+            case "agent-apply-findings": {
+                const review = state.review;
+                const detail = review ? agentRunView(review, agentRunState, hasDraftReply).detail : null;
+                const ids = detail?.run.runId === value("run") ? (detail.nextStep?.ready ?? []).filter((id) => !state.approving.has(id)) : [];
+                if (!review || !ids.length) break;
+                ids.forEach((id) => state.approving.add(id));
+                render();
+                let rejected = 0;
+                let undelivered = 0;
+                let problem = "";
+                try {
+                    for (const id of ids) {
+                        try {
+                            const res = await api("POST", `threads/${encodeURIComponent(id)}/approve`, {
+                                revisionId: review.currentRevisionId,
+                                ...(detail?.nextStep?.recheck.includes(id) ? { revalidate: true } : {}),
+                            });
+                            if (isRecord(res) && typeof res.error === "string") {
+                                undelivered++;
+                                problem ||= res.error;
+                            }
+                        } catch (err: unknown) {
+                            rejected++;
+                            problem ||= errorMessage(err);
+                        }
+                    }
+                } finally {
+                    ids.forEach((id) => state.approving.delete(id));
+                    await loadState();
+                }
+                const approved = ids.length - rejected;
+                toast(rejected || undelivered
+                    ? `Approved ${approved} of ${ids.length}${undelivered ? `; ${undelivered} not delivered` : ""}${rejected ? `; ${rejected} rejected` : ""}: ${problem}. Retry in the thread.`
+                    : `Approved ${countOf(approved, "finding")} and sent them to the coding agent.`, Boolean(rejected || undelivered));
+                break;
+            }
+            case "agent-auto-apply": {
+                const defaults = state.agentReviewSettings;
+                if (!defaults || defaults.triageMode === "auto" || defaults.triageMode === "required") break;
+                state.agentReviewSettings = await settingsApi.updateAgentReview({ ...defaults, triageMode: "auto" });
+                state.agentReviewSettingsError = "";
+                render();
+                toast("New reviews will apply consensus fixes automatically. This review is unchanged.");
                 break;
             }
             case "rate-finding": {
@@ -4678,7 +4705,7 @@ async function onChange(e: Event): Promise<void> {
         focusIn(`#dialog input[name="${el.name}"]`);
         return;
     }
-    if (el.name === "review-triage" && state.dialog?.type === "agent-review" && (el.value === "auto" || el.value === "ask" || el.value === "off")) {
+    if (el.name === "review-triage" && state.dialog?.type === "agent-review" && isTriageMode(el.value)) {
         state.dialog.triageMode = el.value;
         return;
     }

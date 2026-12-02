@@ -48,7 +48,7 @@ click, in the order the questions are asked:
 | Question | Where it is answered |
 |---|---|
 | How useful was the review? | The model table keeps the **Useful** counts and bars, with a total row. |
-| How many issues, how severe, resolved? | Header: `0/10 active`, merge-priority counts and a **Criticality** breakdown (for example `Criticality: 1 Critical · 4 High · 3 not rated`). Within each priority group, findings are sorted by criticality. |
+| How many issues, how severe, resolved? | Header: `0/10 remaining`, merge-priority counts and a **Criticality** breakdown (for example `Criticality: 1 Critical · 4 High · 3 not rated`). Fixed findings and evidence-backed no-change outcomes no longer count as outstanding work, even with open discussions. Within each priority group, findings are sorted by criticality. |
 | How effective was simplification? | When Ponytail ran, the header shows **Estimated …% fewer added lines** or **Not estimated**. The baseline is the reviewed revision's added lines. Agreed proposals count once; subtract the replacement lines (including new helpers) from the added lines each proposal would remove. Overlapping or missing estimates do not produce a percentage. |
 | How did each model contribute and perform? | Model table: proposed, kept, useful, only-this-model, simplifications, time and AI credits per model, with a total row. Clicking a model chip filters the findings to it. |
 | How long and how expensive? | The header ends with total AI credits, then wall-clock duration; the table keeps per-model and per-coordinator time and credits. |
@@ -106,16 +106,20 @@ These are the meanings the page relies on; a layout change must not alter them.
 |---|---|---|
 | How many issues? | Distinct published finding threads, not summed model reports. Category remains separate from severity. | All defects present in the change. |
 | How useful? | Explicit human useful/not-useful votes override agent fix/skip assessments. Show which source rated and how many are unrated. | Consensus alone is not usefulness or correctness. |
-| How many resolved? | Thread disposition. An agent response with `outcome: changed` and verification is a **fix report** and can be inspected. | Closing a thread is not proof of a code fix. A recorded report is not a new independent verification. |
-| Simplification percentage? | The page estimates net lines saved by agreed proposals / added lines in the pinned revision. For duplicate proposals it uses the most conservative available estimate once. | Measured savings, complexity, time saved, or acceptance rate. |
+| What remains to address? | Active findings without a reported fix or evidence-backed **Already fixed** / **No longer applies** outcome. Outcomes retain their evidence and open discussions; a later unresolved outcome makes the finding outstanding again. | Closing a discussion is not proof of a code fix. A recorded outcome is not independent verification. |
+| Simplification percentage? | The page estimates net lines saved by confirmed simplifications / added lines in the pinned revision. For duplicate proposals it uses the most conservative available estimate once. | Measured savings, complexity, time saved, or acceptance rate. |
 | Model contribution? | Which model originally proposed a published finding, which findings were shared, original proposals and their outcomes. | Every model agreeing with a finding did not independently discover it. Shared discoveries cannot be added as unique totals. |
 | Time? | Run wall-clock time; per-session working time where recorded. | Sum of parallel durations is not elapsed time. |
 | Cost and tokens? | Recorded AI credits, explicitly partial or unavailable. | The current stored usage shape does not contain token counts. Credits cannot be converted into tokens. |
 | Code and fix? | Pinned anchor/selected code or hunk; agent response and verification; original evidence. | A generated before/after patch must not be invented from prose or from unrelated current code. |
 
 Missing evidence gets a compact "Not recorded" or "Not measured", not a zero
-and not a fabricated percentage. Stale findings identify their reviewed
-revision; their code is not silently presented as the current checkout.
+and not a fabricated percentage. Findings identify their reviewed revision;
+their code is not silently presented as the current checkout. A completed run
+keeps its result with a separate **Code changed since review** note. Applicability
+is rechecked per finding against relevant code and contracts, not inferred
+from revision or anchor changes. **To address** and **Addressed** separate
+remaining work from reported outcomes without closing discussions.
 
 ## Cases a layout must handle
 
@@ -189,9 +193,11 @@ The model comparison showed thirteen original proposals, with overlaps and an
 unpublished group, rather than thirteen unique bugs. The useful distinction is
 sole versus shared **discovery**; consensus votes are supporting evidence. Fix
 reports attach to those discoveries, not to the identity of the implementer.
-This is why the model table separates **Proposed**, **Kept** and **Only this**,
-and why simplification shows an estimated reduction in added lines rather than
-the share of proposals that were agreed.
+The compact model table shows **Useful** and **Simplifications**; contributor
+chips on each finding show which models proposed it. Original proposal counts
+and consensus decisions remain in the review record. Simplification still
+shows an estimated reduction in added lines rather than the share of proposals
+that were agreed.
 
 The layouts were exercised at 1440, 900, 600 and 390 pixel viewports in light and
 dark themes, and with running, failed, no-findings, missing-usage, mixed

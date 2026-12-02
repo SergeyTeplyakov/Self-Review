@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
-import { agentReviewsView, agentRunView, createSettingsApi, CRITICALITY_LABELS, FINDING_SEVERITIES, isActiveAgentRun, isAgentRunFilter, isCriticality, isLineEstimate, REVIEW_COMMANDS, reviewCommandSuggestions } from "./modules.mjs";
+import { agentReviewsView, agentRunView, createSettingsApi, CRITICALITY_LABELS, discussionCountView, FINDING_SEVERITIES, findingApproval, FIX_POLICY_LABELS, isActiveAgentRun, isAgentRunFilter, isCriticality, isLineEstimate, isTriageMode, TRIAGE_MODES, REVIEW_COMMANDS, reviewCommandSuggestions, sidebarCounts, sumDiscussionCounts, threadView } from "./modules.mjs";
 
 export class MockElement {
     readonly tagName: string;
@@ -71,10 +71,11 @@ export async function loadApp(context: vm.Context) {
     const source = await readFile(new URL("../dist/web/app.js", import.meta.url), "utf8");
     const declarations = [
         'import { createSettingsApi } from "./settings-api.mjs";',
-        'import { isCriticality, isLineEstimate } from "./contracts.mjs";',
+        'import { isCriticality, isLineEstimate, isTriageMode, TRIAGE_MODES } from "./contracts.mjs";',
         'import { REVIEW_COMMANDS, reviewCommandSuggestions } from "./review-commands.mjs";',
-        'import { agentReviewsView, FINDING_SEVERITIES, isActiveAgentRun } from "./agent-reviews-view.mjs";',
-        'import { agentRunView, CRITICALITY_LABELS, isAgentRunFilter } from "./agent-run-view.mjs";',
+        'import { agentReviewsView, FINDING_SEVERITIES, findingApproval, isActiveAgentRun } from "./agent-reviews-view.mjs";',
+        'import { agentRunView, CRITICALITY_LABELS, FIX_POLICY_LABELS, isAgentRunFilter } from "./agent-run-view.mjs";',
+        'import { discussionCountView, sidebarCounts, sumDiscussionCounts, threadView } from "./thread-view.mjs";',
     ];
     if (!declarations.every((declaration) => source.includes(declaration))) throw new Error("Update the renderer test harness for its module imports.");
     Object.assign(context, {
@@ -82,9 +83,9 @@ export async function loadApp(context: vm.Context) {
         REVIEW_COMMANDS,
         reviewCommandSuggestions,
         agentReviewsView,
-        FINDING_SEVERITIES,
-        isCriticality, isLineEstimate,
-        agentRunView, CRITICALITY_LABELS, isAgentRunFilter,
+        FINDING_SEVERITIES, findingApproval,
+        agentRunView, CRITICALITY_LABELS, FIX_POLICY_LABELS, isAgentRunFilter, isTriageMode, TRIAGE_MODES,
+        discussionCountView, sidebarCounts, sumDiscussionCounts, threadView,
         isActiveAgentRun,
         URL,
         Element: MockElement,

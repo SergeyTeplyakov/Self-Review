@@ -20,6 +20,7 @@ import { crc32, deflateSync } from "node:zlib";
 import { chromium, type Browser, type Page } from "playwright-core";
 import assert from "node:assert/strict";
 import type { ReviewService as ReviewServiceContract } from "../../extensions/self-review/src/lib/review-service.mjs";
+import type { ReviewRevision } from "../../extensions/self-review/types/review.js";
 import {
     AgentReview, Delivery, ReviewService, ReviewSkills, SettingsService, Store, runGit, startReviewServer,
 } from "../../extensions/self-review/test/modules.mjs";
@@ -504,7 +505,8 @@ async function seed(tmp: string) {
     const savedJitter = await service.saveLesson(reviewId, jitterReply.lessonIds![0], { scope: "repo", rule: jitterRule });
     assert.equal(savedJitter.status, "saved", savedJitter.saveError);
     assert.equal(savedJitter.savedTo, ".github/copilot-instructions.md");
-    await service.setThreadStatus(reviewId, jitter.threadId, "resolved");
+    assert.equal((await service.getReview(reviewId)).threads.find(thread => thread.threadId === jitter.threadId)?.status, "resolved",
+        "a verified fix resolves without a separate status action");
 
     const clamp = await onLine(15, R2, "src/http/retry.ts", "const retryAfter = error instanceof HttpError",
         "Clamp this. A server that sends `Retry-After: 3600` would stall the request for an hour.");
@@ -761,11 +763,10 @@ function demoAgentRuns(review: { currentRevisionId: string; revisions: Array<{ r
 }
 
 // A completed three-model run for the Agent reviews page: six published findings (two of them simplifications with line
-// estimates; fixed and resolved, skipped, or waiting for the user), three unpublished proposals, and per-model
+// estimates; fixed and resolved, being fixed, skipped, or waiting for the user), three unpublished proposals, and per-model
 // working time and AI credits. Like demoAgentRuns, it exists only in the state the browser loads.
-function demoCompletedRun(review: { currentRevisionId: string }) {
+function demoCompletedRun(review: { currentRevisionId: string; revisions: ReviewRevision[] }, revisionId: string) {
     const ago = (seconds: number) => new Date(Date.now() - seconds * 1000).toISOString();
-    const revisionId = review.currentRevisionId;
     const runId = "demo-complete";
     const [mai, sol, astra] = ["mai-code-2", "gpt-6.2-sol", "gpt-6.2-astra"] as const;
     const files: Record<string, string> = {
@@ -787,7 +788,7 @@ function demoCompletedRun(review: { currentRevisionId: string }) {
     const finding = (threadId: string, spec: {
         anchor: ReturnType<typeof range>; body: string; category: string; severity: string; criticality: string; status: string;
         contributors: string[]; evidence: ReturnType<typeof evidence>; votes: ReturnType<typeof vote>[];
-        triage: { decision: "fix" | "skip" | "ask"; reason: string }; usefulness?: "useful"; replies?: object[];
+        triage: { decision: "fix" | "skip" | "ask"; reason: string }; usefulness?: "useful"; replies?: object[]; approvalMessageId?: string;
         lineEstimate?: { ranges: Array<{ path: string; startLine: number; endLine: number }>; replacementLines: number };
     }) => ({
         threadId, kind: "line", status: spec.status, author: "agent", createdAt: ago(170), anchor: spec.anchor,
@@ -798,6 +799,7 @@ function demoCompletedRun(review: { currentRevisionId: string }) {
             criticality: spec.criticality, evidence: spec.evidence, triage: spec.triage, votes: spec.votes,
             contributions: spec.contributors.map((model) => ({ model, body: spec.body, evidence: spec.evidence })),
             ...(spec.usefulness ? { usefulness: spec.usefulness } : {}),
+            ...(spec.approvalMessageId ? { approvalMessageId: spec.approvalMessageId } : {}),
             ...(spec.lineEstimate ? { lineEstimate: spec.lineEstimate } : {}),
         },
     });
@@ -830,6 +832,10 @@ function demoCompletedRun(review: { currentRevisionId: string }) {
             vote(sol, "agree", "Confirmed; the clamp only bounds the upper end.", "required", "medium"),
             vote(mai, "agree", "Real but rare.", "optional", "low")],
         triage: { decision: "fix", reason: "One-line guard; it restores the backoff the PR adds." },
+        approvalMessageId: "demo-finding-past-date-approval",
+        replies: [{ messageId: "demo-finding-past-date-approval", author: "user", createdAt: ago(20),
+            body: "Apply this fix and verify the fallback.", reviewIntent: "auto-approve",
+            delivery: { state: "processing", parallelPhase: "applying" } }],
     });
     const lenient = finding("demo-finding-lenient", {
         anchor: range("src/http/retry.ts", "const seconds = Number(value);", "if (Number.isFinite(seconds))"),
@@ -961,8 +967,34 @@ async function capture(
     await page.locator("#banner").waitFor({ state: "hidden" });
     await page.locator("#toast").waitFor({ state: "hidden" });
 
+    const retryNav = page.locator('#side [data-view="file"][data-path="src/http/retry.ts"]');
+    assert.equal(await retryNav.locator(".discussion-total").innerText(), "1/3 discussions");
+    assert.equal(await retryNav.locator(".count").count(), 0, "the active count is not repeated in a separate badge");
+    const clientNav = page.locator('#side [data-view="file"][data-path="src/http/client.ts"]');
+    assert.equal(await clientNav.locator(".discussion-total").innerText(), "0/1 discussion");
+    assert.equal(await clientNav.locator(".count").count(), 0, "an answered discussion stays visible without a work badge");
+    for (const width of [320, 200]) {
+        await page.locator("#side").evaluate((side, width) => { side.style.width = `${width}px`; }, width);
+        const layout = await page.locator("#side .nav-item .thread-counts").evaluateAll(elements => elements.map(element => {
+            const row = element.closest(".nav-item")!;
+            const right = row.getBoundingClientRect().right;
+            const stat = row.querySelector(".stat")?.getBoundingClientRect();
+            return [...element.children].map(child => {
+                const rect = child.getBoundingClientRect();
+                return { text: child.textContent, fits: rect.right <= right, belowStat: !stat || rect.top >= stat.bottom };
+            });
+        }));
+        for (const item of layout.flat()) {
+            assert.ok(item.fits && item.belowStat, `${width}px sidebar: ${item.text} must fit below the filename and diff statistics`);
+        }
+    }
+    await page.locator("#side").evaluate(side => { side.style.width = ""; });
+
     // A file with an answered thread (change, verification, lesson) and one Copilot is working on.
     await nav(page, "file", "src/http/retry.ts");
+    const completed = page.locator(".thread.collapsed").filter({ hasText: "Clamp this." });
+    await completed.locator('[data-action="toggle"]').click();
+    assert.equal(await page.locator(".thread").filter({ hasText: "Clamp this." }).getByRole("button", { name: "Reactivate", exact: true }).count(), 1);
     await fitHeight(page, 1290);
     await shot("conversation");
 
@@ -1079,19 +1111,17 @@ async function capture(
         await shot("agent-activity", undefined, activity);
         await activity.keyboard.press("Escape");
         await panel.waitFor({ state: "hidden" });
-        const pageToggle = activity.locator('#main [data-action="agent-activity-toggle"]');
-        await pageToggle.click();
+        await toggle.click();
         await panel.waitFor();
-        for (const trigger of [toggle, pageToggle]) assert.equal(await trigger.getAttribute("aria-expanded"), "true");
+        assert.equal(await toggle.getAttribute("aria-expanded"), "true");
         await activity.keyboard.press("Escape");
-        assert.equal(await pageToggle.evaluate((element) => element === document.activeElement), true);
-        for (const trigger of [toggle, pageToggle]) assert.equal(await trigger.getAttribute("aria-expanded"), "false");
+        assert.equal(await toggle.evaluate((element) => element === document.activeElement), true);
+        assert.equal(await toggle.getAttribute("aria-expanded"), "false");
         await activity.setViewportSize({ width: WIDTH, height: 280 });
         extraRuns = 6;
         notifyReviewChanged();
         await activity.locator('#agent-activity-layer [data-run="demo-extra-5"]').first().waitFor({ state: "attached" });
-        await activity.addStyleTag({ content: '#main .agent-review-launch { position: fixed; top: 195px; right: 8px }' });
-        await pageToggle.click();
+        await toggle.click();
         const footer = await panel.locator(".agent-activity-footer").boundingBox();
         assert.ok(footer && footer.y >= 0 && footer.y + footer.height <= 280, "the footer fits inside a short viewport");
         const body = panel.locator(".agent-activity-body");
@@ -1111,7 +1141,12 @@ async function capture(
         await runs.route("**/api/state", async (route) => {
             const response = await route.fetch();
             const json = await response.json() as { review: Parameters<typeof demoCompletedRun>[0] & { agentReviews?: unknown[]; threads: unknown[] } };
-            const demo = demoCompletedRun(json.review);
+            const currentRevision = json.review.revisions.find((revision) => revision.revisionId === json.review.currentRevisionId);
+            if (!currentRevision) throw new Error("Cannot find the current revision for the changed-code Agent reviews screenshot.");
+            const previousRevision = json.review.revisions.find((revision) => revision.revisionId !== json.review.currentRevisionId)
+                ?? { ...currentRevision, revisionId: "r0" };
+            if (!json.review.revisions.some((revision) => revision.revisionId === previousRevision.revisionId)) json.review.revisions.push(previousRevision);
+            const demo = demoCompletedRun(json.review, previousRevision.revisionId);
             json.review.agentReviews = [demo.run];
             json.review.threads = [...json.review.threads, ...demo.threads];
             await route.fulfill({ response, json });
@@ -1121,14 +1156,55 @@ async function capture(
         await runs.locator("#side .nav-item").first().waitFor();
         await nav(runs, "agent-comments");
         await runs.locator('.ar-run[data-run="demo-complete"] .ar-dense-models').filter({ hasText: "14 proposals → 9 distinct → 6 kept" }).waitFor();
+        assert.equal(await runs.locator('.ar-run-state[data-state="fixing"]').innerText(), "Fixes in progress");
+        assert.equal(await runs.locator(".ar-dense-head [data-criticality], .ar-issue [data-criticality]").count(), 0);
+        assert.match(await runs.locator(".ar-run-changed").innerText(), /Code changed since review/);
+        assert.equal(await runs.locator('.ar-run-state[data-state="outdated"]').count(), 0);
         assert.match(await runs.locator(".ar-dense-head").innerText(), /Simplification: Estimated [\d.]+% fewer added lines/);
         await runs.locator('.ar-issue[data-value="demo-finding-timeout"]').click();
         await runs.locator('.ar-detail[data-thread-id="demo-finding-timeout"] .ar-disposition').filter({ hasText: "Fixed" }).waitFor();
+        const audit = runs.locator('.ar-detail[data-thread-id="demo-finding-timeout"] .ar-audit');
+        assert.equal(await audit.locator('[data-criticality="high"]').isVisible(), false);
+        await audit.locator(":scope > summary").click();
+        assert.equal(await audit.locator('[data-criticality="high"]').isVisible(), true);
+        await audit.locator(":scope > summary").click();
         await runs.mouse.move(0, 0);
         await fitHeight(runs, 2600);
         await runs.evaluate(() => document.querySelector("#main")?.scrollTo(0, 0));
         await runs.waitForTimeout(150);
         await shot("agent-reviews", undefined, runs);
+        const table = runs.locator(".ar-dense-models table");
+        assert.deepEqual(await table.locator("thead th").allTextContents(), ["Model", "Useful", "Simplifications", "Time", "AI credits"]);
+        for (const width of [WIDTH, 900, 600, 390]) {
+            await runs.setViewportSize({ width, height: 900 });
+            for (const heading of await table.locator("thead th").all()) {
+                assert.ok(await heading.isVisible(), `width ${width}: every model-comparison column stays visible`);
+            }
+            const rows = await table.locator("tr").evaluateAll(elements => elements.map(row => {
+                const cells = [...row.querySelectorAll("th, td")];
+                return {
+                    columns: cells.reduce((sum, cell) => sum + Number(cell.getAttribute("colspan") ?? 1), 0),
+                    metrics: cells.slice(-2).map(cell => cell.getBoundingClientRect().left),
+                };
+            }));
+            const header = rows[0];
+            assert.ok(header);
+            for (const row of rows) {
+                assert.equal(row.columns, 5, `width ${width}: reviewer, coordination and Total rows span five columns`);
+                row.metrics.forEach((left, index) => {
+                    assert.ok(Math.abs(left - header.metrics[index]!) < 1, `width ${width}: time and credits align with their headings`);
+                });
+            }
+            const layout = await runs.evaluate(() => ({
+                width: window.innerWidth,
+                scrollWidth: document.documentElement.scrollWidth,
+                overflow: [...document.querySelectorAll("#top button, #top .pill, .ar-run-toolbar > *, .ar-dense-head, .ar-table-scroll, .ar-detail")]
+                    .map(element => ({ element: element.className, right: element.getBoundingClientRect().right }))
+                    .filter(element => element.right > window.innerWidth),
+            }));
+            assert.ok(layout.scrollWidth <= layout.width,
+                `width ${width}: Agent reviews stays within the page: ${JSON.stringify(layout)}`);
+        }
         await runs.unrouteAll({ behavior: "wait" });
         await runs.close();
     }

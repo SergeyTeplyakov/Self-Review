@@ -127,8 +127,9 @@
           <div class="policy-control">
             <label for="policy">After-review policy <span>(simulation)</span></label>
             <select id="policy" disabled>
-              <option value="ask">Ask me before fixing</option>
-              <option value="fix">Discuss and fix clear findings</option>
+              <option value="ask">None — approve fixes manually</option>
+              <option value="fix">Apply all eligible findings</option>
+              <option value="required">Apply Required and Critical findings only</option>
               <option value="read-only">Read-only review</option>
             </select>
           </div>

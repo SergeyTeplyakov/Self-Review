@@ -1,9 +1,18 @@
 // View model for the Agent reviews page: one selected run summarized as a header, a per-model table, findings grouped
 // by merge priority, simplifications and a review log. Rendering reads these fields and decides none of them.
 import type { AgentReviewRun, Criticality, LineEstimate, Review, ReviewMessage, ReviewThread } from "../../types/review.js";
-import type { AgentReviewsView, ModelProposal } from "./agent-reviews-view.mjs";
-import { agentReviewsView, FINDING_SEVERITIES, isActiveAgentRun } from "./agent-reviews-view.mjs";
-import { CRITICALITY_LEVELS, lineSavings } from "./contracts.mjs";
+import type { FindingTriage, TriageMode } from "../../types/contracts.js";
+import type { AgentFinding, AgentReviewsView, ModelProposal } from "./agent-reviews-view.mjs";
+import { agentReviewsView, FINDING_SEVERITIES, findingApproval, findingResolution, isActiveAgentRun } from "./agent-reviews-view.mjs";
+import type { FindingApproval } from "./agent-reviews-view.mjs";
+import { CRITICALITY_LEVELS, lineSavings, discussesFindings } from "./contracts.mjs";
+
+export const FIX_POLICY_LABELS: Record<TriageMode, string> = {
+    auto: "Apply all eligible findings",
+    required: "Apply Required and Critical findings only",
+    ask: "None — discuss findings, approve fixes manually",
+    off: "Read-only review; no triage or fixes",
+};
 
 export const CRITICALITY_LABELS: Record<Criticality, string> = { critical: "Critical", high: "High", medium: "Medium", low: "Low" };
 // Unrated findings sort after every rated level.
@@ -25,7 +34,6 @@ export interface RunFinding {
     body: string;
     category: string;
     severity: string;
-    severityLabel: string;
     criticality: Criticality | null;
     criticalityNote: string;
     file: string;
@@ -37,7 +45,7 @@ export interface RunFinding {
     disposition: string;
     dispositionNote: string;
     open: boolean;
-    fix: ReviewMessage | null;
+    resolution: ReviewMessage | null;
     contributors: string[];
     rating: "useful" | "not-useful" | "unrated";
     assessmentLabel: string;
@@ -48,7 +56,43 @@ export interface RunFinding {
     confidenceNote: string;
     /** Lines a simplification would save; null for other findings and for runs that did not estimate lines. */
     estimate: { label: string; detail: string } | null;
+    /** Whether Approve is available now, and why not when it is not. The only place that decides it. */
+    approval: FindingApproval;
     thread: ReviewThread;
+}
+
+/** What to do about the open findings of a finished run, and why they are still open. */
+export interface NextStep {
+    kind: "ready" | "blocked";
+    /** Threads the bulk Apply approves: approvable, and not rated not useful by consensus or by you. */
+    ready: string[];
+    /** Ready findings requiring a current-code recheck before applying. */
+    recheck: string[];
+    /** Open findings no one has approved or fixed yet. */
+    open: number;
+    reason: string;
+}
+
+type DecisionsSummary =
+    | { kind: "failed" | "pending"; message: string }
+    | { kind: "completed"; message: string; title: string };
+
+function decisionsOf(run: AgentReviewRun, findings: AgentFinding[]): DecisionsSummary | null {
+    if (!run.triage) return null;
+    const decider = run.transport === "sessions" ? "The consensus sub-session" : "The child session";
+    if (run.triage.state === "failed") {
+        return { kind: "failed", message: `${decider} could not decide what to fix${run.triage.error ? `: ${run.triage.error}` : "."}` };
+    }
+    if (run.triage.state !== "completed") return { kind: "pending", message: `${decider} is deciding what to fix.` };
+    const count = (decision: FindingTriage["decision"]) => findings.filter((thread) => thread.agentReview.triage?.decision === decision).length;
+    const ask = count("ask");
+    const parts = [`${count("fix")} to fix`, `${count("skip")} skipped`, `${ask} need${ask === 1 ? "s" : ""} your input`];
+    const undecided = findings.filter((thread) => !thread.agentReview.triage).length;
+    if (undecided) parts.push(`${undecided} undecided`);
+    return {
+        kind: "completed", message: `Decisions: ${parts.join(" · ")}`,
+        title: `${decider} decided whether to fix, skip, or ask you about each published finding. Your usefulness votes are recorded separately.`,
+    };
 }
 
 const ASSESSMENTS: Record<string, string> = { confirmed: "Confirmed", "pre-existing": "Pre-existing", rejected: "Rejected", unverified: "Unverified" };
@@ -75,13 +119,15 @@ function estimateView(estimate: LineEstimate | undefined): NonNullable<RunFindin
         detail: `Replaces ${replaced} added lines with an estimated ${estimate.replacementLines}: the most conservative reviewer estimate. Not a measured saving.` };
 }
 
-function findingView(thread: ReviewThread, estimatesLines: boolean): RunFinding {
+function findingView(thread: ReviewThread, estimatesLines: boolean, currentRevisionId: string | null, outstanding: boolean): RunFinding {
     const finding = thread.agentReview!;
     const body = thread.messages[0]?.body ?? "";
     const first = body.trim().split(/\r?\n|(?<=[.!?])\s+/, 1)[0] || "Finding description not recorded";
     const anchor = thread.anchor;
     const lines = anchor?.selectedLines?.length ? anchor.selectedLines : anchor?.hunkText?.split("\n") ?? [];
-    const fix = [...thread.messages].reverse().find((m) => m.author === "agent" && m.outcome === "changed") ?? null;
+    const resolution = findingResolution(thread);
+    const resolutionLabel = resolution?.outcome === "changed" ? "Fixed"
+        : resolution?.outcome === "already-fixed" ? "Already fixed" : "No longer applies";
     const contributors = [...new Set(finding.contributions?.length ? finding.contributions.map((c) => c.model) : [finding.model])].filter(Boolean);
     return {
         id: thread.threadId,
@@ -89,7 +135,6 @@ function findingView(thread: ReviewThread, estimatesLines: boolean): RunFinding 
         body,
         category: finding.category === "bug" ? "Bug" : finding.category === "simplification" ? "Simplification" : finding.category === "suggestion" ? "Suggestion" : "Issue",
         severity: Object.hasOwn(FINDING_SEVERITIES, finding.severity) ? finding.severity : "unknown",
-        severityLabel: FINDING_SEVERITIES[finding.severity] ?? "Severity not recorded",
         criticality: finding.criticality ?? null,
         criticalityNote: finding.criticality ? "Consequence if left unfixed. Median reviewer rating; see individual votes under Evidence & attribution."
             : finding.votes?.some((v) => v.criticality === null) ? "Insufficient evidence to rate the consequence. See the reviewers' reasons under Evidence & attribution."
@@ -100,19 +145,64 @@ function findingView(thread: ReviewThread, estimatesLines: boolean): RunFinding 
         codeLabel: anchor?.selectedLines?.length ? "Selected code at review time" : "Saved diff at review time",
         codeTruncated: lines.length > 24,
         revision: finding.revisionId,
-        disposition: thread.status === "active" ? (fix ? "Fixed · open" : "Open") : fix ? "Fixed"
+        disposition: resolution ? resolutionLabel : thread.status === "active" ? (outstanding ? "Open" : "Discussion only")
             : thread.status === "wontfix" ? "Won't fix" : thread.status === "resolved" ? "Resolved" : "Closed",
-        dispositionNote: fix ? `An agent reported changing the code${thread.status === "active" ? "; the thread is still open" : ""}. Its notes and verification are under Fix; the canvas does not verify the change.`
+        dispositionNote: resolution ? "An agent reported this finding addressed. Its notes and evidence are under Outcome; the canvas does not independently verify them."
             : thread.status === "active" ? "No code change has been reported." : "Closed without a reported code change.",
-        open: thread.status === "active",
-        fix,
+        open: outstanding,
+        resolution,
         contributors,
         rating: finding.usefulness ?? (finding.triage?.decision === "fix" ? "useful" : finding.triage?.decision === "skip" ? "not-useful" : "unrated"),
         assessmentLabel: ASSESSMENTS[finding.assessment] ?? "Assessment not recorded",
         ...confidenceOf(finding),
         estimate: estimatesLines && finding.category === "simplification" ? estimateView(finding.lineEstimate) : null,
+        approval: findingApproval(thread, currentRevisionId),
         thread,
     };
+}
+
+// Why the open findings were not applied, in the order a person would look: the review's mode, then what consensus did.
+function whyNotApplied(run: AgentReviewRun, pending: RunFinding[]): string {
+    if (!discussesFindings(run.triageMode)) return "This review was read-only, so no one decided what to fix.";
+    const triage = run.triage;
+    if (triage?.state === "failed") return `The consensus session could not decide what to fix${triage.error ? `: ${triage.error}` : "."}`;
+    if (!triage || triage.state !== "completed") return triage ? "The consensus session is still deciding what to fix." : "The consensus session recorded no decisions.";
+    if (run.triageMode === "ask") return "Your setting asks you before fixing, so nothing was applied automatically.";
+    if (run.triageMode === "required") return "This run automatically approves only recommended Required and Critical fixes. Other eligible findings can be approved manually.";
+    const count = (decision: string) => pending.filter((f) => f.thread.agentReview?.triage?.decision === decision).length;
+    const parts = [[count("skip"), "skipped"], [count("ask"), "need your input"], [count("fix"), "marked to fix but not approved"],
+        [pending.filter((f) => !f.thread.agentReview?.triage).length, "got no decision"]]
+        .flatMap(([n, label]) => n ? [`${n} ${label}`] : []);
+    return `Consensus decided not to apply these automatically: ${parts.join(", ")}.`;
+}
+
+function nextStepOf(run: AgentReviewRun, findings: RunFinding[]): NextStep | null {
+    const pending = findings.filter((f) => f.open && f.approval.state !== "approved");
+    if (!pending.length) return null;
+    const eligible = pending.filter((f) => (f.approval.state === "ready" || f.approval.state === "revalidate") && f.rating !== "not-useful");
+    const ready = eligible.map((f) => f.id);
+    const recheck = eligible.filter((f) => f.approval.state === "revalidate").map((f) => f.id);
+    if (ready.length) return { kind: "ready", ready, recheck, open: pending.length, reason: whyNotApplied(run, pending) };
+    return { kind: "blocked", ready: [], recheck: [], open: pending.length,
+        reason: `${whyNotApplied(run, pending)} Nothing here can be applied in bulk; open a finding to approve or discuss it.` };
+}
+
+function statusOf(run: AgentReviewRun, findings: AgentFinding[], outstanding: ReadonlySet<string>): { state: string; label: string } {
+    if (run.state === "stopping") return { state: "stopping", label: "Stopping…" };
+    if (run.state === "sending" || run.state === "queued" || run.state === "running") return { state: run.state, label: "Running" };
+    if (run.state === "completed") {
+        const pending = findings.filter((thread) => outstanding.has(thread.threadId));
+        const deliveries = pending.flatMap((thread) => thread.messages.filter((m) => m.author === "user").map((m) => m.delivery?.state));
+        if (deliveries.includes("processing")) return { state: "fixing", label: "Fixes in progress" };
+        if (deliveries.includes("queued") || deliveries.includes("saving")) return { state: "fixes-queued", label: "Fixes queued" };
+        if (run.triage?.state === "requested" || run.triage?.state === "discussing") return { state: "triaging", label: "Deciding fixes" };
+        if (pending.length || run.triage?.state === "failed") return { state: "needs-attention", label: "Needs attention" };
+        return { state: run.state, label: "Completed" };
+    }
+    if (run.state === "partial") return { state: run.state, label: "Incomplete" };
+    if (run.state === "failed") return { state: run.state, label: "Failed" };
+    if (run.state === "stopped") return { state: run.state, label: "Stopped" };
+    return { state: run.state, label: "Closed" };
 }
 
 const workingMs = (durations: number[] | undefined) =>
@@ -129,12 +219,6 @@ function sessionFigures(run: AgentReviewRun, id: string | undefined) {
         credits: record && record.status !== "unavailable" ? record.totalNanoAiu ?? null : null,
         partial: record?.status === "partial",
     };
-}
-
-// "gpt-6.2-sol" reads as "sol"; a collision falls back to the full name. Full names stay in titles.
-function shortModels(models: string[]): Record<string, string> {
-    const short = models.map((m) => m.replace(/^gpt-[\d.]+-/, ""));
-    return Object.fromEntries(models.map((m, i) => [m, short.filter((s) => s === short[i]).length > 1 ? m : short[i]]));
 }
 
 const elapsed = (start: string | undefined, end: string | undefined) => {
@@ -195,12 +279,12 @@ export function agentRunView(review: Review, state: AgentRunState, hasDraftReply
 function runDetail(review: Review, all: AgentReviewsView, selectedRun: AgentReviewsView["runs"][number], state: AgentRunState) {
     const run = selectedRun.run;
     const unified = run.unifiedSimplification === true;
-    const findings = selectedRun.findings.map((thread) => findingView(thread, unified && run.focus !== "review")).sort((a, b) =>
+    const findings = selectedRun.findings.map((thread) => findingView(thread, unified && run.focus !== "review", review.currentRevisionId, all.outstanding.has(thread.threadId))).sort((a, b) =>
         Number(b.open) - Number(a.open)
         || (Object.keys(FINDING_SEVERITIES).indexOf(a.severity) + 1 || 99) - (Object.keys(FINDING_SEVERITIES).indexOf(b.severity) + 1 || 99)
         || criticalityRank(a.criticality) - criticalityRank(b.criticality)
         || a.file.localeCompare(b.file));
-    const filtered = findings.filter((f) => (state.filter === "all" || (state.filter === "open" ? f.open : f.fix !== null))
+    const filtered = findings.filter((f) => (state.filter === "all" || (state.filter === "open" ? f.open : f.resolution !== null))
         && (!state.model || f.contributors.includes(state.model)));
     const selected = filtered.find((f) => f.id === state.selected) ?? null;
     const complete = run.state === "completed";
@@ -214,11 +298,10 @@ function runDetail(review: Review, all: AgentReviewsView, selectedRun: AgentRevi
     const useful = ratings.filter((r) => r.effective === "useful").length;
     const rated = ratings.filter((r) => r.effective !== undefined).length;
     const humanRated = ratings.filter((r) => r.human !== undefined).length;
-    const reported = findings.filter((f) => f.fix !== null).length;
-    const reportWithChecks = findings.filter((f) => f.fix?.verification?.trim()).length;
+    const reported = findings.filter((f) => f.resolution !== null).length;
+    const reportWithChecks = findings.filter((f) => f.resolution?.verification?.trim()).length;
     const open = findings.filter((f) => f.open).length;
     const active = isActiveAgentRun(run);
-    const names = shortModels(run.models);
     const models = run.models.map((model, index) => {
         const result = run.results.find((r) => r.model === model);
         const contributed = findings.filter((f) => f.contributors.includes(model));
@@ -235,10 +318,10 @@ function runDetail(review: Review, all: AgentReviewsView, selectedRun: AgentRevi
         const useful = contributed.filter((f) => f.rating === "useful").length;
         const notUseful = contributed.filter((f) => f.rating === "not-useful").length;
         return {
-            model, index, short: names[model] ?? model, proposals, published: contributed.length,
+            model, index, proposals, published: contributed.length,
             sole: contributed.filter((f) => f.contributors.length === 1).length,
             shared: contributed.filter((f) => f.contributors.length > 1).length,
-            reported: contributed.filter((f) => f.fix).length,
+            reported: contributed.filter((f) => f.resolution).length,
             useful, notUseful, unrated: contributed.length - useful - notUseful,
             rejected: proposals === null || !decided ? null : Math.max(0, proposals - contributed.length),
             opportunities, ms, reviewMs: working !== null ? session.reviewMs : null, laterMs: working !== null ? session.laterMs : null,
@@ -264,10 +347,6 @@ function runDetail(review: Review, all: AgentReviewsView, selectedRun: AgentRevi
     });
     const severityGroups = severityCounts.map(({ severity, label }) => ({ severity, label, entries: filtered.filter((f) => f.severity === severity) }))
         .filter((g) => g.entries.length);
-    const criticalityCounts = [...CRITICALITY_LEVELS, null].flatMap((level) => {
-        const count = findings.filter((f) => f.criticality === level).length;
-        return count ? [{ level, label: level ? CRITICALITY_LABELS[level] : "Not rated", count }] : [];
-    });
     // Newer runs publish simplifications as findings; older runs kept them as separately voted Ponytail groups.
     const simplificationFindings = findings.filter((f) => f.estimate !== null);
     const opportunityCount = unified ? simplificationFindings.length : selectedRun.simplifications.filter((s) => s.threadId !== null).length;
@@ -282,13 +361,19 @@ function runDetail(review: Review, all: AgentReviewsView, selectedRun: AgentRevi
         .map((b) => ({ model: r.model, title: b.proposal, body: b.benefit, location: "", evidence: b.evidence ?? null })));
     return {
         run, complete, active, decided, stopping: run.state === "stopping", selectedRun, findings, filtered, selected,
-        severityGroups, severityCounts, criticalityCounts, coordination, proposalTotal, groupTotal,
-        // Open counts let an older run with unresolved findings stand out in the run picker.
+        severityGroups, severityCounts, coordination, proposalTotal, groupTotal,
         // The client accepts legacy runs recorded without a start time.
-        runs: all.runs.map(({ run: r, openCount }) => ({ id: r.runId,
-            label: [r.revisionId, r.state, r.createdAt ? r.createdAt.slice(0, 16).replace("T", " ") : "", openCount ? `${openCount} open` : ""]
+        runs: all.runs.map(({ run: r, countLabel, codeChanged, findings: own }) => ({ id: r.runId,
+            label: [r.revisionId, statusOf(r, own, all.outstanding).label, codeChanged ? "code changed" : "", r.createdAt ? r.createdAt.slice(0, 16).replace("T", " ") : "", countLabel]
                 .filter(Boolean).join(" · ") })),
         open, reported, reportWithChecks,
+        decisions: decisionsOf(run, selectedRun.findings),
+        status: statusOf(run, selectedRun.findings, all.outstanding),
+        revisionNote: selectedRun.codeChanged
+            ? `This review covers ${run.revisionId}; current code is ${review.currentRevisionId}. Existing approvals are preserved. Each finding is checked against relevant current code before editing; a full rerun is optional.`
+            : null,
+        currentRevisionId: review.currentRevisionId,
+        nextStep: active ? null : nextStepOf(run, findings),
         resolved: findings.filter((f) => f.thread.status === "resolved").length,
         useful, rated, humanRated,
         ratingSource: `${humanRated} human rating${humanRated === 1 ? "" : "s"} · ${rated - humanRated} agent assessment${rated - humanRated === 1 ? "" : "s"} · ${findings.length - rated} unrated`,

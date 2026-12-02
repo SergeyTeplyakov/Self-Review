@@ -4,6 +4,11 @@ Self-Review keeps business logic and UX apart so either can change without the
 other. Every change belongs to one of four layers; name the layer before you
 edit.
 
+Before changing approval, completion, delivery, or review-session lifecycle
+behavior, read the corresponding [workflow](workflows/README.md). Those
+documents distinguish stored states from screen labels and name each
+transition's owner and guard.
+
 | Layer | What it is | Where |
 |---|---|---|
 | **Domain model** | Types that describe exactly what is stored: `review.json` with its revisions, threads, messages, lessons, and agentic review runs. | [`types/review.d.ts`](../extensions/self-review/types/review.d.ts) |
@@ -35,6 +40,10 @@ domain logic read the domain model. The browser never imports `src/lib/`.
 - Test a screen's behavior through its view model with domain-model fixtures.
   Keep HTML assertions for what only markup shows: escaping, attributes,
   accessibility.
+- When two surfaces name the same [domain concept](../GLOSSARY.md), read the
+  same domain value. If it needs formatting, share that formatter. Test the
+  visible labels together with a case where picking the wrong value matters:
+  a review run pinned to an older revision while the checkout advances.
 - Many screens still compute their view inside `app.ts`. When you change one,
   move the decisions you touch into its view model.
 

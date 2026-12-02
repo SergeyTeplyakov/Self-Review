@@ -138,7 +138,9 @@ limits even when no findings remain.
 
 For a request **only to review**, pass `triageMode: "off"` (also valid with
 `useDefaults: true`). For a full review-and-fix workflow use the configured
-policy: `"auto"` queues eligible fixes, `"ask"` requires human approval.
+policy: `"auto"` queues all eligible fixes; `"required"` queues only eligible
+Critical or Required fixes by final merge priority; `"ask"` discusses findings
+but leaves all fixes for human approval.
 On a child-discussion handoff, follow the run's pinned scope and instance.
 Create one coordinated child chat, register its actual ID with
 `record_review_triage`, then relay that child's decisions once. If a child is
@@ -264,11 +266,13 @@ the rest.
    refresh themselves, so use manual Refresh only if watching failed or the
    revision is stale. Retain the comment history and original anchors; do not
    silently attach an old comment to different code.
-8. Honor the user's resolution preference. When they delegate resolution (including
-   a standing personal instruction), resolve after replying and verifying that
-   the request is addressed. Leave unanswered, blocked, disputed, or
-   clarification-needed work active. Preserve history and reopening; never
-   resolve merely because an anchor is outdated.
+8. Include nonempty verification with a `changed` reply. A verified fix or
+   evidence-backed `already-fixed`/`no-longer-applies` finding outcome resolves
+   the active thread automatically when every user request has been answered;
+   no separate Resolve action is needed. Leave unanswered, blocked, disputed,
+   or clarification-needed work active. For other outcomes, honor the user's
+   resolution preference before changing status. Preserve history and reopening;
+   outdated alone is not addressed.
 
 ## Learn from review feedback
 

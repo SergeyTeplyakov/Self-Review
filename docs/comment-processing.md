@@ -4,6 +4,11 @@ This document separates the **current contract** from a **proposed future
 design**. It covers sent comments with **Concurrent comments** set to 2–4;
 serial delivery (1) is the default. Held drafts are not queued until sent.
 
+For finding approval, completion, reopening, and counts, read
+[Agentic findings](workflows/agentic-findings.md). For reviewer creation and
+shutdown, read [Agentic review runs](workflows/agentic-review.md). Those
+reviewer sessions are separate from the comment workers described here.
+
 ## Current contract
 
 The implementation is in [`parallel-comments.mts`](../extensions/self-review/src/lib/parallel-comments.mts),
@@ -33,12 +38,12 @@ stateDiagram-v2
   Queued --> Analyzing: admitted
   Analyzing --> Replied: terminal result
   Analyzing --> Ready: proposal
-  Ready --> Analyzing: diff changed
-  Ready --> Applying: edit admitted
+  Ready --> Analyzing: ordinary comment's diff changed
+  Ready --> Applying: edit admitted; approved finding rechecked here
   Applying --> Replied: terminal result
   Queued --> NoReply: dispatch or admitted run stops
   Analyzing --> NoReply: admitted run stops
-  Ready --> NoReply: stale anchor or branch, or run stops
+  Ready --> NoReply: stale ordinary comment, branch/HEAD change, or run stops
   Applying --> NoReply: admitted run stops
   Queued --> Failed: abandoned claim recovered
   Analyzing --> Failed: abandoned claim recovered
@@ -74,7 +79,7 @@ to analyze read-only and propose only explicitly requested edits; the provider
 does not independently determine whether an ordinary comment authorizes an
 edit or enforce the worker's filesystem permissions.
 [Proposal and answers](../extensions/self-review/test/parallel-comments.test.mts#L80);
-[read-only command](../extensions/self-review/test/parallel-comments.test.mts#L193).
+[read-only command](../extensions/self-review/test/parallel-comments.test.mts#L245).
 
 **R3 — Edits.** The coordinator is instructed to be the only writer. A take
 admits eligible queued analyses before choosing a ready proposal; an edit
@@ -86,19 +91,38 @@ Actual write isolation and every ordering edge case are not independently
 enforced or tested.
 
 **R4 — Staleness.** Before applying a proposal, the provider refreshes the
-review. An outdated anchor or changed branch or HEAD fails the attempt with a
-recheck/resend reason; otherwise a changed review revision causes fresh
-analysis before editing.
+review. A changed branch or HEAD fails the attempt with a recheck/resend reason.
+An outdated anchor also fails an ordinary comment, but an agent finding's
+exact recorded approval message can proceed to current-code analysis. Other
+messages in that thread do not inherit the approval. A changed review revision
+restarts an ordinary comment's worker, but not an approved finding's worker.
+The approved proposal enters the coordinator's single-writer slot with its
+analysis revision and instructions to inspect the original claim, current
+method/module, contracts, callers, and dependencies. The coordinator adapts a
+still-valid remedy or reports an evidence-backed `already-fixed` or
+`no-longer-applies` result without editing. Unrelated edits and line movement
+alone are not invalidation evidence. This semantic judgment belongs to the
+agent; the provider does not prove equivalence or automatically discard
+findings. Neither path requires another full agentic review.
 [Re-analysis after earlier and concurrent edits](../extensions/self-review/test/parallel-comments.test.mts#L165).
-The anchor, branch and HEAD rejection paths are **not directly tested** there.
+[Approved-finding rechecks and ordinary follow-up rejection](../extensions/self-review/test/parallel-comments.test.mts#L194).
+The branch and HEAD rejection paths are **not directly tested** there.
 
 **R5 — Verification.** A `changed` report is blocked unless the job is
 applying, the report includes nonempty verification, and refresh observes a
-different review revision. The provider checks for a reported verification
-step, not whether the step was actually run.
+different review revision from the edit's admission, not its earlier analysis.
+An unrelated change before admission cannot stand in for the coordinator's
+edit. Finding recheck outcomes require nonempty current-code evidence.
+A verified `changed`, `already-fixed`, or `no-longer-applies` reply resolves
+the active thread when no user request is still unanswered. A pending
+follow-up keeps it active; archived dispositions are preserved. Evidence and
+history remain available, and a new user reply or **Reactivate** reopens the
+thread. The provider checks for reported evidence, not whether the check was
+actually run.
 [Successful changed report](../extensions/self-review/test/parallel-comments.test.mts#L80).
-The missing-verification and unchanged-revision rejection paths are **not
-directly tested** in the parallel-comment tests.
+The unchanged-revision rejection after an approved finding is re-admitted is
+covered by the approved-finding test above. The missing-verification rejection
+for `changed` is **not directly tested** in the parallel-comment tests.
 
 **R6 — One reply per attempt.** A terminal report replies to its specific
 comment and removes the active job; a duplicate result for that job is
