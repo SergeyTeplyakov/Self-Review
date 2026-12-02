@@ -2072,6 +2072,7 @@ function agentRunTagsHtml(f: RunFinding): string {
     const confidence = f.confidence === "unknown" ? f.assessmentLabel
         : `${f.confidence[0]!.toUpperCase()}${f.confidence.slice(1)} confidence${f.voters ? ` · ${f.agree}/${f.voters} agree` : ""}`;
     return tag(f.category, `Category: ${f.category}`)
+        + (f.criticality ? tag(`Criticality: ${CRITICALITY_LABELS[f.criticality]}`, f.criticalityNote, ` data-criticality="${esc(f.criticality)}"`) : "")
         + (f.estimate ? tag(f.estimate.label, f.estimate.detail, ` data-estimate`) : "")
         + (f.approval.state === "outdated" ? tag("Refresh required", f.approval.reason) : "")
         + (f.approval.state === "revalidate" ? tag(`Recheck · ${f.revision}`, f.approval.reason, ` data-outdated`) : "")
@@ -2112,6 +2113,11 @@ function agentRunHeadHtml(d: AgentRunDetail): string {
         + `<span class="ar-pill" title="${esc(countTitle)}">${esc(countLabel)}</span>`
         + (categoryLabel ? `<span>${esc(categoryLabel)}</span>` : "")
         + d.severityCounts.map((s) => `<span class="ar-sevcount" data-severity="${esc(s.severity)}" title="Findings with this merge priority after consensus">${s.count} ${esc(s.label)}</span>`).join("")
+        + (d.criticalityCounts.length
+            ? `<span class="ar-critcounts" title="Consequence if left unfixed: the median reviewer rating. Separate from merge priority and confidence.">Criticality: `
+                + d.criticalityCounts.map((c) => `<span data-criticality="${esc(c.level ?? "unrated")}">${c.count} ${esc(c.level ? CRITICALITY_LABELS[c.level] : "not rated")}</span>`).join(" · ")
+                + `</span>`
+            : "")
         + (d.hasSimplification ? `<span title="${esc(d.reduction.detail)}">Simplification: ${esc(d.reduction.label)}</span>` : "")
         + `<span title="${esc(cost.detail)}">${esc(cost.label)}${cost.amount === null ? "" : `: ${esc(formatCredits(cost.amount))}`}</span>`
         + (durationMs === null ? "" : `<span title="Wall-clock time from the request until the run finished">Duration: ${esc(formatDuration(durationMs))}</span>`)
@@ -2188,8 +2194,7 @@ function agentFindingDetailHtml(d: AgentRunDetail, f: RunFinding): string {
             : `<p>No implementation or recheck outcome is recorded.${triage?.decision === "fix" ? " Marked for fixing, not yet reported addressed." : ""}</p>`)
         + `</section>`;
     const evidence = `<details class="ar-audit" data-history-key="${esc(`ar-evidence:${f.id}`)}"><summary>Evidence & attribution</summary>`
-        + `<p><span class="ar-tag" data-criticality="${esc(f.criticality ?? "unrated")}" title="${esc(f.criticalityNote)}">`
-            + `Criticality: ${esc(f.criticality ? CRITICALITY_LABELS[f.criticality] : "Not rated")}</span></p>`
+        + (f.criticality ? "" : `<p><span class="ar-tag" data-criticality="unrated" title="${esc(f.criticalityNote)}">Criticality: Not rated</span></p>`)
         + `<p>Originally proposed by ${f.contributors.length ? f.contributors.map((m) => agentRunChip(d, m)).join(" ") : "an unrecorded reviewer"}.</p>`
         + (finding.evidence ? `<dl>${EVIDENCE_LABELS.map(([key, label]) => `<dt>${label}</dt><dd>${typeof finding.evidence?.[key] === "string" ? md(finding.evidence[key]) : "Not recorded"}</dd>`).join("")}</dl>` : "")
         + (finding.votes ?? []).map((vote) => `<details><summary>${esc(vote.model)} · ${esc(VOTE_LABELS[vote.decision] ?? vote.decision)}`

@@ -283,6 +283,10 @@ function runDetail(review, all, selectedRun, state) {
     });
     const severityGroups = severityCounts.map(({ severity, label }) => ({ severity, label, entries: filtered.filter((f) => f.severity === severity) }))
         .filter((g) => g.entries.length);
+    const criticalityCounts = [...CRITICALITY_LEVELS, null].flatMap((level) => {
+        const count = findings.filter((f) => f.criticality === level).length;
+        return count ? [{ level, count }] : [];
+    });
     // Newer runs publish simplifications as findings; older runs kept them as separately voted Ponytail groups.
     const simplificationFindings = findings.filter((f) => f.estimate !== null);
     const opportunityCount = unified ? simplificationFindings.length : selectedRun.simplifications.filter((s) => s.threadId !== null).length;
@@ -297,7 +301,7 @@ function runDetail(review, all, selectedRun, state) {
         .map((b) => ({ model: r.model, title: b.proposal, body: b.benefit, location: "", evidence: b.evidence ?? null })));
     return {
         run, complete, active, decided, stopping: run.state === "stopping", selectedRun, findings, filtered, selected,
-        severityGroups, severityCounts, coordination, proposalTotal, groupTotal,
+        severityGroups, severityCounts, criticalityCounts, coordination, proposalTotal, groupTotal,
         // The client accepts legacy runs recorded without a start time.
         runs: all.runs.map(({ run: r, countLabel, codeChanged, findings: own }) => ({ id: r.runId,
             label: [r.revisionId, statusOf(r, own, all.outstanding).label, codeChanged ? "code changed" : "", r.createdAt ? r.createdAt.slice(0, 16).replace("T", " ") : "", countLabel]

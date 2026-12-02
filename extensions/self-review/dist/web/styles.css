@@ -288,6 +288,8 @@ button.agent-activity-close:hover { background: var(--mr-subtle); color: var(--m
 .ar-sevcount[data-severity="critical"], .ar-sev-group[data-severity="critical"] > h3 { border-color: var(--mr-red); }
 .ar-sevcount[data-severity="required"], .ar-sev-group[data-severity="required"] > h3 { border-color: var(--mr-yellow); }
 .ar-sevcount[data-severity="optional"], .ar-sev-group[data-severity="optional"] > h3 { border-color: var(--mr-accent); }
+.ar-critcounts [data-criticality="critical"], .ar-critcounts [data-criticality="high"] { color: var(--mr-red); font-weight: 600; }
+.ar-critcounts [data-criticality="medium"] { color: var(--mr-yellow); }
 .ar-dense-models .ar-table-scroll { border: 1px solid var(--mr-border); border-radius: 6px; }
 .ar-dense-models table { border-collapse: collapse; width: 100%; font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .ar-dense-models th, .ar-dense-models td { padding: 6px 10px; text-align: right; border-bottom: 1px solid var(--mr-border); vertical-align: middle; }

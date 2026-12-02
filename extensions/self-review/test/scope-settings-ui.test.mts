@@ -1801,8 +1801,9 @@ test("a completed run heads its summary with counts, severities, AI credits and 
     const findingsHtml = app.run("state.review.threads.map(threadHtml).join('')");
     const head = required(html.match(/<section class="ar-dense-head"[^>]*>(.*?)<\/section>/s)?.[1]);
     assert.match(head, /Needs attention.*1\/3 discussions.*Bugs: 2 · Simplifications: 1.*2 Required.*Total AI credits: 0\.875.*Duration: 2m 6s/s, "AI credits come before the duration, which goes last");
-    assert.doesNotMatch(head, /criticality/i, "the summary uses only merge priority");
-    assert.doesNotMatch(html, /data-criticality=/, "collapsed finding rows do not repeat the second priority scale");
+    assert.match(head, /class="ar-critcounts"[^>]*>Criticality: <span data-criticality="high">3 High<\/span><\/span>/, "the summary breaks findings down by criticality");
+    assert.equal(html.match(/<button type="button" class="ar-issue[^>]*>.*?<\/button>/gs)?.filter((row) => /data-criticality="high"[^>]*>Criticality: High</.test(row)).length, 3,
+        "each finding row shows its criticality");
     assert.doesNotMatch(html, /Quality:|Revision:/, "the Useful column and the run picker replace the quality and revision labels");
     const table = required(html.match(/<section class="ar-dense-models"[\s\S]*?<\/table>/)?.[0]);
     const headings = [...required(table.match(/<thead>(.*?)<\/thead>/s)?.[1]).matchAll(/<th[^>]*>(.*?)<\/th>/g)].map(match => match[1]);
@@ -1815,13 +1816,17 @@ test("a completed run heads its summary with counts, severities, AI credits and 
     assert.match(html, /<summary>Review setup · Bugs \+ simplifications<\/summary>/);
     assert.match(findingsHtml, /data-action="rate-finding" data-thread="required-fixed" data-usefulness="useful" aria-pressed="true"/);
     assert.match(findingsHtml, /data-action="rate-finding" data-thread="required-open" data-usefulness="not-useful" aria-pressed="true"/);
+    const auditOf = (html: string) => {
+        const start = html.indexOf('<details class="ar-audit"');
+        assert.ok(start > 0);
+        return html.slice(start, html.indexOf("</details>", start));
+    };
     app.run('agentRunState.selected = "required-fixed"');
-    const expanded = app.run<string>("agentCommentsView()");
-    const audit = expanded.indexOf('<details class="ar-audit"');
-    assert.ok(audit > 0);
-    assert.doesNotMatch(expanded.slice(0, audit), /data-criticality=/, "criticality is not repeated in the detail header");
-    assert.match(expanded.slice(audit), /<summary>Evidence & attribution<\/summary>.*data-criticality="high"[^>]*>Criticality: High/s,
-        "the stored consequence rating remains in expanded evidence");
+    assert.doesNotMatch(auditOf(app.run<string>("agentCommentsView()")), /data-criticality=/, "a rated finding's criticality is on its row, not repeated in evidence");
+    app.run('delete state.review.threads.find((t) => t.threadId === "required-fixed").agentReview.criticality');
+    const unrated = app.run<string>("agentCommentsView()");
+    assert.match(unrated, /Criticality: <span data-criticality="high">2 High<\/span> · <span data-criticality="unrated">1 not rated<\/span>/);
+    assert.match(auditOf(unrated), /data-criticality="unrated"[^>]*>Criticality: Not rated/, "an unrated finding explains the missing rating in evidence");
 });
 
 test("the review log summarizes decisions, explains dropped issues with every vote, and folds the review setup", async () => {
