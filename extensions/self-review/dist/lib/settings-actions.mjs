@@ -1,11 +1,11 @@
-import { isRecord, REVIEW_FOCUSES, SUGGESTED_REVIEWERS } from "../web/contracts.mjs";
+import { isRecord, REVIEW_FOCUSES, SUGGESTED_REVIEWERS, TRIAGE_MODES } from "../web/contracts.mjs";
 export const agentReviewSettingsSchema = {
     type: "object",
     properties: {
         models: { type: "array", minItems: 2, maxItems: 4, uniqueItems: true, items: { type: "string", minLength: 1, maxLength: 120 } },
         focus: { type: "string", enum: REVIEW_FOCUSES },
         intent: { type: "string", maxLength: 4000 },
-        triageMode: { type: "string", enum: ["auto", "ask", "off"], description: "After a review: automatically approve eligible child-recommended fixes, require human approval, or skip child discussion entirely." },
+        triageMode: { type: "string", enum: [...TRIAGE_MODES], description: "auto: approve all eligible recommended fixes; required: only final Critical or Required merge priorities; ask: discuss but approve none automatically; off: no triage or fixes." },
         transport: { type: "string", enum: ["sessions", "background"], description: "sessions (default): a root sub-session runs one reviewer sub-session per model and a consensus sub-session. background: this conversation's background agents." },
         keepSessions: { type: "boolean", description: "Keep finished review sub-sessions for inspection (default true)." },
         skipDialog: { type: "boolean", description: "An explicit Run click uses these defaults without reopening configuration. Does not auto-start reviews." },

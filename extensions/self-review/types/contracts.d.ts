@@ -3,7 +3,7 @@ export type DeliveryMode = "immediate" | "batch" | "ask";
 export type DeliveryChoice = Exclude<DeliveryMode, "ask"> | null;
 export type ReviewScope = "all" | "pending";
 export type ReviewFocus = "review" | "simplify" | "both";
-export type TriageMode = "auto" | "ask" | "off";
+export type TriageMode = "auto" | "required" | "ask" | "off";
 // sessions: a root sub-session runs one reviewer sub-session per model and a consensus sub-session.
 // background: the owning conversation's background agents, or its own turns when the host has none.
 export type ReviewTransport = "sessions" | "background";

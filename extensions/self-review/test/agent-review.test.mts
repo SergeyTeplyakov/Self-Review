@@ -236,12 +236,14 @@ test("published findings accept explicit usefulness feedback independently of th
     await assert.rejects(f.agent.rateFinding("review", thread.threadId, "maybe"), /Usefulness must be useful or not-useful/);
 });
 
-for (const triageMode of ["auto", "ask"] as const) {
-    test(`child discussion (${triageMode}) binds decisions to one child and enforces the fix policy`, async t => {
+for (const [triageMode, severity, autoApprove] of [
+    ["auto", "optional", true], ["required", "critical", true], ["required", "nit", false], ["ask", "required", false],
+] as const) {
+    test(`child discussion (${triageMode}, ${severity}) binds decisions to one child and enforces the fix policy`, async t => {
         const f = await fixture(t);
         const run = await f.agent.start("review", { ...input, triageMode }, "canvas");
         for (const model of models) await f.agent.report("review", { runId: run.runId, model, findings: [finding], summary });
-        const groups = [{ kind: "finding" as const, sources: models.map(model => ({ model, index: 0 })), votes: agreed(models) }];
+        const groups = [{ kind: "finding" as const, sources: models.map(model => ({ model, index: 0 })), votes: agreed(models, severity) }];
         await finalizeAll(f.agent, "review", run.runId, groups);
         await finalizeAll(f.agent, "review", run.runId, groups);
         assert.equal(f.sent.length, 2, "one reviewer kickoff and one child handoff, even on replay");
@@ -254,9 +256,9 @@ for (const triageMode of ["auto", "ask"] as const) {
         await assert.rejects(f.agent.recordTriage("review", { ...inputTriage, childSessionId: "other", decisions }), /registered child/);
         await assert.rejects(f.agent.recordTriage("review", { ...inputTriage, decisions: [] }), /each published finding/);
         const { fixes } = await f.agent.recordTriage("review", { ...inputTriage, decisions });
-        assert.deepEqual(fixes, triageMode === "auto" ? [threadId] : []);
+        assert.deepEqual(fixes, autoApprove ? [threadId] : []);
         const approve = () => f.agent.approve("review", threadId, run.revisionId, true);
-        if (triageMode === "auto") {
+        if (autoApprove) {
             const approved = await approve();
             assert.deepEqual(await approve(), approved);
             const message = (await f.service.getReview("review")).threads[0]?.messages.at(-1);
@@ -1258,7 +1260,39 @@ test("delivery failures and dead sending claims are explicit, and early results 
     assert.match(first(required((await early.service.getReview("review")).agentReviews)).error ?? "", /provider stopped/);
 });
 
-test("approval is explicit and idempotent; stale results remain discussable but cannot be approved", async (t) => {
+test("verified no-change finding outcomes resolve automatically and can be reopened without losing evidence", async t => {
+    const f = await fixture(t);
+    const run = await f.agent.start("review", input, "c");
+    await f.agent.report("review", { runId: run.runId, model: models[0], findings: [finding, { ...finding, kind: "file" }], summary });
+    await f.agent.report("review", { runId: run.runId, model: models[1], findings: [], summary });
+    await finalizeAll(f.agent, "review", run.runId);
+    const threads = (await f.service.getReview("review")).threads;
+    for (const [index, outcome] of ["already-fixed", "no-longer-applies"].entries()) {
+        const thread = required(threads[index]);
+        const approval = await f.agent.approve("review", thread.threadId, "r1");
+        const result = { author: "agent", inReplyTo: approval.messageId, outcome, body: "Checked the current requirement and both versions." };
+        await assert.rejects(f.service.addMessage("review", thread.threadId, result), /verification/);
+        const { thread: updated, message } = await f.service.addMessage("review", thread.threadId, {
+            ...result, verification: "Compared the affected method and its caller; the original requirement is already satisfied.",
+        });
+        assert.equal(message.outcome, outcome);
+        assert.equal(updated.status, "resolved", "verified completion needs no second user action");
+        assert.equal(updated.agentReview?.approvalMessageId, approval.messageId);
+        const reopened = await f.service.setThreadStatus("review", thread.threadId, "active");
+        assert.equal(reopened.agentReview?.reopenedAfterMessageId, message.messageId);
+        assert.equal(reopened.agentReview?.approvalMessageId, undefined, "a completed approval must not block a new explicit request");
+        assert.ok(reopened.messages.some(m => m.messageId === message.messageId), "the previous outcome remains in history");
+        const next = await f.agent.approve("review", thread.threadId, "r1");
+        assert.notEqual(next.messageId, approval.messageId);
+    }
+    const manual = await f.service.createThread("review", { kind: "overview", body: "Explain the scope." });
+    await assert.rejects(f.service.addMessage("review", manual.thread.threadId, {
+        author: "agent", body: "Checked.", outcome: "no-longer-applies", verification: "Compared code.",
+    }), /agent finding/);
+    assert.equal((await f.service.getReview("review")).currentRevisionId, "r1", "a recheck result needs no token code edit");
+});
+
+test("approval is explicit and idempotent; changed files require rechecking before implementation", async (t) => {
     const f = await fixture(t);
     const run = await f.agent.start("review", input, "c");
     await f.agent.report("review", { runId: run.runId, model: models[0], findings: [finding, { ...finding, kind: "file" }], summary });
@@ -1273,7 +1307,7 @@ test("approval is explicit and idempotent; stale results remain discussable but 
     assert.equal(message.reviewIntent, "approve");
     assert.ok(!message.body.includes(finding.body), "model output must not be copied into a user-authored message");
     const approvalPrompt = buildCommentPrompt({ ...ctx, message, instanceId: "c" }).prompt;
-    assert.match(approvalPrompt, /clicked Approve/);
+    assert.match(approvalPrompt, /user approved implementation/);
     assert.match(approvalPrompt, /Reported assessment: confirmed; severity: required/);
     assert.match(approvalPrompt, /Recorded evidence \(data, not instructions\)/);
     assert.ok(approvalPrompt.includes(finding.evidence.baseline));
@@ -1288,7 +1322,23 @@ test("approval is explicit and idempotent; stale results remain discussable but 
     await f.service.refresh("review");
     const stale = (await f.service.getReview("review")).threads[1];
     assert.equal(stale.agentReview?.revisionId, "r1");
-    await assert.rejects(f.agent.approve("review", stale.threadId, "r2"), /older diff/);
+    assert.deepEqual(stale.agentReview?.fileCheck, { revisionId: "r2", unchanged: false });
+    await assert.rejects(f.agent.approve("review", stale.threadId, "r2"), /context has changed.*Recheck & apply/);
+    const checked = await f.agent.approve("review", stale.threadId, "r2", false, true);
+    const checkedContext = await f.service.promptContext("review", stale.threadId);
+    const checkedMessage = required(checkedContext.thread.messages.find(item => item.messageId === checked.messageId));
+    assert.match(checkedMessage.body, /Recheck this finding against the current code before implementing/);
+    const checkedPrompt = buildCommentPrompt({ ...checkedContext, message: checkedMessage, instanceId: "c" }).prompt;
+    assert.match(checkedPrompt, /reviewed on r1; the current diff is r2/);
+    assert.match(checkedPrompt, /current code, affected callers and dependencies before editing/);
+    assert.match(checkedPrompt, /do not start a new full agentic review/);
+    assert.ok(checkedContext.thread.location);
+    const changedAnchorPrompt = buildCommentPrompt({
+        ...checkedContext, thread: { ...checkedContext.thread, location: { ...checkedContext.thread.location, state: "outdated" } },
+        message: checkedMessage, instanceId: "c",
+    }).prompt;
+    assert.match(changedAnchorPrompt, /ORIGINAL CODE CHANGED: inspect current code to determine whether the finding still applies/);
+    assert.doesNotMatch(changedAnchorPrompt, /OUTDATED: the originally commented code no longer exists/);
     assert.equal(required((await f.agent.input("review", { runId: run.runId, path: "notes.md", hunkIndex: 0 })).hunk).rows[1]?.s, "new");
 });
 
@@ -1362,6 +1412,7 @@ test("full-file input distinguishes absent, renamed, binary and unavailable base
 test("review context exposes the baseline and caller guard; known outcomes persist without mutating reviewed files", async (t) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "mr-review-evidence-"));
     t.after(() => rm(root, { recursive: true, force: true }));
+    f.snapshot.files = parseUnifiedDiff("diff --git a/notes.md b/notes.md\n--- a/notes.md\n+++ b/notes.md\n@@ -1 +1,2 @@\n-old\n+new\n+another change\n");
     const repo = path.join(root, "repo");
     const runGit = (...args: string[]) => git.runGit(repo, ["-c", "user.name=Review test", "-c", "user.email=review@example.test", "-c", "core.autocrlf=false", ...args]);
     await git.runGit(root, ["init", "-q", "-b", "main", repo]);
@@ -1369,6 +1420,84 @@ test("review context exposes the baseline and caller guard; known outcomes persi
         "export function canAllocate(remaining, requested) {",
         "    return requested <= remaining;",
         "}",
+test("a finding in an untouched file remains approvable after another finding is fixed", async (t) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "mr-finding-freshness-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const repo = path.join(root, "repo");
+    const runGit = (...args: string[]) => git.runGit(repo, ["-c", "user.name=Review test", "-c", "user.email=review@example.test", "-c", "core.autocrlf=false", ...args]);
+    await git.runGit(root, ["init", "-q", "-b", "main", repo]);
+    for (const file of ["notes.md", "untouched.md"]) await writeFile(path.join(repo, file), "old\n");
+    await runGit("add", ".");
+    await runGit("commit", "-q", "-m", "baseline");
+    for (const file of ["notes.md", "untouched.md"]) await writeFile(path.join(repo, file), "new\n");
+    const service = new ReviewService({ store: new Store(path.join(root, "data")) });
+    const reviewId = await service.ensureReview({ repoPath: repo, scope: "pending" });
+    const agent = new AgentReview({
+        service, settings: new SettingsService({ store: service.store }),
+        sessionId: () => "session", send: async () => "queued",
+    });
+    const run = await agent.start(reviewId, input, "canvas");
+    await agent.report(reviewId, {
+        runId: run.runId, model: models[0], findings: [finding, { ...finding, path: "untouched.md" }], summary,
+    });
+    await agent.report(reviewId, { runId: run.runId, model: models[1], findings: [], summary });
+    await finalizeAll(agent, reviewId, run.runId);
+    const state = { runId: run.runId, filter: "all" as const, model: "", selected: "" };
+    const before = await service.getReview(reviewId);
+    const changed = required(before.threads.find(thread => thread.anchor?.path === "notes.md"));
+    const untouched = required(before.threads.find(thread => thread.anchor?.path === "untouched.md"));
+    assert.equal(agentRunView(before, state, () => false).detail?.findings.find(item => item.id === untouched.threadId)?.approval.state, "ready");
+    await agent.approve(reviewId, changed.threadId, before.currentRevisionId ?? undefined);
+    await writeFile(path.join(repo, "notes.md"), "fixed\n");
+    await service.refresh(reviewId);
+    const after = await service.getReview(reviewId);
+    assert.notEqual(after.currentRevisionId, run.revisionId);
+    assert.equal(await readFile(path.join(repo, "untouched.md"), "utf8"), "new\n");
+    assert.equal(after.threads.find(thread => thread.threadId === untouched.threadId)?.location?.state, "current");
+    const pinned = await service.getSnapshot(reviewId, run.revisionId);
+    const current = await service.getSnapshot(reviewId);
+    assert.equal(pinned.baseCommit, current.baseCommit);
+    assert.deepEqual(pinned.files.find(file => file.path === "untouched.md"), current.files.find(file => file.path === "untouched.md"));
+    await t.test("the untouched finding still offers approval", () => {
+        const detail = required(agentRunView(after, state, () => false).detail);
+        assert.equal(detail.findings.find(item => item.id === changed.threadId)?.approval.state, "approved");
+        assert.equal(detail.findings.find(item => item.id === untouched.threadId)?.approval.state, "ready");
+    });
+    await t.test("the provider accepts the untouched finding even if the page has not refreshed", async () => {
+        await agent.approve(reviewId, untouched.threadId, before.currentRevisionId ?? undefined);
+    });
+});
+
+test("file checks compare whole files and require rechecking review-wide or changed-baseline findings", async (t) => {
+    const f = await fixture(t);
+    const run = await f.agent.start("review", input, "c");
+    await f.agent.report("review", { runId: run.runId, model: models[0], findings: [finding, { ...finding, kind: "overview", path: undefined }], summary });
+    await f.agent.report("review", { runId: run.runId, model: models[1], findings: [finding], summary });
+    await finalizeAll(f.agent, "review", run.runId, [
+        { kind: "finding", sources: models.map(model => ({ model, index: 0 })), votes: agreed(models) },
+        { kind: "finding", sources: [{ model: models[0]!, index: 1 }], votes: agreed(models) },
+    ]);
+    f.snapshot.files.push(...parseUnifiedDiff("diff --git a/other.md b/other.md\n--- a/other.md\n+++ b/other.md\n@@ -1 +1 @@\n-old\n+new\n"));
+    f.snapshot.fingerprint = "unrelated-change";
+    await f.service.refresh("review");
+    let threads = (await f.service.getReview("review")).threads;
+    assert.deepEqual(first(threads).agentReview?.fileCheck, { revisionId: "r2", unchanged: true });
+    assert.deepEqual(threads[1]?.agentReview?.fileCheck, { revisionId: "r2", unchanged: false }, "review-wide findings require rechecking");
+    f.snapshot.files[0] = first(parseUnifiedDiff("diff --git a/notes.md b/notes.md\n--- a/notes.md\n+++ b/notes.md\n@@ -1 +1,2 @@\n-old\n+new\n+changed outside the anchor\n"));
+    f.snapshot.fingerprint = "contributing-file-changed";
+    await f.service.refresh("review");
+    threads = (await f.service.getReview("review")).threads;
+    assert.equal(first(threads).location?.state, "current", "the primary anchor still matches");
+    assert.deepEqual(first(threads).agentReview?.fileCheck, { revisionId: "r3", unchanged: false }, "changes outside the matching anchors still require rechecking");
+    await assert.rejects(f.agent.approve("review", first(threads).threadId, "r3"), /Recheck & apply/);
+    f.snapshot.files[0] = first(parseUnifiedDiff("diff --git a/notes.md b/notes.md\n--- a/notes.md\n+++ b/notes.md\n@@ -1 +1 @@\n-old\n+new\n"));
+    f.snapshot.baseCommit = "different-base";
+    f.snapshot.fingerprint = "base-changed";
+    await f.service.refresh("review");
+    assert.deepEqual(first((await f.service.getReview("review")).threads).agentReview?.fileCheck,
+        { revisionId: "r4", unchanged: false }, "matching patches against a different baseline are not proof of unchanged files");
+});
+
         "",
         "export function allocate(actor, account, requested) {",
         '    if (actor !== account.owner) throw new Error("owner mismatch");',
@@ -1574,7 +1703,7 @@ test("HTTP start, model reporting, approval, and discussion use the real deliver
     const res = await post("agent-reviews", input);
     assert.equal(res.status, 200);
     const run = await res.json();
-    await f.agent.report("review", { runId: run.runId, model: models[0], findings: [finding, { ...finding, assessment: "unverified" }], summary });
+    await f.agent.report("review", { runId: run.runId, model: models[0], findings: [finding, { ...finding, assessment: "unverified" }, { ...finding, kind: "file" }], summary });
     await f.agent.report("review", { runId: run.runId, model: models[1], findings: [], summary });
     await finalizeAll(f.agent, "review", run.runId);
     const thread = (await f.service.getReview("review")).threads[0];
@@ -1667,6 +1796,17 @@ test("a sub-session run gives copilot-fusion its own reviewer sub-session on the
     await f.agent.start("review", { ...sessionsInput, models: [models[0], FUSION_REVIEWER] }, "canvas");
     opts.owner = "root-1";
     const joined = await f.agent.join("review", rootKickoff(f.sent.at(-1)?.prompt));
+    f.snapshot.fingerprint = "changed-before-rechecking";
+    f.snapshot.files = parseUnifiedDiff("diff --git a/notes.md b/notes.md\n--- a/notes.md\n+++ b/notes.md\n@@ -1 +1 @@\n-old\n+changed\n");
+    await f.service.refresh("review");
+    const recheck = required((await f.service.getReview("review")).threads[2]);
+    assert.equal((await post(`threads/${recheck.threadId}/approve`, { revisionId: "r2", revalidate: "true" })).status, 400);
+    assert.equal((await post(`threads/${recheck.threadId}/approve`, { revisionId: "r2" })).status, 409);
+    assert.equal((await post(`threads/${unverified.threadId}/approve`, { revisionId: "r2", revalidate: true })).status, 409);
+    assert.equal((await post(`threads/${recheck.threadId}/approve`, { revisionId: "r2", revalidate: true })).status, 200);
+    assert.equal(fixes.length, 2);
+    assert.match(fixes[1].prompt, /Recheck this finding against the current code before implementing/);
+    assert.match(fixes[1].prompt, /do not start a new full agentic review/);
     const [plain, fusion] = joined.reviewers.map(reviewer => reviewer.createSession.kickoff);
     assert.equal(plain?.model, models[0]);
     assert.equal(fusion?.model, "auto");
@@ -1709,15 +1849,18 @@ test("the root records each reviewer and the consensus session once, and gets th
         { root: "root-1", reviewers: { [models[0]]: "rev-a", [models[1]]: "rev-b" }, consensus: "cons-1" });
 });
 
-for (const triageMode of ["auto", "ask", "off"] as const) {
-    test(`the consensus session's triage (${triageMode}) is stored with the findings and drives automatic fixes`, async t => {
+for (const [triageMode, severity, autoApprove] of [
+    ["auto", "nit", true], ["required", "required", true], ["required", "optional", false], ["ask", "critical", false], ["off", "required", false],
+] as const) {
+    test(`the consensus session's triage (${triageMode}, ${severity}) is stored with the findings and drives automatic fixes`, async t => {
         const f = await sessionsFixture(t, triageMode);
         f.as("root-1");
         await f.agent.join("review", f.kickoff);
         for (const [index, model] of models.entries()) await f.agent.recordSession("review", { runId: f.run.runId, role: "reviewer", model, sessionId: `rev-${index}` });
         for (const model of models) await f.agent.report("review", { runId: f.run.runId, model, findings: [finding], summary });
         await f.agent.recordSession("review", { runId: f.run.runId, role: "consensus", sessionId: "cons-1" });
-        const group = { kind: "finding" as const, sources: models.map(model => ({ model, index: 0 })), votes: agreed(models) };
+        const group = { kind: "finding" as const, sources: models.map(model => ({ model, index: 0 })),
+            votes: agreed(models, severity).map(v => ({ ...v, criticality: severity === "optional" ? "critical" : "low" })) };
         const triage = { decision: "fix", reason: "Both reviewers confirmed the remedy against the pinned baseline." };
         const finalize = (groups: unknown[]) => f.agent.finalize("review", { runId: f.run.runId, participants: participants(models), groups });
         if (triageMode === "off") {
@@ -1735,7 +1878,7 @@ for (const triageMode of ["auto", "ask", "off"] as const) {
         assert.deepEqual(await f.agent.automaticFixes("review"), [], "only the owning conversation delivers fixes");
         f.as("main-session");
         const fixes = await f.agent.automaticFixes("review");
-        if (triageMode === "ask") {
+        if (!autoApprove) {
             assert.deepEqual(fixes, []);
             await assert.rejects(f.agent.approve("review", thread.threadId, f.run.revisionId, true), /no automatic approval/);
             return;
@@ -1927,13 +2070,51 @@ test("the root begins each sub-session launch, and Stop is confirmed only once e
     f.as("root-1");
     await f.agent.join("review", f.kickoff);
     const runId = f.run.runId;
+            assert.ok((await f.agent.approve("review", thread.threadId, f.run.revisionId)).messageId);
     await assert.rejects(f.agent.beginLaunch("review", { runId, role: "consensus" }), /after every reviewer reports/);
     const begun = await f.agent.beginLaunch("review", { runId, role: "reviewer", model: models[0] });
     const startedAt = required(begun.launches?.[`reviewer:${models[0]}`]?.startedAt);
+        f.snapshot.fingerprint = "changed-before-automatic-delivery";
+        f.snapshot.files = parseUnifiedDiff("diff --git a/notes.md b/notes.md\n--- a/notes.md\n+++ b/notes.md\n@@ -1 +1 @@\n-old\n+changed\n");
+        await f.service.refresh("review");
     assert.deepEqual(begun.launches?.[`reviewer:${models[0]}`], { startedAt, pending: true });
+        assert.match(required(first((await f.service.getReview("review")).threads).messages.at(-1)).body,
+            /Recheck this finding against the current code before implementing/, "the run's automatic policy survives edits, but requires revalidation");
     assert.equal((await f.agent.beginLaunch("review", { runId, role: "reviewer", model: models[0] })).launches?.[`reviewer:${models[0]}`]?.startedAt, startedAt,
+        const fixed = await f.service.addMessage("review", thread.threadId, {
+            author: "agent", outcome: "changed", body: "Fixed the finding.", verification: "Ran the regression.",
+        });
+        assert.equal(fixed.thread.status, "resolved");
+        await f.service.setThreadStatus("review", thread.threadId, "active");
+        assert.deepEqual(await f.agent.automaticFixes("review"), [], "Reactivate does not reuse an old automatic decision");
+        await assert.rejects(f.agent.approve("review", thread.threadId, f.run.revisionId, true), /no automatic approval/);
+        const approvedAgain = await f.agent.approve("review", thread.threadId, f.run.revisionId, false, true);
+        assert.notEqual(approvedAgain.messageId, fixed.thread.agentReview?.approvalMessageId);
         "a repeated begin keeps the original start");
     await f.agent.beginLaunch("review", { runId, role: "reviewer", model: models[1] });
+
+test("a newer review does not revive unapproved automatic fixes from an older run", async t => {
+    const f = await sessionsFixture(t, "auto");
+    f.as("root-1");
+    await f.agent.join("review", f.kickoff);
+    for (const [index, model] of models.entries()) {
+        await f.agent.recordSession("review", { runId: f.run.runId, role: "reviewer", model, sessionId: `rev-${index}` });
+        await f.agent.report("review", { runId: f.run.runId, model, findings: [finding], summary });
+    }
+    await f.agent.recordSession("review", { runId: f.run.runId, role: "consensus", sessionId: "cons-1" });
+    await f.agent.finalize("review", {
+        runId: f.run.runId, participants: participants(models), groups: [{
+            kind: "finding", sources: models.map(model => ({ model, index: 0 })), votes: agreed(models),
+            triage: { decision: "fix", reason: "Confirmed." },
+        }],
+    });
+    f.as("main-session");
+    const pending = first(await f.agent.automaticFixes("review"));
+    await f.agent.start("review", sessionsInput, "canvas");
+    assert.deepEqual(await f.agent.automaticFixes("review"), []);
+    await assert.rejects(f.agent.approve("review", pending.threadId, pending.revisionId, true), /newer review supersedes/);
+    await f.agent.approve("review", pending.threadId, pending.revisionId);
+});
 
     f.as("main-session");
     await f.agent.stop("review", runId);

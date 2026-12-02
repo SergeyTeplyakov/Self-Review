@@ -12,6 +12,13 @@ export function isCommentConcurrency(value) {
     return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= COMMENT_CONCURRENCIES.length;
 }
 export const REVIEW_FOCUSES = ["review", "simplify", "both"];
+export const TRIAGE_MODES = ["auto", "required", "ask", "off"];
+export const isTriageMode = (value) => TRIAGE_MODES.some(mode => mode === value);
+export const discussesFindings = (mode) => isTriageMode(mode) && mode !== "off";
+export const ACTIVE_RUN_STATES = ["sending", "queued", "running", "stopping"];
+export const FINDING_RECHECK_OUTCOMES = ["already-fixed", "no-longer-applies"];
+export const isFindingRecheckOutcome = (value) => FINDING_RECHECK_OUTCOMES.some((outcome) => outcome === value);
+export const isAddressedOutcome = (value) => value === "changed" || isFindingRecheckOutcome(value);
 export const CRITICALITY_LEVELS = ["critical", "high", "medium", "low"];
 export const isCriticality = (value) => CRITICALITY_LEVELS.some((level) => level === value);
 export const FUSION_REVIEWER = "copilot-fusion";
@@ -80,8 +87,8 @@ export function reviewOptions(input) {
         || new Set(input.skillNames).size !== input.skillNames.length)) {
         throw new ReviewError("invalid_input", "skillNames must contain up to three distinct bundled review skill names.");
     }
-    if (input.triageMode !== undefined && input.triageMode !== "auto" && input.triageMode !== "ask" && input.triageMode !== "off") {
-        throw new ReviewError("invalid_input", "triageMode must be auto, ask, or off.");
+    if (input.triageMode !== undefined && !isTriageMode(input.triageMode)) {
+        throw new ReviewError("invalid_input", "triageMode must be auto, required, ask, or off.");
     }
     if (input.transport !== undefined && input.transport !== "sessions" && input.transport !== "background") {
         throw new ReviewError("invalid_input", "transport must be sessions or background.");

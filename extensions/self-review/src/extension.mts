@@ -16,7 +16,7 @@ import { AgentReview, REVIEW_FOCUSES, FINDING_ASSESSMENTS, FINDING_SEVERITIES, E
 import { startReviewServer } from "./lib/server.mjs";
 import { settingsActions } from "./lib/settings-actions.mjs";
 import { completionHooks } from "./lib/completion-guidance.mjs";
-import { CRITICALITY_LEVELS, isRecord } from "./web/contracts.mjs";
+import { CRITICALITY_LEVELS, isRecord, TRIAGE_MODES } from "./web/contracts.mjs";
 import { ReviewSkills } from "./lib/review-skills.mjs";
 
 const CANVAS_ID = "self-review";
@@ -317,7 +317,7 @@ const actions: CanvasAction[] = [
     }),
     {
         name: "run_agent_review",
-        description: `Only on an explicit user request, start parallel read-only reviewers; by default they run in review sub-sessions coordinated by one root sub-session. May consume credits. Read get_review for revisionId first. For the full workflow set triageMode:auto (or use the user's saved mode); for a read-only request set off, even with saved defaults. Never broaden a request only to review changes.`,
+        description: `Only on an explicit user request, start parallel read-only reviewers; by default they run in review sub-sessions coordinated by one root sub-session. May consume credits. Read get_review for revisionId first. For a review-and-fix request use the user's selected or saved fix policy; for a read-only request set off, even with saved defaults. Never broaden a request only to review changes.`,
         inputSchema: {
             type: "object",
             properties: {
@@ -325,7 +325,7 @@ const actions: CanvasAction[] = [
                 revisionId: { type: "string" },
                 models: { type: "array", minItems: 2, maxItems: 4, uniqueItems: true, items: { type: "string", minLength: 1, maxLength: 120 } },
                 focus: { type: "string", enum: REVIEW_FOCUSES },
-                triageMode: { type: "string", enum: ["auto", "ask", "off"], description: "After publication, decide fix/skip/ask for each finding and automatically approve eligible fixes, require approval, or remain read-only. With useDefaults only off may override." },
+                triageMode: { type: "string", enum: [...TRIAGE_MODES], description: "auto: approve all eligible recommended fixes; required: only Critical or Required merge priorities; ask: triage but require manual approval; off: read-only without triage. With useDefaults only off may override." },
                 intent: { type: "string", maxLength: 4000, description: "Optional goal, acceptance criteria, spec references, or review guidance; not permission to edit. The canvas shows it to the author: write one or two plain sentences, citing issues (#N) instead of restating implementation details." },
                 skillNames: { type: "array", maxItems: 3, uniqueItems: true, items: { type: "string", minLength: 1, maxLength: 240 }, description: "Per-run override of bundled review skills (code-review-and-quality, code-simplification, ponytail-review). Empty array explicitly opts out; omission uses saved skill defaults, which are all three until changed." },
                 transport: { type: "string", enum: ["sessions", "background"], description: "sessions (default): a root sub-session runs one reviewer sub-session per model and a consensus sub-session. background: this conversation's background agents." },
@@ -666,7 +666,7 @@ const actions: CanvasAction[] = [
     },
     {
         name: "reply",
-        description: "Post the agent's answer to a user's review comment in its thread. Call once per delivered comment after acting on it; for a submitted review, one reply per thread answers all of that thread's new comments.",
+        description: "Post the agent's answer in its thread, once per delivered comment; for a submitted review, one reply per thread answers its new comments. A verified changed/already-fixed/no-longer-applies reply resolves the active thread when no user request remains unanswered.",
         inputSchema: {
             type: "object",
             properties: {
@@ -676,7 +676,7 @@ const actions: CanvasAction[] = [
                 batchId: { type: "string", description: "Submission ID from the batch prompt. Omit for an individually delivered comment." },
                 body: { type: "string", description: "Markdown. What changed (files/lines) or the answer." },
                 outcome: { type: "string", enum: OUTCOMES },
-                verification: { type: "string", description: "How the change was verified (build/test command and result)." },
+                verification: { type: "string", description: "How the change or current-code recheck was verified. Nonempty evidence is required for automatic completion." },
                 lessons: {
                     type: "array",
                     description: "Reusable guideline proposals. Self-Review handles saving and verification.",
@@ -748,7 +748,7 @@ const actions: CanvasAction[] = [
     },
     {
         name: "set_thread_status",
-        description: "Change a local thread's status. With user-delegated resolution (including standing instructions), resolve verified, addressed requests after replying. Never resolve just because an anchor is outdated.",
+        description: "Explicitly resolve, reactivate, or close a local discussion. Verified fixes already resolve automatically when all requests are answered. Reactivate preserves history without replaying an old automatic fix. Outdated alone is not addressed.",
         inputSchema: {
             type: "object",
             properties: {

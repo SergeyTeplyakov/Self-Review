@@ -28,6 +28,7 @@ const STATIC = {
     "/review-commands.mjs": ["review-commands.mjs", "text/javascript; charset=utf-8"],
     "/agent-reviews-view.mjs": ["agent-reviews-view.mjs", "text/javascript; charset=utf-8"],
     "/agent-run-view.mjs": ["agent-run-view.mjs", "text/javascript; charset=utf-8"],
+    "/thread-view.mjs": ["thread-view.mjs", "text/javascript; charset=utf-8"],
 };
 const ASSET_FILES = [...new Set(Object.values(STATIC).map(([file]) => file))];
 const ASSET_DEBOUNCE_MS = 250;
@@ -462,7 +463,10 @@ export async function startReviewServer({ instanceId, getReviewId, service, deli
             if (revisionId !== undefined && typeof revisionId !== "string") {
                 throw new HttpError(400, "invalid_input", "revisionId must be a string.");
             }
-            const approved = await agentReview.approve(reviewId, parts[1], revisionId);
+            if (body.revalidate !== undefined && typeof body.revalidate !== "boolean") {
+                throw new HttpError(400, "invalid_input", "revalidate must be a boolean.");
+            }
+            const approved = await agentReview.approve(reviewId, parts[1], revisionId, false, body.revalidate === true);
             const result = await delivery.deliver(reviewId, approved.threadId, approved.messageId, instanceId);
             return send(res, 200, { ...approved, ...result });
         }

@@ -6,11 +6,10 @@ import path from "node:path";
 import { ReviewError, assertNotArchived, isRetiredCommitReview, retiredCommitError } from "./review-service.mjs";
 import { rowPrefix, selectedLines } from "./diff.mjs";
 import { SESSION_ID, readSessionActivity, readSessionStopped, readSessionUsage, sessionEventsFile } from "./session-usage.mjs";
-import { reviewOptions, FUSION_REVIEWER, isRecord, CRITICALITY_LEVELS, isCriticality, isLineEstimate, lineSavings } from "../web/contracts.mjs";
-export { reviewOptions, REVIEW_FOCUSES, FUSION_REVIEWER, SUGGESTED_REVIEWERS } from "../web/contracts.mjs";
+import { reviewOptions, FUSION_REVIEWER, ACTIVE_RUN_STATES, isRecord, CRITICALITY_LEVELS, isCriticality, isLineEstimate, lineSavings, discussesFindings } from "../web/contracts.mjs";
+export { reviewOptions, REVIEW_FOCUSES, FUSION_REVIEWER, SUGGESTED_REVIEWERS, ACTIVE_RUN_STATES } from "../web/contracts.mjs";
 import { ReviewTaskRunner } from "./reviewer-tasks.mjs";
 const errorMessage = (error) => String(error && typeof error === "object" && "message" in error ? error.message ?? error : error);
-export const ACTIVE_RUN_STATES = ["sending", "queued", "running", "stopping"];
 const RESULT_RUN_STATES = ["sending", "queued", "running"];
 export const FINDING_ASSESSMENTS = ["confirmed", "pre-existing", "rejected", "unverified"];
 export const FINDING_SEVERITIES = ["critical", "required", "optional", "nit", "fyi"];
@@ -224,7 +223,20 @@ function stopBlockers(run, caller, stopped) {
 const grantDigest = (grant) => createHash("sha256").update(grant).digest("hex");
 const sessionName = (text) => text.length > 40 ? `${text.slice(0, 39)}…` : text;
 const shortRunId = (runId) => runId.replace(/^ar-/, "").slice(0, 8);
-const triaging = (run) => isSessionsRun(run) && (run.triageMode === "auto" || run.triageMode === "ask");
+const triaging = (run) => isSessionsRun(run) && discussesFindings(run.triageMode);
+function recommendedForAutoFix(run, finding) {
+    return !finding.reopenedAfterMessageId && finding.triage?.decision === "fix" && finding.usefulness !== "not-useful" && isActionableFinding(finding)
+        && (run.triageMode === "auto" || (run.triageMode === "required" && (finding.severity === "critical" || finding.severity === "required")));
+}
+function isActionableFinding(metadata) {
+    // Final severity votes supersede initial severities; any FYI keeps the finding discussable only.
+    const final = metadata.votes?.flatMap(v => v.severity ?? []) ?? [];
+    const severities = final.length ? final : metadata.contributions?.flatMap(c => c.severity ?? []) ?? [];
+    const actionable = (s) => FINDING_SEVERITIES.includes(s) && s !== "fyi";
+    const hasEvidence = (e) => EVIDENCE_FIELDS.every(k => typeof e?.[k] === "string" && e[k].trim());
+    return metadata.assessment === "confirmed" && actionable(metadata.severity) && severities.every(actionable) && hasEvidence(metadata.evidence)
+        && !metadata.contributions?.some(c => (c.assessment !== undefined && c.assessment !== "confirmed") || !hasEvidence(c.evidence));
+}
 export function runDirectory(store, reviewId, runId) {
     return path.join(store.reviewDir(reviewId), "runs", runId);
 }
@@ -264,7 +276,7 @@ export function reviewerSessionArgs(run, model, briefFile) {
 export function consensusSessionArgs(run, briefFile) {
     return {
         session_kind: "chat", coordinate_with_creator: true, notify_on_idle: "once",
-        name: sessionName(`Consensus: ${shortRunId(run.runId)}`),
+        name: "Consensus",
         kickoff: {
             mode: "interactive",
             prompt: `You run the consensus discussion and vote for agentic review run ${run.runId}. Read the brief at ${JSON.stringify(briefFile)} in full and follow it.`,
@@ -1473,7 +1485,7 @@ export class AgentReview {
                     run.triage = { state: "completed", ...(run.sessions?.consensus ? { childSessionId: run.sessions.consensus } : {}) };
                 }
             }
-            else if (run.instanceId && (run.triageMode === "auto" || run.triageMode === "ask") && run.results.some(r => r.threadIds.length)) {
+            else if (run.instanceId && discussesFindings(run.triageMode) && run.results.some(r => r.threadIds.length)) {
                 run.triage = { state: "requested" };
                 handoff = {
                     displayPrompt: `Discuss review findings from ${run.revisionId} in a child session`,
@@ -1552,7 +1564,7 @@ export class AgentReview {
                         throw conflict("A recorded child decision cannot be replaced.");
                     finding.triage = { decision: item.decision, reason };
                     seen.add(item.threadId);
-                    if (run.triageMode === "auto" && item.decision === "fix")
+                    if (recommendedForAutoFix(run, finding))
                         fixes.push(item.threadId);
                 }
                 triage.state = "completed";
@@ -1593,26 +1605,25 @@ export class AgentReview {
         }
         await this.finishStopIfIdle(reviewId);
     }
-    // Fixes the consensus session decided for a main-owned sub-session run in automatic mode, not yet delivered.
+    // Undelivered fixes from the latest main-owned sub-session run; a newer review supersedes older unapproved work.
     async automaticFixes(reviewId) {
         const owner = this.sessionId();
         if (!owner)
             return [];
         const review = await this.service.getReview(reviewId);
         const runs = new Map((review.agentReviews ?? [])
-            .filter((run) => run.owner === owner && isSessionsRun(run) && run.state === "completed" && run.triageMode === "auto"
+            .filter((run) => run === review.agentReviews?.at(-1) && run.owner === owner && isSessionsRun(run) && run.state === "completed"
             && run.triage?.state === "completed" && run.instanceId)
             .map((run) => [run.runId, run]));
         return review.threads.flatMap((thread) => {
             const metadata = thread.agentReview;
             const run = metadata && runs.get(metadata.runId);
-            if (!metadata || !run || thread.status !== "active" || metadata.triage?.decision !== "fix"
-                || metadata.approvalMessageId || metadata.usefulness === "not-useful")
+            if (!metadata || !run || thread.status !== "active" || metadata.approvalMessageId || !recommendedForAutoFix(run, metadata))
                 return [];
             return [{ threadId: thread.threadId, revisionId: run.revisionId, instanceId: run.instanceId }];
         });
     }
-    async approve(reviewId, threadId, revisionId, automatic = false) {
+    async approve(reviewId, threadId, revisionId, automatic = false, revalidate = false) {
         await this.service.refresh(reviewId);
         const result = await this.store.updateReview(reviewId, (review) => {
             const thread = review?.threads.find((t) => t.threadId === threadId);
@@ -1621,8 +1632,7 @@ export class AgentReview {
             assertNotArchived(review, threadId);
             if (automatic) {
                 const run = runIn(review, thread.agentReview.runId);
-                if (run.owner !== this.owner() || run.triageMode !== "auto" || run.triage?.state !== "completed"
-                    || thread.agentReview.triage?.decision !== "fix" || thread.agentReview.usefulness === "not-useful") {
+                if (run.owner !== this.owner() || run.triage?.state !== "completed" || !recommendedForAutoFix(run, thread.agentReview)) {
                     throw conflict("This finding has no automatic approval.");
                 }
             }
@@ -1630,26 +1640,25 @@ export class AgentReview {
                 return { write: false, value: { threadId, messageId: thread.agentReview.approvalMessageId } };
             }
             const metadata = thread.agentReview;
-            // Final severity votes supersede the reviewers' initial severities; any FYI keeps the finding discussable only.
-            const finalSeverities = metadata.votes?.flatMap((vote) => vote.severity !== undefined ? [vote.severity] : []) ?? [];
-            const initialSeverities = finalSeverities.length ? [] : metadata.contributions?.flatMap((contribution) => contribution.severity !== undefined ? [contribution.severity] : []) ?? [];
-            if (metadata.assessment !== "confirmed" || !FINDING_SEVERITIES.includes(metadata.severity)
-                || metadata.severity === "fyi"
-                || [...finalSeverities, ...initialSeverities].some((severity) => !FINDING_SEVERITIES.includes(severity) || severity === "fyi")
-                || metadata.contributions?.some((contribution) => (contribution.assessment !== undefined && contribution.assessment !== "confirmed")
-                    || EVIDENCE_FIELDS.some((key) => typeof contribution.evidence?.[key] !== "string" || !contribution.evidence[key].trim()))
-                || EVIDENCE_FIELDS.some((key) => typeof metadata.evidence?.[key] !== "string" || !metadata.evidence[key].trim())) {
+            if (!isActionableFinding(metadata)) {
                 throw conflict("Only confirmed, actionable findings with evidence can be approved. Discuss this assessment or run a fresh review.");
             }
-            if (revisionId !== review.currentRevisionId || thread.agentReview.revisionId !== revisionId) {
-                throw conflict("This finding reviews an older diff. Run a fresh review before approving, or discuss it explicitly.");
+            if (!review.currentRevisionId || !review.revisions.some(revision => revision.revisionId === revisionId)) {
+                throw conflict("The requested revision is unavailable. Refresh before approving this finding.");
+            }
+            const needsRecheck = metadata.revisionId !== review.currentRevisionId
+                && !(metadata.fileCheck?.revisionId === review.currentRevisionId && metadata.fileCheck.unchanged === true);
+            if (needsRecheck && !automatic && !revalidate) {
+                throw conflict("This finding's context has changed. Use Recheck & apply to validate it against the current code before implementing.");
             }
             if (thread.status !== "active")
                 throw conflict("Reopen the thread before approving it.");
             // Only trusted text is attributed to the user; the prompt renders the finding separately as untrusted model output.
             const message = {
                 messageId: `m-${randomUUID()}`, author: "user", createdAt: now(), reviewIntent: automatic ? "auto-approve" : "approve",
-                body: `${automatic ? "Automatically approved by the run's fix policy." : "Approved."} Implement this model suggestion, preserving intended behavior. Verify it and reply in this thread. If the suggestion is unsafe or no longer applies, explain rather than forcing it.`,
+                body: `${automatic ? "Automatically approved by the run's fix policy." : "Approved."} `
+                    + (needsRecheck ? "Recheck this finding against the current code before implementing it. " : "")
+                    + "Implement this model suggestion, preserving intended behavior. Verify it and reply in this thread. If the suggestion is unsafe or no longer applies, explain rather than forcing it.",
                 delivery: { state: "saving", attempts: 0, claimPid: this.service.pid },
             };
             thread.messages.push(message);
@@ -1676,3 +1685,6 @@ export class AgentReview {
         this.service.changed(reviewId, "agent-review");
     }
 }
+                if (!thread.agentReview.approvalMessageId && run.runId !== review.agentReviews?.at(-1)?.runId) {
+                    throw conflict("A newer review supersedes this finding's automatic approval. Recheck and approve it explicitly if it is still needed.");
+                }

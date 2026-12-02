@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { Delivery, ReviewService, SettingsService, Store, runGit } from "./modules.mjs";
+import { AgentReview, Delivery, ReviewService, SettingsService, Store, runGit } from "./modules.mjs";
 import type { SendOptions } from "../src/lib/delivery.mjs";
 
 async function fixture(t: TestContext, limit: number | null = 2) {
@@ -189,6 +189,65 @@ test("re-analyze a stale proposal after an earlier edit and after a user's concu
         assert.equal(thread.messages.filter(msg => msg.author === "agent" && msg.inReplyTo === entry.message.messageId).length, 1);
     }
 });
+
+for (const approveBeforeEdit of [true, false]) {
+    test(`approved findings recheck in the serialized edit (${approveBeforeEdit ? "unrelated edit" : "relevant edit"})`, async t => {
+        const f = await fixture(t);
+        const models = ["model-a", "model-b"];
+        const agent = new AgentReview({ service: f.service, settings: f.settings, sessionId: () => "review-owner", send: async () => "review-kickoff" });
+        const review = await agent.start(f.reviewId, { models, focus: "review", transport: "background", triageMode: "off", revisionId: "r1" }, "parallel-test");
+        await agent.report(f.reviewId, {
+            runId: review.runId, model: models[0], summary: "Fixture source inspection.", findings: [{
+                kind: "line", path: "a.txt", side: "new", startLine: 1, body: "Restore the required value.",
+                category: "bug", severity: "required", assessment: "confirmed",
+                evidence: { source: "a.txt:1", baseline: "The previous value satisfied the requirement.", validation: "Fixture source comparison." },
+            }],
+        });
+        await agent.report(f.reviewId, { runId: review.runId, model: models[1], summary: "Fixture source inspection.", findings: [] });
+        await agent.finalize(f.reviewId, {
+            runId: review.runId, participants: models.map(model => ({ model, response: "Confirmed." })), groups: [{
+                kind: "finding", sources: [{ model: models[0], index: 0 }],
+                votes: models.map(model => ({ model, decision: "agree", severity: "required", criticality: "medium", discussion: "Confirmed.", rationale: "Confirmed." })),
+            }],
+        });
+        const thread = (await f.service.getReview(f.reviewId)).threads[0];
+        let approval = approveBeforeEdit ? await agent.approve(f.reviewId, thread.threadId, "r1") : undefined;
+        await f.write("a.txt", "different current code");
+        await f.service.refresh(f.reviewId);
+        if (!approval) approval = await agent.approve(f.reviewId, thread.threadId, "r2", false, true);
+        await f.delivery.deliver(f.reviewId, thread.threadId, approval.messageId, "parallel-test");
+        const run = f.runId();
+        const wave = await f.delivery.parallel.take(run);
+        assert.equal(wave.jobs.length, 1, "an approved finding is reanalyzed instead of rejected for its old anchor");
+        const job = wave.jobs[0];
+        assert.match(job.prompt, /Revalidate this finding against the current code, affected callers and dependencies/);
+        assert.match(job.prompt, /Originally commented code/);
+        assert.equal((await f.service.findMessage(f.reviewId, approval.messageId)).thread.location?.state, "outdated");
+        await f.delivery.parallel.finish(run, job.jobId, proposed);
+        await f.write(approveBeforeEdit ? "b.txt" : "a.txt", "another concurrent edit");
+        const recheck = await f.delivery.parallel.take(run);
+        assert.deepEqual(recheck.jobs, [], "a revision change does not restart an approved finding's worker");
+        assert.equal(recheck.edit?.jobId, job.jobId);
+        assert.match(recheck.edit?.prompt ?? "", /Revalidate this finding against the current code, affected callers and dependencies/);
+        assert.match(recheck.edit?.prompt ?? "", /Unrelated edits, formatting, and line movement alone do not invalidate/);
+        assert.match(recheck.edit?.prompt ?? "", /already-fixed|no-longer-applies/);
+        assert.deepEqual(await f.delivery.parallel.take(run), { done: false, jobs: [] }, "rechecking and editing retain the single-writer slot");
+        if (approveBeforeEdit) {
+            assert.equal((await f.delivery.parallel.finish(run, job.jobId, changed)).outcome, "blocked",
+                "an unrelated edit before admission is not evidence that the coordinator changed anything");
+        } else {
+            await f.write("a.txt", "verified fix on current code");
+            assert.equal((await f.delivery.parallel.finish(run, job.jobId, changed)).outcome, "changed");
+        }
+        assert.deepEqual(await f.delivery.parallel.take(run), { done: true, jobs: [] });
+        assert.equal(await f.read("untracked.txt"), "user untracked");
+        const followUp = await f.service.addMessage(f.reviewId, thread.threadId, { author: "user", body: "Discuss the original snippet." });
+        await f.delivery.deliver(f.reviewId, thread.threadId, followUp.message.messageId, "parallel-test");
+        assert.deepEqual(await f.delivery.parallel.take(f.runId()), { done: true, jobs: [] });
+        assert.match((await f.service.findMessage(f.reviewId, followUp.message.messageId)).message.delivery?.error ?? "", /context is stale/,
+            "an ordinary follow-up does not inherit the original message's approval");
+    });
+}
 
 test("read-only comments cannot integrate edits and an interrupted host turn never runs serially", async t => {
     const f = await fixture(t);

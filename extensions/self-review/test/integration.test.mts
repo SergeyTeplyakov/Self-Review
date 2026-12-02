@@ -262,12 +262,35 @@ test("agent reply marks the comment replied and records lessons", async () => {
     await delivery.onIdle();
     assert.equal(await deliveryState(lineMessage.messageId), "replied", "idle does not downgrade a replied comment");
     const review = await getReview();
+    assert.equal(review.threads.find(t => t.threadId === lineThread.threadId)?.status, "resolved", "a verified fix needs no separate Resolve action");
     assert.equal(review.lessons.length, 1);
     assert.equal((await store.readLessons()).length, 1);
     await assert.rejects(
         () => service.addMessage(reviewId, lineThread.threadId, { author: "agent", body: "x", outcome: "bogus" }),
         (e) => errorHasCode(e, "invalid_input"),
     );
+});
+
+test("automatic resolution waits for every comment and a verified fix, and a follow-up reopens it", async () => {
+    const { thread, message: first } = await service.createThread(reviewId, { kind: "overview", body: "Fix the retry." });
+    const { message: followUp } = await service.addMessage(reviewId, thread.threadId, { body: "Also cover the timeout." });
+    const fixed = { author: "agent", outcome: "changed", body: "Fixed the retry.", verification: "Retry regression passed." };
+    const partial = await service.addMessage(reviewId, thread.threadId, { ...fixed, inReplyTo: first.messageId });
+    assert.equal(partial.thread.status, "active", "a late reply cannot close a newer unanswered request");
+    const completed = await service.addMessage(reviewId, thread.threadId, { ...fixed, inReplyTo: followUp.messageId });
+    assert.equal(completed.thread.status, "resolved");
+    assert.equal(completed.thread.messages.length, 4, "completion preserves requests and replies");
+    const reopened = await service.addMessage(reviewId, thread.threadId, { body: "The timeout still fails on cancellation." });
+    assert.equal(reopened.thread.status, "active");
+    assert.equal(reopened.thread.messages.length, 5);
+    for (const outcome of ["answered", "blocked", "needs-input", "changed"]) {
+        const fresh = await service.createThread(reviewId, { kind: "overview", body: "Check this request." });
+        const reply = await service.addMessage(reviewId, fresh.thread.threadId, {
+            author: "agent", inReplyTo: fresh.message.messageId, body: "Result.", outcome,
+            ...(outcome === "changed" ? {} : { verification: "Inspected the caller." }),
+        });
+        assert.equal(reply.thread.status, "active", `${outcome} without a verified fix does not resolve the thread`);
+    }
 });
 
 test("user.message arriving before send() resolves still marks processing; idle settles to no-reply", async () => {
@@ -460,7 +483,7 @@ test("HTTP server enforces token/host/origin and delivers posted comments", asyn
         assert.equal(page.status, 200);
         assert.match(page.text, /app\.js/);
         assert.equal((await request(port, { pathName: "/app.js" })).status, 200);
-        for (const asset of ["/contracts.mjs", "/settings-api.mjs", "/review-commands.mjs", "/agent-reviews-view.mjs"]) {
+        for (const asset of ["/contracts.mjs", "/settings-api.mjs", "/review-commands.mjs", "/agent-reviews-view.mjs", "/thread-view.mjs"]) {
             const response = await request(port, { pathName: asset });
             assert.equal(response.status, 200);
             assert.match(response.text, /export /);
@@ -1110,8 +1133,11 @@ test("a merged pull request completes the review: history keeps dispositions, la
     await assert.rejects(prService.discardDraft(prReviewId, unresolved.messages[0].messageId), archivedError);
     await assert.rejects(prService.addMessage(prReviewId, unsent.threadId, { author: "agent", body: "Done", outcome: "answered" }), archivedError,
         "a comment never dispatched before the merge cannot be answered");
-    const late = await prService.addMessage(prReviewId, inFlight.threadId, { author: "agent", body: "Renamed it", outcome: "answered" });
+    const late = await prService.addMessage(prReviewId, inFlight.threadId, {
+        author: "agent", body: "Renamed it", outcome: "changed", verification: "Verified the renamed caller.",
+    });
     assert.equal(late.thread.messages[0].delivery?.state, "replied", "the agent can still answer a comment sent before the merge");
+    assert.equal(late.thread.status, "active", "a late verified reply preserves the archived disposition");
     await assert.rejects(prService.addMessage(prReviewId, inFlight.threadId, { author: "agent", body: "One more thing", outcome: "answered" }), archivedError);
     assert.equal(thread(await readState(), unresolved.threadId).status, "active");
     assert.equal((await post("submit", {})).status, 200);

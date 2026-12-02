@@ -10,8 +10,9 @@ import type {
     SettingsPatch,
     SettingsState,
     StoredRepoSettings,
+    TriageMode,
 } from "../../types/contracts.js";
-import type { Criticality, LineEstimate } from "../../types/review.js";
+import type { AgentReviewRun, Criticality, LineEstimate } from "../../types/review.js";
 
 // Runtime guards are still required: disk, HTTP, and SDK inputs are not trusted by types.
 export class ReviewError extends Error {
@@ -29,6 +30,15 @@ export function isCommentConcurrency(value: unknown): value is number {
     return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= COMMENT_CONCURRENCIES.length;
 }
 export const REVIEW_FOCUSES: import("../../types/contracts.js").ReviewFocus[] = ["review", "simplify", "both"];
+export const TRIAGE_MODES: readonly TriageMode[] = ["auto", "required", "ask", "off"];
+export const isTriageMode = (value: unknown): value is TriageMode => TRIAGE_MODES.some(mode => mode === value);
+export const discussesFindings = (mode: TriageMode | undefined): boolean => isTriageMode(mode) && mode !== "off";
+export const ACTIVE_RUN_STATES: readonly AgentReviewRun["state"][] = ["sending", "queued", "running", "stopping"];
+export const FINDING_RECHECK_OUTCOMES = ["already-fixed", "no-longer-applies"] as const;
+export const isFindingRecheckOutcome = (value: unknown): value is typeof FINDING_RECHECK_OUTCOMES[number] =>
+    FINDING_RECHECK_OUTCOMES.some((outcome) => outcome === value);
+export const isAddressedOutcome = (value: unknown): value is "changed" | typeof FINDING_RECHECK_OUTCOMES[number] =>
+    value === "changed" || isFindingRecheckOutcome(value);
 export const CRITICALITY_LEVELS: Criticality[] = ["critical", "high", "medium", "low"];
 export const isCriticality = (value: unknown): value is Criticality => CRITICALITY_LEVELS.some((level) => level === value);
 export const FUSION_REVIEWER = "copilot-fusion";
@@ -105,8 +115,8 @@ export function reviewOptions(input: unknown): AgentReviewOptions {
         || new Set(input.skillNames).size !== input.skillNames.length)) {
         throw new ReviewError("invalid_input", "skillNames must contain up to three distinct bundled review skill names.");
     }
-    if (input.triageMode !== undefined && input.triageMode !== "auto" && input.triageMode !== "ask" && input.triageMode !== "off") {
-        throw new ReviewError("invalid_input", "triageMode must be auto, ask, or off.");
+    if (input.triageMode !== undefined && !isTriageMode(input.triageMode)) {
+        throw new ReviewError("invalid_input", "triageMode must be auto, required, ask, or off.");
     }
     if (input.transport !== undefined && input.transport !== "sessions" && input.transport !== "background") {
         throw new ReviewError("invalid_input", "transport must be sessions or background.");

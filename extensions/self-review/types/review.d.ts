@@ -114,6 +114,11 @@ export interface FindingMetadata {
     usefulness?: "useful" | "not-useful";
     triage?: FindingTriage;
     approvalMessageId?: string;
+    // Outcomes at or before this message belong to the previous, reopened request.
+    reopenedAfterMessageId?: string;
+    // Whether every contributing file's complete diff is unchanged against the same baseline.
+    // This is a snapshot comparison, not a validation of the finding or its dependencies.
+    fileCheck?: { revisionId: string; unchanged: boolean };
     contributions?: FindingContribution[];
     votes?: ConsensusVote[];
 }

@@ -5,10 +5,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { appendFile, lstat, mkdir, readFile, realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import * as gitDefault from "./git.mjs";
+import type { Snapshot } from "./git.mjs";
 import { relocate } from "./anchors.mjs";
 import { hunkExcerpt, selectedLines } from "./diff.mjs";
-import { ReviewError, isRecord, settingsPatch } from "../web/contracts.mjs";
+import { ReviewError, FINDING_RECHECK_OUTCOMES, isAddressedOutcome, isFindingRecheckOutcome, isRecord, settingsPatch } from "../web/contracts.mjs";
 import { parseReviewCommand } from "../web/review-commands.mjs";
 import { checkBatchImageBudget, commentImageIds } from "./comment-images.mjs";
 import { inferRuleDestination, previewRepositoryRuleDestination, saveRepositoryRule, type RuleDestination } from "./learned-rules.mjs";
@@ -101,7 +103,7 @@ export const THREAD_KINDS: ThreadKind[] = ["overview", "file", "change", "line"]
 export const THREAD_STATUSES: ThreadStatus[] = ["active", "resolved", "wontfix", "closed"];
 const isThreadKind = (value: unknown): value is ThreadKind => (THREAD_KINDS as unknown[]).includes(value);
 const isThreadStatus = (value: unknown): value is ThreadStatus => (THREAD_STATUSES as unknown[]).includes(value);
-export const OUTCOMES = ["answered", "changed", "blocked", "disagreed", "needs-input"];
+export const OUTCOMES = ["answered", "changed", "blocked", "disagreed", "needs-input", ...FINDING_RECHECK_OUTCOMES];
 export const LESSON_STATUSES = ["proposed", "declined"];
 const RULE_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f\u2028\u2029]/;
 export const SCOPES: ReviewScope[] = ["all", "pending"];
@@ -113,6 +115,21 @@ const MAX_FULL_FILE_LINES = 20000;
 
 const invalid = (msg: string) => new ReviewError("invalid_input", msg);
 const notFound = (msg: string) => new ReviewError("not_found", msg);
+
+function findingFilesUnchanged(thread: ReviewThread, before: Snapshot, after: Snapshot): boolean {
+    if (before.baseCommit !== after.baseCommit) return false;
+    const anchors = thread.agentReview?.contributions?.length
+        ? thread.agentReview.contributions.map(contribution => contribution.anchor)
+        : [thread.anchor];
+    return anchors.every(anchor => {
+        if (!anchor || anchor.revisionId !== thread.agentReview?.revisionId) return false;
+        const oldFile = before.files.find(file => file.path === anchor.path);
+        const newFile = after.files.find(file => file.path === anchor.path);
+        // A hunk match alone misses changes elsewhere in the file; binary patches do not retain their content.
+        return oldFile !== undefined && newFile !== undefined && !oldFile.binary && !newFile.binary
+            && isDeepStrictEqual(oldFile, newFile);
+    });
+}
 
 function slug(value: string) {
     return value.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/-+/g, "-").replace(/^[-.]+|[-.]+$/g, "");
@@ -270,6 +287,16 @@ function findThread(review: Review, threadId: string) {
     const thread = review.threads.find((t) => t.threadId === threadId);
     if (!thread) throw notFound(`Thread ${threadId} not found in review ${review.reviewId}.`);
     return thread;
+}
+
+function reactivateThread(thread: ReviewThread): void {
+    const reopening = thread.status !== "active";
+    thread.status = "active";
+    const finding = thread.agentReview;
+    if (!finding || (!reopening && !thread.messages.some(m => m.author === "agent" && isAddressedOutcome(m.outcome)))) return;
+    finding.reopenedAfterMessageId = thread.messages.at(-1)?.messageId;
+    const approval = thread.messages.find(m => m.messageId === finding.approvalMessageId);
+    if (approval?.delivery?.state === "replied") delete finding.approvalMessageId;
 }
 
 // Threads a merged pull request moved to history. They keep their status but no longer count as active work.
@@ -791,7 +818,7 @@ export class ReviewService extends EventEmitter {
             }
             review.git = git;
             review.branch = snapshot.branch;
-            const moved = await this.relocateThreads(review, revisionId!, snapshot.baseCommit);
+            const moved = await this.relocateThreads(review, revisionId!, snapshot.baseCommit, snapshot);
             if (isCurrent && !isCurrent()) return { write: false, value: null };
             if (created) await this.store.writeSnapshot(reviewId, revisionId!, { revisionId, ...snapshot });
             return {
@@ -810,8 +837,14 @@ export class ReviewService extends EventEmitter {
         return result;
     }
 
-    async relocateThreads(review: Review, revisionId: string | null, baseCommit?: string) {
+    async relocateThreads(review: Review, revisionId: string | null, baseCommit?: string, snapshot?: Snapshot) {
         const cache = new Map<string, string[] | null>();
+        const snapshots = new Map<string, Snapshot | null>();
+        if (snapshot && revisionId) snapshots.set(revisionId, snapshot);
+        const snapshotFor = async (id: string) => {
+            if (!snapshots.has(id)) snapshots.set(id, await this.store.readSnapshot(review.reviewId, id));
+            return snapshots.get(id);
+        };
         const contentFor = async (side: DiffSide | undefined, filePath: string) => {
             const key = `${side}\0${filePath}`;
             if (!cache.has(key)) {
@@ -823,6 +856,13 @@ export class ReviewService extends EventEmitter {
         };
         let moved = 0;
         for (const thread of review.threads) {
+            const finding = thread.agentReview;
+            if (finding && thread.status === "active" && !finding.approvalMessageId && revisionId
+                && finding.revisionId !== revisionId && finding.fileCheck?.revisionId !== revisionId) {
+                const [before, after] = await Promise.all([snapshotFor(finding.revisionId), snapshotFor(revisionId)]);
+                finding.fileCheck = { revisionId, unchanged: Boolean(before && after && findingFilesUnchanged(thread, before, after)) };
+                moved++;
+            }
             if (!thread.location || thread.location.revisionId === revisionId) continue;
             if (thread.kind === "line" || thread.kind === "change") {
                 const side = thread.location.side;
@@ -1087,10 +1127,14 @@ export class ReviewService extends EventEmitter {
             };
             if (author === "user") {
                 message.delivery = input.hold ? { state: "draft", attempts: 0 } : { state: "saving", attempts: 0, claimPid: this.pid };
-                if (thread.status !== "active") thread.status = "active";
+                reactivateThread(thread);
             } else {
                 message.outcome = optionalString(input.outcome, "outcome") ?? null;
                 message.verification = optionalString(input.verification, "verification") ?? null;
+                if (isFindingRecheckOutcome(message.outcome)) {
+                    if (!thread.agentReview) throw invalid("A recheck outcome requires an agent finding.");
+                    if (!message.verification?.trim()) throw invalid("A recheck outcome requires verification evidence from the current code.");
+                }
                 message.inReplyTo = optionalString(input.inReplyTo, "inReplyTo") ?? null;
                 const target = input.inReplyTo
                     ? thread.messages.find((m) => m.messageId === input.inReplyTo)
@@ -1125,6 +1169,11 @@ export class ReviewService extends EventEmitter {
                             m.delivery = { ...m.delivery, state: "replied", repliedAt };
                         }
                     }
+                }
+                if (thread.status === "active" && !archivedThreadIds(review).has(threadId)
+                    && isAddressedOutcome(message.outcome) && message.verification?.trim()
+                    && !thread.messages.some(m => m.author === "user" && m.delivery?.state !== "replied")) {
+                    thread.status = "resolved";
                 }
                 message.lessonIds = [];
                 const sourceComment = answered.length === 1 ? answered[0] : undefined;
@@ -1262,7 +1311,8 @@ export class ReviewService extends EventEmitter {
             if (isRetiredCommitReview(review)) throw retiredCommitError(review);
             const t = findThread(review, threadId);
             assertNotArchived(review, threadId);
-            t.status = status;
+            if (status === "active" && t.status !== "active") reactivateThread(t);
+            else t.status = status;
             return { review, value: t };
         });
         this.changed(reviewId, "status");
