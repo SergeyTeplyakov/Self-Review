@@ -31,7 +31,8 @@ export interface AgentRunState {
 export interface RunFinding {
     id: string;
     title: string;
-    body: string;
+    /** The finding body after its first sentence or line, which the row already shows as the title; empty when nothing follows. */
+    problem: string;
     category: string;
     severity: string;
     criticality: Criticality | null;
@@ -121,8 +122,9 @@ function estimateView(estimate: LineEstimate | undefined): NonNullable<RunFindin
 
 function findingView(thread: ReviewThread, estimatesLines: boolean, currentRevisionId: string | null, outstanding: boolean): RunFinding {
     const finding = thread.agentReview!;
-    const body = thread.messages[0]?.body ?? "";
-    const first = body.trim().split(/\r?\n|(?<=[.!?])\s+/, 1)[0] || "Finding description not recorded";
+    const body = (thread.messages[0]?.body ?? "").trim();
+    const lead = body.split(/\r?\n|(?<=[.!?])\s+/, 1)[0];
+    const first = lead || "Finding description not recorded";
     const anchor = thread.anchor;
     const lines = anchor?.selectedLines?.length ? anchor.selectedLines : anchor?.hunkText?.split("\n") ?? [];
     const resolution = findingResolution(thread);
@@ -132,7 +134,7 @@ function findingView(thread: ReviewThread, estimatesLines: boolean, currentRevis
     return {
         id: thread.threadId,
         title: first.replace(/^#+\s*/, "").replace(/`/g, ""),
-        body,
+        problem: body.slice(lead.length).trim(),
         category: finding.category === "bug" ? "Bug" : finding.category === "simplification" ? "Simplification" : finding.category === "suggestion" ? "Suggestion" : "Issue",
         severity: Object.hasOwn(FINDING_SEVERITIES, finding.severity) ? finding.severity : "unknown",
         criticality: finding.criticality ?? null,

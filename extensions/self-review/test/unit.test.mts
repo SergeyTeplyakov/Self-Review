@@ -1078,8 +1078,7 @@ test("agent reviews view groups findings under their runs with active/total disc
         const get = (overrides: Partial<AgentReviewRun> = {}, threads = [finding]) => required(agentReviewsView(
             reviewFixture({ agentReviews: [{ ...run, ...overrides }], threads }), () => false).runs[0]);
         const view = get();
-        assert.equal(view.categoryLabel, "Bugs: 1", "duplicates, rejected candidates, and the separate overview do not inflate category counts");
-        assert.equal(view.countLabel, "0/1 discussion");
+        assert.equal(view.countLabel, "0/1 discussion", "duplicates, rejected candidates, and the separate overview do not inflate the count");
         assert.equal(view.durationMs, 126_000);
         assert.equal(view.cost.label, "Total AI credits");
         assert.equal(view.cost.amount, 370);

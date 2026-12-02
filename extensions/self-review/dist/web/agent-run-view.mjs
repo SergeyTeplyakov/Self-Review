@@ -54,8 +54,9 @@ function estimateView(estimate) {
 }
 function findingView(thread, estimatesLines, currentRevisionId, outstanding) {
     const finding = thread.agentReview;
-    const body = thread.messages[0]?.body ?? "";
-    const first = body.trim().split(/\r?\n|(?<=[.!?])\s+/, 1)[0] || "Finding description not recorded";
+    const body = (thread.messages[0]?.body ?? "").trim();
+    const lead = body.split(/\r?\n|(?<=[.!?])\s+/, 1)[0];
+    const first = lead || "Finding description not recorded";
     const anchor = thread.anchor;
     const lines = anchor?.selectedLines?.length ? anchor.selectedLines : anchor?.hunkText?.split("\n") ?? [];
     const resolution = findingResolution(thread);
@@ -65,7 +66,7 @@ function findingView(thread, estimatesLines, currentRevisionId, outstanding) {
     return {
         id: thread.threadId,
         title: first.replace(/^#+\s*/, "").replace(/`/g, ""),
-        body,
+        problem: body.slice(lead.length).trim(),
         category: finding.category === "bug" ? "Bug" : finding.category === "simplification" ? "Simplification" : finding.category === "suggestion" ? "Suggestion" : "Issue",
         severity: Object.hasOwn(FINDING_SEVERITIES, finding.severity) ? finding.severity : "unknown",
         criticality: finding.criticality ?? null,

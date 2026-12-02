@@ -259,18 +259,16 @@ button.agent-activity-close:hover { background: var(--mr-subtle); color: var(--m
 .ar-issue:hover { background: var(--ar-surface); }
 .ar-issue.is-selected { box-shadow: inset 3px 0 var(--mr-accent); background: var(--mr-accent-muted); }
 .ar-detail { padding: 20px; border: 1px solid var(--mr-border); border-radius: 6px; margin: 10px 0 20px; min-width: 0; overflow-wrap: anywhere; }
-.ar-detail h3 { font-size: 18px; line-height: 1.4; margin: 14px 0 8px; }
-.ar-detail-top { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 11px; color: var(--mr-muted); }
-.ar-close { margin-inline-start: auto; font-size: 11px; }
 .ar-detail > section { margin-top: 22px; }
+.ar-detail > section:first-child { margin-top: 0; }
 .ar-detail .md { font-size: 13px; }
 .ar-code { border: 1px solid var(--mr-border); border-radius: 6px; overflow: hidden; }
 .ar-code h4 { margin: 0; padding: 10px 12px; display: flex; justify-content: space-between; gap: 10px; font-size: 11px; background: var(--ar-surface); }
 .ar-code h4 span { color: var(--mr-muted); }
+.ar-code h4 .link { font-size: inherit; }
 .ar-code pre { margin: 0; padding: 12px; overflow-x: auto; font: 11px/1.6 var(--mr-mono); max-height: 340px; background: var(--mr-bg); }
 .ar-code > p { padding: 8px 12px; }
 .ar-fix { border-inline-start: 3px solid var(--mr-green); padding-inline-start: 14px; }
-.ar-detail-top select { font-size: 11px; }
 .ar-discussion { margin-top: 16px; }
 .ar-audit { margin-top: 16px; color: var(--mr-muted); border-top: 1px solid var(--mr-border); padding-top: 12px; }
 .ar-audit[open] { color: var(--mr-fg); }

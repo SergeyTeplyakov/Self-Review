@@ -1800,7 +1800,8 @@ test("a completed run heads its summary with counts, severities, AI credits and 
     const html = app.run("agentCommentsView()");
     const findingsHtml = app.run("state.review.threads.map(threadHtml).join('')");
     const head = required(html.match(/<section class="ar-dense-head"[^>]*>(.*?)<\/section>/s)?.[1]);
-    assert.match(head, /Needs attention.*1\/3 discussions.*Bugs: 2 · Simplifications: 1.*2 Required.*Total AI credits: 0\.875.*Duration: 2m 6s/s, "AI credits come before the duration, which goes last");
+    assert.match(head, /Needs attention.*1\/3 discussions.*2 Required.*Total AI credits: 0\.875.*Duration: 2m 6s/s, "AI credits come before the duration, which goes last");
+    assert.doesNotMatch(head, /Bugs: |Simplifications: /, "the summary does not break findings down by category");
     assert.match(head, /class="ar-critcounts"[^>]*>Criticality: <span data-criticality="high">3 High<\/span><\/span>/, "the summary breaks findings down by criticality");
     assert.equal(html.match(/<button type="button" class="ar-issue[^>]*>.*?<\/button>/gs)?.filter((row) => /data-criticality="high"[^>]*>Criticality: High</.test(row)).length, 3,
         "each finding row shows its criticality");
@@ -1821,8 +1822,22 @@ test("a completed run heads its summary with counts, severities, AI credits and 
         assert.ok(start > 0);
         return html.slice(start, html.indexOf("</details>", start));
     };
+    const detailOf = (html: string) => {
+        const detail = html.slice(html.indexOf('<section class="ar-detail"'));
+        return detail.slice(0, detail.indexOf('<div class="composer"'));
+    };
     app.run('agentRunState.selected = "required-fixed"');
-    assert.doesNotMatch(auditOf(app.run<string>("agentCommentsView()")), /data-criticality=/, "a rated finding's criticality is on its row, not repeated in evidence");
+    assert.match(detailOf(app.run<string>("agentCommentsView()")), /^<section class="ar-detail"[^>]*><section class="ar-code">/,
+        "a one-sentence finding is fully shown by its row title, so the detail has no Problem section");
+    app.run('state.review.threads.find((t) => t.threadId === "required-fixed").messages[0].body = "Timeouts are never retried. A TimeoutError is not a TypeError."');
+    const expanded = app.run<string>("agentCommentsView()");
+    assert.match(expanded, /<strong class="ar-issue-title">Timeouts are never retried\.<\/strong>/);
+    const detail = detailOf(expanded);
+    assert.match(detail, /^<section class="ar-detail"[^>]*><section><h4>Problem<\/h4><div class="md"><p>A TimeoutError is not a TypeError\.<\/p>/,
+        "the detail starts with the rest of the problem; the row above shows the tags, status, title and location");
+    assert.doesNotMatch(detail, /class="ar-tags"|class="ar-disposition"|<h3|<select|>Close<|Timeouts are never retried/,
+        "the detail repeats no row information and offers no second status or Close button");
+    assert.doesNotMatch(auditOf(expanded), /data-criticality=/, "a rated finding's criticality is on its row, not repeated in evidence");
     app.run('delete state.review.threads.find((t) => t.threadId === "required-fixed").agentReview.criticality');
     const unrated = app.run<string>("agentCommentsView()");
     assert.match(unrated, /Criticality: <span data-criticality="high">2 High<\/span> · <span data-criticality="unrated">1 not rated<\/span>/);

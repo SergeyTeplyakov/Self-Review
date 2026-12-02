@@ -148,14 +148,6 @@ function consensusView(run, findings) {
     }
     return { unpublished, simplifications, ponytailOutcome: ponytailOutcome(run, simplifications) };
 }
-function categoryLabel(findings) {
-    const counts = new Map();
-    for (const f of findings)
-        counts.set(f.agentReview.category, (counts.get(f.agentReview.category) ?? 0) + 1);
-    const names = { bug: "Bugs", simplification: "Simplifications", suggestion: "Suggestions", issue: "Issues (legacy)" };
-    return [...new Set([...Object.keys(names), ...counts.keys()])].filter((k) => counts.get(k))
-        .map((k) => `${names[k] ?? k}: ${counts.get(k)}`).join(" · ");
-}
 function runCost(run) {
     const sessions = run.transport === "sessions";
     const coordinators = sessions ? [run.sessions?.root, run.sessions?.consensus].flatMap((id) => id ? [run.sessionUsage?.[id]] : []) : [];
@@ -198,7 +190,6 @@ export function agentReviewsView(review, hasDraftReply) {
             findings: own,
             ...consensusView(run, own),
             report,
-            categoryLabel: categoryLabel(own),
             durationMs: run.finishedAt && Number.isFinite(Date.parse(run.finishedAt) - Date.parse(run.createdAt))
                 && Date.parse(run.finishedAt) >= Date.parse(run.createdAt) ? Date.parse(run.finishedAt) - Date.parse(run.createdAt) : null,
             cost: runCost(run),

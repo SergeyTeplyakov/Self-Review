@@ -1243,9 +1243,12 @@ async function checkAgentReviewsScenario(context: BrowserContext, url: string, t
     assert.match(await runs.locator(".ar-run-changed").innerText(), /Code changed since review/);
     assert.equal(await runs.locator('.ar-run-state[data-state="outdated"]').count(), 0);
     assert.match(await runs.locator(".ar-dense-head").innerText(), /Simplification: Estimated [\d.]+% fewer added lines/);
-    await runs.locator('.ar-issue[data-value="demo-finding-timeout"]').click();
-    await runs.locator('.ar-detail[data-thread-id="demo-finding-timeout"] .ar-disposition').filter({ hasText: "Fixed" }).waitFor();
-    const audit = runs.locator('.ar-detail[data-thread-id="demo-finding-timeout"] .ar-audit');
+    const timeoutRow = runs.locator('.ar-issue[data-value="demo-finding-timeout"]');
+    await timeoutRow.click();
+    assert.equal(await timeoutRow.locator(".ar-disposition").innerText(), "Fixed");
+    const detail = runs.locator('.ar-detail[data-thread-id="demo-finding-timeout"]');
+    await detail.locator(".ar-fix").waitFor();
+    const audit = detail.locator(".ar-audit");
     await audit.locator(":scope > summary").click();
     assert.equal(await audit.locator("[data-criticality]").count(), 0, "a rated finding's criticality stays on its row, not repeated in evidence");
     await audit.locator(":scope > summary").click();

@@ -1988,14 +1988,13 @@ function agentRunHtml(d) {
         + `</section>`;
 }
 function agentRunHeadHtml(d) {
-    const { run, selectedRun: { cost, countLabel, countTitle, categoryLabel, durationMs } } = d;
+    const { run, selectedRun: { cost, countLabel, countTitle, durationMs } } = d;
     const stop = d.stopping
         ? `<button class="ar-stop" data-action="agent-review-stop" data-run="${esc(run.runId)}" title="Retry the stop request if the run remains stopping.">Retry stop request</button>`
         : d.active ? `<button class="ar-stop" data-action="agent-review-stop" data-run="${esc(run.runId)}" title="Stop this review and wait for its reviewers to finish before starting another.">Stop review</button>` : "";
     return `<section class="ar-dense-head" aria-label="Review summary">`
         + `<strong class="ar-run-state" data-state="${esc(d.status.state)}">${esc(d.status.label)}</strong>`
         + `<span class="ar-pill" title="${esc(countTitle)}">${esc(countLabel)}</span>`
-        + (categoryLabel ? `<span>${esc(categoryLabel)}</span>` : "")
         + d.severityCounts.map((s) => `<span class="ar-sevcount" data-severity="${esc(s.severity)}" title="Findings with this merge priority after consensus">${s.count} ${esc(s.label)}</span>`).join("")
         + (d.criticalityCounts.length
             ? `<span class="ar-critcounts" title="Consequence if left unfixed: the median reviewer rating. Separate from merge priority and confidence.">Criticality: `
@@ -2064,7 +2063,9 @@ function agentFindingDetailHtml(d, f) {
     const finding = t.agentReview;
     const triage = finding.triage;
     const discussion = t.messages.slice(1).filter((m) => m !== f.resolution);
-    const code = `<section class="ar-code"><h4>${esc(f.codeLabel)} <span>${esc(f.revision)}</span></h4>`
+    const jump = t.anchor?.path
+        ? ` · <button class="link" data-action="jump" data-thread="${esc(f.id)}" title="${esc(`Show ${f.location} in the diff`)}">Show in the diff</button>` : "";
+    const code = `<section class="ar-code"><h4>${esc(f.codeLabel)} <span>${esc(f.revision)}${jump}</span></h4>`
         + (f.code ? `<pre tabindex="0" aria-label="Code at reviewed revision"><code>${esc(f.code)}</code></pre>`
             + (f.codeTruncated ? `<p class="ar-subtle">First 24 saved lines shown.</p>` : "")
             : `<p class="ar-subtle">No code excerpt was saved for this finding.</p>`) + `</section>`;
@@ -2083,13 +2084,9 @@ function agentFindingDetailHtml(d, f) {
             + (vote.criticality ? ` · criticality: ${esc(CRITICALITY_LABELS[vote.criticality])}` : vote.criticality === null ? " · criticality not rated" : "")
             + `</summary><p>${esc(vote.rationale)}</p>${vote.discussion ? `<p>${esc(vote.discussion)}</p>` : ""}</details>`).join("")
         + `</details>`;
-    const location = t.anchor?.path
-        ? `<button class="link" data-action="jump" data-thread="${esc(f.id)}" title="Show in the diff">${esc(f.location)}</button>` : esc(f.location);
+    // The row above already shows the tags, status, title and location, so the detail starts with the rest of the problem.
     return `<section class="ar-detail" data-thread-id="${esc(f.id)}" aria-label="Finding detail">`
-        + `<div class="ar-detail-top">${agentRunTagsHtml(f)}<span class="ar-disposition" title="${esc(f.dispositionNote)}">${esc(f.disposition)}</span>`
-        + `${threadStatusSelectHtml(t)}<button type="button" class="ar-close" data-action="agent-run-select" data-value="">Close</button></div>`
-        + `<h3>${esc(f.title)}</h3><p class="ar-path">${location} · ${esc(f.revision)}</p>`
-        + `<section><h4>Problem</h4>${md(f.body)}</section>${code}${fix}`
+        + (f.problem ? `<section><h4>Problem</h4>${md(f.problem)}</section>` : "") + code + fix
         + (triage ? `<p class="review-summary"><strong>Child discussion · ${triage.decision === "ask" ? "Needs your input" : triage.decision === "fix" ? "Recommend fixing" : "Skip"}</strong>: ${esc(triage.reason)}</p>` : "")
         + findingActionsHtml(t) + evidence
         + (discussion.length ? `<section class="ar-discussion"><h4>Discussion</h4>${discussion.map(messageHtml).join("")}</section>` : "")
@@ -3325,7 +3322,7 @@ async function setFindingUsefulness(threadId, usefulness) {
         render();
     }
 }
-// One-click Resolve for an active thread or Reactivate for any other status; the header dropdown keeps the rest.
+// One-click Resolve for an active thread or Reactivate for any other status; the Discussions header dropdown keeps the rest.
 // An agent finding shows it beside Approve and Discuss; other threads show it below the reply composer.
 function threadStatusButtonHtml(t) {
     const pending = state.statusUpdates.get(t.threadId);

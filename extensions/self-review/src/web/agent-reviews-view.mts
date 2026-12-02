@@ -128,7 +128,6 @@ export interface AgentRunView extends AgentCommentsView {
     ponytailOutcome: string | null;
     /** An older run's separate Ponytail report thread. Newer runs publish simplifications as findings. */
     report: ReviewThread | null;
-    categoryLabel: string;
     durationMs: number | null;
     cost: RunCostView;
     /** Findings still to address; open discussion after a reported fix or recheck does not count. */
@@ -221,14 +220,6 @@ function consensusView(run: AgentReviewRun, findings: AgentFinding[]) {
     return { unpublished, simplifications, ponytailOutcome: ponytailOutcome(run, simplifications) };
 }
 
-function categoryLabel(findings: AgentFinding[]): string {
-    const counts = new Map<string, number>();
-    for (const f of findings) counts.set(f.agentReview.category, (counts.get(f.agentReview.category) ?? 0) + 1);
-    const names: Record<string, string> = { bug: "Bugs", simplification: "Simplifications", suggestion: "Suggestions", issue: "Issues (legacy)" };
-    return [...new Set([...Object.keys(names), ...counts.keys()])].filter((k) => counts.get(k))
-        .map((k) => `${names[k] ?? k}: ${counts.get(k)}`).join(" · ");
-}
-
 function runCost(run: AgentReviewRun): RunCostView {
     const sessions = run.transport === "sessions";
     const coordinators = sessions ? [run.sessions?.root, run.sessions?.consensus].flatMap((id) => id ? [run.sessionUsage?.[id]] : []) : [];
@@ -271,7 +262,6 @@ export function agentReviewsView(review: Review, hasDraftReply: (threadId: strin
             findings: own,
             ...consensusView(run, own),
             report,
-            categoryLabel: categoryLabel(own),
             durationMs: run.finishedAt && Number.isFinite(Date.parse(run.finishedAt) - Date.parse(run.createdAt))
                 && Date.parse(run.finishedAt) >= Date.parse(run.createdAt) ? Date.parse(run.finishedAt) - Date.parse(run.createdAt) : null,
             cost: runCost(run),
