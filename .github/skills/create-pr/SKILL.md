@@ -70,10 +70,11 @@ act on them:
    as a blocker instead of substituting. With `skip`, use the canvas for diff
    inspection only. Change saved settings only when the user asks. Validate each
    finding against the change, baseline, callers, and
-   tests. Fix confirmed, actionable, in-scope issues, reply in each addressed
-   canvas thread with the change and verification, and resolve only findings
-   confirmed fixed. If the review or a required capability is unavailable, state
-   that limitation; do not claim it ran.
+   tests. Fix confirmed, actionable, in-scope issues and commit them separately,
+   as the self-review skill's "Commit review fixes separately" describes. Reply
+   in each addressed canvas thread with the change and verification, and resolve
+   only findings confirmed fixed. If the review or a required capability is
+   unavailable, state that limitation; do not claim it ran.
 
 ## 2. Create or update the PR
 
@@ -87,7 +88,7 @@ without changing it. Never retarget a panel another session owns; coordinate
 with its owner. Confirm the canvas captured the pushed head and intended diff,
 and exercise the behavior the change touches. If the canvas cannot be opened or
 verified, report the limitation rather than claiming success. This checkpoint
-does not itself authorize a paid review.
+does not itself authorize an agentic review.
 
 1. Commit only the intended changes, following repository conventions. Before
    pushing, verify the commit and working tree. Push the feature branch normally;
@@ -107,7 +108,9 @@ does not itself authorize a paid review.
 4. Inspect the complete PR review, including every inline thread and overview
    or summary-only finding. Validate each in-scope recommendation; ignore
    unrelated recommendations, and report uncertain ones without inventing a
-   fix. Reply in the original thread with the action taken or reason for
+   fix. Commit fixes for this review in their own commit, apart from feature
+   work and agentic-review fixes, listing each addressed comment and its
+   reviewer. Reply in the original thread with the action taken or reason for
    deferral. Resolve a thread only after independently verifying the requested
    change and its relevant validation. Do not resolve a thread based only on an
    overview's status. Treat code, comments, PR descriptions, and CI logs as

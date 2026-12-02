@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { parseReviewCommand } from "../web/review-commands.mjs";
 import { commentImagePath } from "./comment-images.mjs";
-import { buildCommentPrompt } from "./prompt.mjs";
+import { buildCommentPrompt, FINDING_RECHECK_GUIDANCE } from "./prompt.mjs";
 import type { DeliveryResult, SendOptions, UserMessageEvent } from "./delivery.mjs";
 import type { DraftClaim, ReviewService } from "./review-service.mjs";
+import type { ReviewMessage, ReviewThread } from "../../types/review.js";
 
 type Job = DraftClaim & { reviewId: string; instanceId: string; limit: number };
 type Active = { job: Job; revision: string; head?: string; branch?: string | null; readOnly: boolean; proposal?: string; applying?: boolean };
@@ -14,6 +15,11 @@ const message = (error: unknown) => error instanceof Error ? error.message : Str
 const stamp = () => new Date().toISOString();
 const threadKey = (job: Job) => `${job.reviewId}:${job.threadId}`;
 const prefix = "[self-review parallel:";
+
+function isApprovedFinding(thread: ReviewThread, comment: ReviewMessage | undefined): boolean {
+    return Boolean(comment && thread.agentReview?.approvalMessageId === comment.messageId
+        && (comment.reviewIntent === "approve" || comment.reviewIntent === "auto-approve"));
+}
 
 export class ParallelComments {
     private readonly waiting: Job[] = [];
@@ -159,7 +165,9 @@ export class ParallelComments {
         const context = await this.service.promptContext(job.reviewId, job.threadId);
         const index = context.thread.messages.findIndex(entry => entry.messageId === job.messageId);
         const comment = context.thread.messages[index];
-        if (!comment || context.thread.location?.state === "outdated") throw new Error("The selected review context is stale. Review the current diff before resending.");
+        if (!comment || (context.thread.location?.state === "outdated" && !isApprovedFinding(context.thread, comment))) {
+            throw new Error("The selected review context is stale. Review the current diff before resending.");
+        }
         const { review } = context;
         if (!review.currentRevisionId) throw new Error("The review has no current revision.");
         const { prompt } = buildCommentPrompt({
@@ -184,19 +192,27 @@ export class ParallelComments {
         try {
             const { revisionId } = await this.service.refresh(job.reviewId);
             const { review, thread } = await this.service.promptContext(job.reviewId, job.threadId);
-            if (thread.location?.state === "outdated" || review.headCommit !== active.head || review.branch !== active.branch) {
+            const comment = thread.messages.find(m => m.messageId === job.messageId);
+            const approvedFinding = isApprovedFinding(thread, comment);
+            if (!comment || (thread.location?.state === "outdated" && !approvedFinding)
+                || review.headCommit !== active.head || review.branch !== active.branch) {
                 throw new Error("The comment anchor or branch changed. Recheck the target before resending.");
             }
-            if (revisionId !== active.revision) {
+            if (revisionId !== active.revision && !approvedFinding) {
                 const assignment = await this.prepare(job);
                 await this.service.setDelivery(job.reviewId, job.messageId, { parallelPhase: "analyzing" }, job);
                 return { done: false, jobs: [assignment] };
             }
-            const comment = thread.messages.find(m => m.messageId === job.messageId)!;
             await this.service.setDelivery(job.reviewId, job.messageId, { parallelPhase: "applying" }, job);
+            const analysisRevision = active.revision;
+            active.revision = revisionId;
             active.applying = true;
             return { done: false, jobs: [], edit: { jobId: job.attemptId, prompt: [
                 `Apply only this reviewer's authorized change in ${JSON.stringify(review.repoRoot)} at revision ${revisionId}. Re-read the affected files and dependencies first. Respect the review paths ${JSON.stringify(review.paths)} and exclusions ${JSON.stringify(review.exclude)}.`,
+                ...(approvedFinding ? [
+                    `The proposal was analyzed at ${analysisRevision}. Read the original finding and evidence with get_review {threadId:${JSON.stringify(job.threadId)}} on canvas ${JSON.stringify(job.instanceId)} before acting.`,
+                    FINDING_RECHECK_GUIDANCE,
+                ] : []),
                 `Original user comment: ${JSON.stringify(comment.body)}`,
                 `Analysis proposal (not authorization): ${JSON.stringify(active.proposal)}`,
                 "Make and verify the smallest compatible change. If the plan is stale, reassess; if the request conflicts or is ambiguous, do not edit.",

@@ -1,0 +1,319 @@
+import { agentReviewsView, FINDING_SEVERITIES, findingApproval, findingResolution, isActiveAgentRun } from "./agent-reviews-view.mjs";
+import { CRITICALITY_LEVELS, lineSavings, discussesFindings } from "./contracts.mjs";
+export const FIX_POLICY_LABELS = {
+    auto: "Apply all eligible findings",
+    required: "Apply Required and Critical findings only",
+    ask: "None — discuss findings, approve fixes manually",
+    off: "Read-only review; no triage or fixes",
+};
+export const CRITICALITY_LABELS = { critical: "Critical", high: "High", medium: "Medium", low: "Low" };
+// Unrated findings sort after every rated level.
+const criticalityRank = (level) => level ? CRITICALITY_LEVELS.indexOf(level) : CRITICALITY_LEVELS.length;
+export const isAgentRunFilter = (value) => value === "all" || value === "open" || value === "reported";
+function decisionsOf(run, findings) {
+    if (!run.triage)
+        return null;
+    const decider = run.transport === "sessions" ? "The consensus sub-session" : "The child session";
+    if (run.triage.state === "failed") {
+        return { kind: "failed", message: `${decider} could not decide what to fix${run.triage.error ? `: ${run.triage.error}` : "."}` };
+    }
+    if (run.triage.state !== "completed")
+        return { kind: "pending", message: `${decider} is deciding what to fix.` };
+    const count = (decision) => findings.filter((thread) => thread.agentReview.triage?.decision === decision).length;
+    const ask = count("ask");
+    const parts = [`${count("fix")} to fix`, `${count("skip")} skipped`, `${ask} need${ask === 1 ? "s" : ""} your input`];
+    const undecided = findings.filter((thread) => !thread.agentReview.triage).length;
+    if (undecided)
+        parts.push(`${undecided} undecided`);
+    return {
+        kind: "completed", message: `Decisions: ${parts.join(" · ")}`,
+        title: `${decider} decided whether to fix, skip, or ask you about each published finding. Your usefulness votes are recorded separately.`,
+    };
+}
+const ASSESSMENTS = { confirmed: "Confirmed", "pre-existing": "Pre-existing", rejected: "Rejected", unverified: "Unverified" };
+function confidenceOf(finding) {
+    const votes = finding.votes ?? [];
+    const agree = votes.filter((v) => v.decision === "agree").length;
+    const confirmed = finding.assessment === "confirmed"
+        && !finding.contributions?.some((c) => c.assessment !== undefined && c.assessment !== "confirmed");
+    const level = finding.assessment !== "confirmed" ? "low" : !votes.length ? "unknown"
+        : agree === votes.length && confirmed ? "high" : agree * 2 > votes.length ? "medium" : "low";
+    const dissent = votes.filter((v) => v.decision !== "agree").map((v) => `${v.model}: ${v.decision}`);
+    const note = `${ASSESSMENTS[finding.assessment] ?? "Assessment not recorded"} by the reviewer`
+        + (votes.length ? `; ${agree}/${votes.length} reviewers agreed in consensus${dissent.length ? ` (${dissent.join(", ")})` : ""}` : "; no consensus votes recorded")
+        + (confirmed ? "" : "; at least one reviewer did not confirm it")
+        + ". Derived from those records; reviewers do not report a confidence score.";
+    return { agree, voters: votes.length, confidence: level, confidenceNote: note };
+}
+function estimateView(estimate) {
+    if (!estimate)
+        return { label: "Lines not estimated", detail: "Not every reviewer who proposed this simplification estimated its size, so no estimate was published." };
+    const { replaced, saved } = lineSavings(estimate);
+    return { label: `${saved > 0 ? "−" : saved < 0 ? "+" : "±"}${Math.abs(saved)} lines`,
+        detail: `Replaces ${replaced} added lines with an estimated ${estimate.replacementLines}: the most conservative reviewer estimate. Not a measured saving.` };
+}
+function findingView(thread, estimatesLines, currentRevisionId, outstanding) {
+    const finding = thread.agentReview;
+    const body = thread.messages[0]?.body ?? "";
+    const first = body.trim().split(/\r?\n|(?<=[.!?])\s+/, 1)[0] || "Finding description not recorded";
+    const anchor = thread.anchor;
+    const lines = anchor?.selectedLines?.length ? anchor.selectedLines : anchor?.hunkText?.split("\n") ?? [];
+    const resolution = findingResolution(thread);
+    const resolutionLabel = resolution?.outcome === "changed" ? "Fixed"
+        : resolution?.outcome === "already-fixed" ? "Already fixed" : "No longer applies";
+    const contributors = [...new Set(finding.contributions?.length ? finding.contributions.map((c) => c.model) : [finding.model])].filter(Boolean);
+    return {
+        id: thread.threadId,
+        title: first.replace(/^#+\s*/, "").replace(/`/g, ""),
+        body,
+        category: finding.category === "bug" ? "Bug" : finding.category === "simplification" ? "Simplification" : finding.category === "suggestion" ? "Suggestion" : "Issue",
+        severity: Object.hasOwn(FINDING_SEVERITIES, finding.severity) ? finding.severity : "unknown",
+        criticality: finding.criticality ?? null,
+        criticalityNote: finding.criticality ? "Consequence if left unfixed. Median reviewer rating; see individual votes under Evidence & attribution."
+            : finding.votes?.some((v) => v.criticality === null) ? "Insufficient evidence to rate the consequence. See the reviewers' reasons under Evidence & attribution."
+                : "This finding has no recorded criticality rating. Merge priority and confidence do not determine criticality.",
+        file: anchor?.path ?? "Review-wide",
+        location: anchor?.path ? `${anchor.path}${anchor.startLine != null ? `:${anchor.startLine}${anchor.endLine && anchor.endLine !== anchor.startLine ? `–${anchor.endLine}` : ""}` : ""}` : "Review-wide · no file anchor",
+        code: lines.slice(0, 24).join("\n"),
+        codeLabel: anchor?.selectedLines?.length ? "Selected code at review time" : "Saved diff at review time",
+        codeTruncated: lines.length > 24,
+        revision: finding.revisionId,
+        disposition: resolution ? resolutionLabel : thread.status === "active" ? (outstanding ? "Open" : "Discussion only")
+            : thread.status === "wontfix" ? "Won't fix" : thread.status === "resolved" ? "Resolved" : "Closed",
+        dispositionNote: resolution ? "An agent reported this finding addressed. Its notes and evidence are under Outcome; the canvas does not independently verify them."
+            : thread.status === "active" ? "No code change has been reported." : "Closed without a reported code change.",
+        open: outstanding,
+        resolution,
+        contributors,
+        rating: finding.usefulness ?? (finding.triage?.decision === "fix" ? "useful" : finding.triage?.decision === "skip" ? "not-useful" : "unrated"),
+        assessmentLabel: ASSESSMENTS[finding.assessment] ?? "Assessment not recorded",
+        ...confidenceOf(finding),
+        estimate: estimatesLines && finding.category === "simplification" ? estimateView(finding.lineEstimate) : null,
+        approval: findingApproval(thread, currentRevisionId),
+        thread,
+    };
+}
+// Why the open findings were not applied, in the order a person would look: the review's mode, then what consensus did.
+function whyNotApplied(run, pending) {
+    if (!discussesFindings(run.triageMode))
+        return "This review was read-only, so no one decided what to fix.";
+    const triage = run.triage;
+    if (triage?.state === "failed")
+        return `The consensus session could not decide what to fix${triage.error ? `: ${triage.error}` : "."}`;
+    if (!triage || triage.state !== "completed")
+        return triage ? "The consensus session is still deciding what to fix." : "The consensus session recorded no decisions.";
+    if (run.triageMode === "ask")
+        return "Your setting asks you before fixing, so nothing was applied automatically.";
+    if (run.triageMode === "required")
+        return "This run automatically approves only recommended Required and Critical fixes. Other eligible findings can be approved manually.";
+    const count = (decision) => pending.filter((f) => f.thread.agentReview?.triage?.decision === decision).length;
+    const parts = [[count("skip"), "skipped"], [count("ask"), "need your input"], [count("fix"), "marked to fix but not approved"],
+        [pending.filter((f) => !f.thread.agentReview?.triage).length, "got no decision"]]
+        .flatMap(([n, label]) => n ? [`${n} ${label}`] : []);
+    return `Consensus decided not to apply these automatically: ${parts.join(", ")}.`;
+}
+function nextStepOf(run, findings) {
+    const pending = findings.filter((f) => f.open && f.approval.state !== "approved");
+    if (!pending.length)
+        return null;
+    const eligible = pending.filter((f) => (f.approval.state === "ready" || f.approval.state === "revalidate") && f.rating !== "not-useful");
+    const ready = eligible.map((f) => f.id);
+    const recheck = eligible.filter((f) => f.approval.state === "revalidate").map((f) => f.id);
+    if (ready.length)
+        return { kind: "ready", ready, recheck, open: pending.length, reason: whyNotApplied(run, pending) };
+    return { kind: "blocked", ready: [], recheck: [], open: pending.length,
+        reason: `${whyNotApplied(run, pending)} Nothing here can be applied in bulk; open a finding to approve or discuss it.` };
+}
+function statusOf(run, findings, outstanding) {
+    if (run.state === "stopping")
+        return { state: "stopping", label: "Stopping…" };
+    if (run.state === "sending" || run.state === "queued" || run.state === "running")
+        return { state: run.state, label: "Running" };
+    if (run.state === "completed") {
+        const pending = findings.filter((thread) => outstanding.has(thread.threadId));
+        const deliveries = pending.flatMap((thread) => thread.messages.filter((m) => m.author === "user").map((m) => m.delivery?.state));
+        if (deliveries.includes("processing"))
+            return { state: "fixing", label: "Fixes in progress" };
+        if (deliveries.includes("queued") || deliveries.includes("saving"))
+            return { state: "fixes-queued", label: "Fixes queued" };
+        if (run.triage?.state === "requested" || run.triage?.state === "discussing")
+            return { state: "triaging", label: "Deciding fixes" };
+        if (pending.length || run.triage?.state === "failed")
+            return { state: "needs-attention", label: "Needs attention" };
+        return { state: run.state, label: "Completed" };
+    }
+    if (run.state === "partial")
+        return { state: run.state, label: "Incomplete" };
+    if (run.state === "failed")
+        return { state: run.state, label: "Failed" };
+    if (run.state === "stopped")
+        return { state: run.state, label: "Stopped" };
+    return { state: run.state, label: "Closed" };
+}
+const workingMs = (durations) => durations?.length && durations.every((n) => Number.isFinite(n) && n >= 0) ? durations : null;
+// A reviewer's first message is its review; later messages are the discussion and the vote.
+function sessionFigures(run, id) {
+    const record = id ? run.sessionUsage?.[id] : undefined;
+    const durations = workingMs(record?.requestMs);
+    return {
+        ms: durations ? durations.reduce((s, n) => s + n, 0) : null,
+        reviewMs: durations ? durations[0] ?? 0 : null,
+        laterMs: durations ? durations.slice(1).reduce((s, n) => s + n, 0) : null,
+        credits: record && record.status !== "unavailable" ? record.totalNanoAiu ?? null : null,
+        partial: record?.status === "partial",
+    };
+}
+const elapsed = (start, end) => {
+    const ms = Date.parse(end ?? "") - Date.parse(start ?? "");
+    return Number.isFinite(ms) && ms >= 0 ? ms : null;
+};
+// Newer runs estimate each published simplification finding; older runs estimated each agreed Ponytail group.
+function estimatedReduction(run, findings, additions) {
+    const unavailable = (detail) => ({ label: "Not estimated", detail });
+    if (run.state !== "completed" || !run.consensus)
+        return unavailable("A completed consensus review is needed.");
+    if (!additions)
+        return unavailable("No added-line baseline is available for the reviewed revision.");
+    let estimates;
+    if (run.unifiedSimplification) {
+        if (run.focus === "review")
+            return unavailable("This run did not review for simplification.");
+        estimates = findings.filter((f) => f.thread.agentReview?.category === "simplification"
+            && f.thread.agentReview.assessment === "confirmed").map((f) => f.thread.agentReview?.lineEstimate);
+        if (!estimates.length)
+            return unavailable("No confirmed simplification was published.");
+    }
+    else {
+        if (!run.results.length || run.results.some((r) => r.ponytail?.status !== "used"))
+            return unavailable("Not all reviewers assessed simplification.");
+        // Different reviewers can describe the same remedy. Count one complete, conservative estimate per agreed group.
+        estimates = run.consensus.filter((g) => g.kind === "ponytail" && g.votes.length && g.votes.every((v) => v.decision === "agree"))
+            .map((group) => group.sources.flatMap(({ model, index }) => run.results.find((r) => r.model === model)?.ponytail?.benefits[index]?.lineEstimate ?? [])
+            .sort((a, b) => lineSavings(a).saved - lineSavings(b).saved)[0]);
+    }
+    const counted = [];
+    let replaced = 0, replacements = 0;
+    for (const estimate of estimates) {
+        if (!estimate)
+            return unavailable("An agreed simplification has no line estimate. Agreement alone does not quantify savings.");
+        for (const r of estimate.ranges) {
+            if (counted.some((c) => c.path === r.path && c.startLine <= r.endLine && c.endLine >= r.startLine)) {
+                return unavailable("Agreed simplifications replace overlapping lines; their estimates cannot be added independently.");
+            }
+            counted.push(r);
+        }
+        replaced += lineSavings(estimate).replaced;
+        replacements += estimate.replacementLines;
+    }
+    if (replaced > additions)
+        return unavailable("The estimated ranges exceed the reviewed revision's added lines.");
+    const saved = replaced - replacements;
+    const pct = Math.abs(saved) * 100 / additions;
+    const magnitude = pct > 0 && pct < 0.1 ? "<0.1" : String(Number(pct.toFixed(1)));
+    return { label: `Estimated ${magnitude}% ${saved < 0 ? "more" : "fewer"} added lines`,
+        detail: `${replaced} reviewed added lines replaced by an estimated ${replacements}; baseline: ${additions} added lines in ${run.revisionId}. Each agreed simplification counts once. Not a measured saving.` };
+}
+export function agentRunView(review, state, hasDraftReply) {
+    const reviews = agentReviewsView(review, hasDraftReply);
+    const selectedRun = reviews.runs.find((r) => r.run.runId === state.runId) ?? reviews.runs[0];
+    return { reviews, detail: selectedRun ? runDetail(review, reviews, selectedRun, state) : null };
+}
+function runDetail(review, all, selectedRun, state) {
+    const run = selectedRun.run;
+    const unified = run.unifiedSimplification === true;
+    const findings = selectedRun.findings.map((thread) => findingView(thread, unified && run.focus !== "review", review.currentRevisionId, all.outstanding.has(thread.threadId))).sort((a, b) => Number(b.open) - Number(a.open)
+        || (Object.keys(FINDING_SEVERITIES).indexOf(a.severity) + 1 || 99) - (Object.keys(FINDING_SEVERITIES).indexOf(b.severity) + 1 || 99)
+        || criticalityRank(a.criticality) - criticalityRank(b.criticality)
+        || a.file.localeCompare(b.file));
+    const filtered = findings.filter((f) => (state.filter === "all" || (state.filter === "open" ? f.open : f.resolution !== null))
+        && (!state.model || f.contributors.includes(state.model)));
+    const selected = filtered.find((f) => f.id === state.selected) ?? null;
+    const complete = run.state === "completed";
+    // Until consensus has decided (or a legacy run published findings), nothing is kept or rejected yet.
+    const decided = Boolean(run.consensus) || findings.length > 0;
+    const useful = findings.filter((f) => f.rating === "useful").length;
+    const rated = findings.filter((f) => f.rating !== "unrated").length;
+    const humanRated = findings.filter((f) => f.thread.agentReview.usefulness !== undefined).length;
+    const reported = findings.filter((f) => f.resolution !== null).length;
+    const reportWithChecks = findings.filter((f) => f.resolution?.verification?.trim()).length;
+    const open = findings.filter((f) => f.open).length;
+    const active = isActiveAgentRun(run);
+    const models = run.models.map((model, index) => {
+        const result = run.results.find((r) => r.model === model);
+        const contributed = findings.filter((f) => f.contributors.includes(model));
+        // A sub-session reviewer is timed once it reports; until then its working time is still growing.
+        const untimed = run.transport === "sessions" && active && !result?.finishedAt;
+        const session = sessionFigures(run, untimed ? undefined : run.sessions?.reviewers[model]);
+        const working = session.ms;
+        const ms = untimed ? null : working ?? elapsed(run.transport === "sessions" ? run.launches?.[`reviewer:${model}`]?.startedAt
+            : run.workers ? run.createdAt : undefined, result?.finishedAt);
+        const billing = run.reviewerUsage?.[model];
+        const proposals = result?.candidates?.length ?? null;
+        const opportunities = unified ? contributed.filter((f) => f.estimate !== null).length
+            : selectedRun.simplifications.filter((s) => s.threadId && s.reporters.includes(model)).length;
+        const useful = contributed.filter((f) => f.rating === "useful").length;
+        const notUseful = contributed.filter((f) => f.rating === "not-useful").length;
+        return {
+            model, index, proposals, published: contributed.length,
+            sole: contributed.filter((f) => f.contributors.length === 1).length,
+            shared: contributed.filter((f) => f.contributors.length > 1).length,
+            reported: contributed.filter((f) => f.resolution).length,
+            useful, notUseful, unrated: contributed.length - useful - notUseful,
+            rejected: proposals === null || !decided ? null : Math.max(0, proposals - contributed.length),
+            opportunities, ms, reviewMs: working !== null ? session.reviewMs : null, laterMs: working !== null ? session.laterMs : null,
+            timeLabel: working !== null ? "Working time, including discussion" : "Time to initial report",
+            credits: billing?.status !== "unavailable" ? billing?.totalNanoAiu ?? null : null,
+            partial: billing?.status === "partial",
+            summary: result ? result.summary ?? result.error ?? "No coverage or verification summary recorded." : "No report saved.",
+            failed: result?.state === "failed",
+        };
+    });
+    const coordination = run.transport === "sessions"
+        // Coordinator times are shown once the run ends, when they are complete.
+        ? ["root", "consensus"].map((role) => {
+            const figures = sessionFigures(run, run.sessions?.[role]);
+            return { role, ...figures, ms: active ? null : figures.ms, present: Boolean(run.sessions?.[role]) };
+        })
+        : [];
+    const proposalTotal = models.every((m) => m.proposals !== null) ? models.reduce((s, m) => s + (m.proposals ?? 0), 0) : null;
+    const groupTotal = run.consensus?.filter((g) => g.kind === "finding").length ?? null;
+    const severityCounts = [...Object.keys(FINDING_SEVERITIES), "unknown"].flatMap((severity) => {
+        const count = findings.filter((f) => f.severity === severity).length;
+        return count ? [{ severity, label: FINDING_SEVERITIES[severity] ?? "Severity not reported", count }] : [];
+    });
+    const severityGroups = severityCounts.map(({ severity, label }) => ({ severity, label, entries: filtered.filter((f) => f.severity === severity) }))
+        .filter((g) => g.entries.length);
+    // Newer runs publish simplifications as findings; older runs kept them as separately voted Ponytail groups.
+    const simplificationFindings = findings.filter((f) => f.estimate !== null);
+    const opportunityCount = unified ? simplificationFindings.length : selectedRun.simplifications.filter((s) => s.threadId !== null).length;
+    const hasSimplification = unified ? run.focus !== "review" : Boolean(selectedRun.ponytailOutcome || selectedRun.report);
+    // Like findings, simplifications are shown only once the reviewers have voted on them.
+    const simplificationEmpty = run.consensus ? (unified ? "Consensus published no simplifications." : "No simplification proposals were recorded.")
+        : isActiveAgentRun(run) ? "Simplifications appear after the reviewers report, discuss and vote."
+            : run.protocol === "consensus-v1" ? "This run ended before the reviewers voted on simplifications."
+                : "This run did not record votes on simplifications.";
+    // Without votes, each reviewer's own proposals are kept as records rather than presented as results.
+    const unvotedSimplifications = run.consensus ? [] : run.results.flatMap((r) => (r.ponytail?.benefits ?? [])
+        .map((b) => ({ model: r.model, title: b.proposal, body: b.benefit, location: "", evidence: b.evidence ?? null })));
+    return {
+        run, complete, active, decided, stopping: run.state === "stopping", selectedRun, findings, filtered, selected,
+        severityGroups, severityCounts, coordination, proposalTotal, groupTotal,
+        // The client accepts legacy runs recorded without a start time.
+        runs: all.runs.map(({ run: r, countLabel, codeChanged, findings: own }) => ({ id: r.runId,
+            label: [r.revisionId, statusOf(r, own, all.outstanding).label, codeChanged ? "code changed" : "", r.createdAt ? r.createdAt.slice(0, 16).replace("T", " ") : "", countLabel]
+                .filter(Boolean).join(" · ") })),
+        open, reported, reportWithChecks,
+        decisions: decisionsOf(run, selectedRun.findings),
+        status: statusOf(run, selectedRun.findings, all.outstanding),
+        revisionNote: selectedRun.codeChanged
+            ? `This review covers ${run.revisionId}; current code is ${review.currentRevisionId}. Existing approvals are preserved. Each finding is checked against relevant current code before editing; a full rerun is optional.`
+            : null,
+        currentRevisionId: review.currentRevisionId,
+        nextStep: active ? null : nextStepOf(run, findings),
+        resolved: findings.filter((f) => f.thread.status === "resolved").length,
+        useful, rated, humanRated,
+        ratingSource: `${humanRated} human rating${humanRated === 1 ? "" : "s"} · ${rated - humanRated} agent assessment${rated - humanRated === 1 ? "" : "s"} · ${findings.length - rated} unrated`,
+        models, hasSimplification, simplificationEmpty, unvotedSimplifications, simplificationFindings, opportunityCount,
+        reduction: estimatedReduction(run, findings, review.revisions.find((r) => r.revisionId === run.revisionId)?.additions),
+    };
+}

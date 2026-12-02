@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "build:tools": "tsc -p tsconfig.tools.json",
+    "prototype:agent-review": "npm run build:tools && node .build/docs/screenshots/agent-review-prototype-server.mjs",
     "build": "npm run build:tools && node .build/extensions/self-review/scripts/build.mjs",
     "deploy:provider": "npm run build:tools && node .build/extensions/self-review/scripts/deploy-provider.mjs",
     "preview:images": "npm run build && node .build/extensions/self-review/scripts/preview-images.mjs",

@@ -91,6 +91,8 @@ test("the installation-shaped distribution contains executable modules and all b
         "dist/review-commands/explain/SKILL.md",
         "dist/review-commands/learn/SKILL.md",
         "dist/web/app.js",
+        "dist/web/agent-reviews-view.mjs",
+        "dist/web/thread-view.mjs",
         "dist/web/contracts.mjs",
         "dist/web/index.html",
         "dist/web/settings-api.mjs",

@@ -37,6 +37,8 @@ function hasCode(error: unknown, code: string): boolean {
 test("shared options and patch codecs reject untrusted input without type assertions", () => {
     assert.deepEqual(reviewOptions(defaults), { models: defaults.models, focus: "both", intent: defaults.intent });
     assert.deepEqual(agentReviewDefaults(defaults), defaults);
+    assert.deepEqual(agentReviewDefaults({ ...defaults, triageMode: "required" }), { ...defaults, triageMode: "required" });
+    assert.throws(() => agentReviewDefaults({ ...defaults, triageMode: "maybe" }), error => hasCode(error, "invalid_input"));
     assert.deepEqual(settingsPatch({ autoSaveLearnedRules: false, dismissed: false }), {
         autoSaveLearnedRules: false, delivery: undefined, dismissed: false,
         instructionMappings: undefined, expectedInstructionMappings: undefined,

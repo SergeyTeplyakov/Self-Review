@@ -12,10 +12,31 @@ export function isCommentConcurrency(value) {
     return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= COMMENT_CONCURRENCIES.length;
 }
 export const REVIEW_FOCUSES = ["review", "simplify", "both"];
+export const TRIAGE_MODES = ["auto", "required", "ask", "off"];
+export const isTriageMode = (value) => TRIAGE_MODES.some(mode => mode === value);
+export const discussesFindings = (mode) => isTriageMode(mode) && mode !== "off";
+export const ACTIVE_RUN_STATES = ["sending", "queued", "running", "stopping"];
+export const FINDING_RECHECK_OUTCOMES = ["already-fixed", "no-longer-applies"];
+export const isFindingRecheckOutcome = (value) => FINDING_RECHECK_OUTCOMES.some((outcome) => outcome === value);
+export const isAddressedOutcome = (value) => value === "changed" || isFindingRecheckOutcome(value);
+export const CRITICALITY_LEVELS = ["critical", "high", "medium", "low"];
+export const isCriticality = (value) => CRITICALITY_LEVELS.some((level) => level === value);
 export const FUSION_REVIEWER = "copilot-fusion";
 export const SUGGESTED_REVIEWERS = ["mai-code-2", "gpt-6.2-sol", "gpt-6.2-astra"];
 export function isRecord(value) {
     return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+export function isLineEstimate(value) {
+    return isRecord(value) && typeof value.replacementLines === "number" && Number.isSafeInteger(value.replacementLines)
+        && value.replacementLines >= 0 && value.replacementLines <= 1_000_000
+        && Array.isArray(value.ranges) && value.ranges.length <= 20 && value.ranges.every((range) => isRecord(range) && typeof range.path === "string" && range.path.length > 0
+        && typeof range.startLine === "number" && Number.isSafeInteger(range.startLine) && range.startLine > 0
+        && typeof range.endLine === "number" && Number.isSafeInteger(range.endLine) && range.endLine >= range.startLine);
+}
+/** The added lines an estimate replaces, and how many fewer lines the change has once it is applied. */
+export function lineSavings(estimate) {
+    const replaced = estimate.ranges.reduce((n, r) => n + r.endLine - r.startLine + 1, 0);
+    return { replaced, saved: replaced - estimate.replacementLines };
 }
 export function isDeliveryMode(value) {
     return value === "immediate" || value === "batch" || value === "ask";
@@ -66,7 +87,19 @@ export function reviewOptions(input) {
         || new Set(input.skillNames).size !== input.skillNames.length)) {
         throw new ReviewError("invalid_input", "skillNames must contain up to three distinct bundled review skill names.");
     }
+    if (input.triageMode !== undefined && !isTriageMode(input.triageMode)) {
+        throw new ReviewError("invalid_input", "triageMode must be auto, required, ask, or off.");
+    }
+    if (input.transport !== undefined && input.transport !== "sessions" && input.transport !== "background") {
+        throw new ReviewError("invalid_input", "transport must be sessions or background.");
+    }
+    if (input.keepSessions !== undefined && typeof input.keepSessions !== "boolean") {
+        throw new ReviewError("invalid_input", "keepSessions must be true or false.");
+    }
     return { models: [...models], focus: input.focus, intent: typeof input.intent === "string" ? input.intent.trim() : "",
+        ...(input.triageMode !== undefined ? { triageMode: input.triageMode } : {}),
+        ...(input.transport !== undefined ? { transport: input.transport } : {}),
+        ...(input.keepSessions !== undefined ? { keepSessions: input.keepSessions } : {}),
         ...(input.skillNames !== undefined ? { skillNames: [...input.skillNames] } : {}) };
 }
 export function agentReviewDefaults(defaults) {

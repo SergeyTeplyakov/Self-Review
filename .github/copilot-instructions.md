@@ -22,6 +22,13 @@ runtime compatibility; TypeScript execution must not require newer Node-only
 type-stripping support. Commit generated `extensions/self-review/dist/` alongside
 its sources.
 
+# Architecture
+
+Before changing stored review data, provider behavior, or what the canvas
+shows, read [docs/architecture.md](../docs/architecture.md): one shared domain
+model types `review.json`, each screen renders from a view model, and UX and
+business-logic changes land in separate commits.
+
 # Documentation
 
 Every major feature must update `README.md` in the same change: describe what the
@@ -43,7 +50,7 @@ Spec and Standards checks without editing the Overview, worktree, or issues.
 
 # Authorization
 
-Completing a change never implies running paid agent reviews, pushing, opening or
+Completing a change never implies running agent reviews, pushing, opening or
 merging a pull request, replacing or reloading the user-wide provider, or
 publishing a release; each needs its own authorization. Invoking `create-pr`
 authorizes the stages its resolved inputs allow.

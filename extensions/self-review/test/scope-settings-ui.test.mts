@@ -45,6 +45,8 @@ interface DialogState {
     instructionMappings?: Array<{ pathPrefix: string; instructionRoot: string; splitLanguageSpecific: boolean }>;
     revisionId?: string;
     model?: string;
+    transport?: string;
+    keepSessions?: boolean;
 }
 
 interface RuntimeState {
@@ -61,7 +63,7 @@ interface RuntimeState {
     agentReviewAvailable: boolean;
     agentReviewSettingsAvailable: boolean;
     reviewSkillsAvailable: boolean;
-    agentReviewSettings: { models: string[]; focus: string; intent?: string; skipDialog: boolean } | null;
+    agentReviewSettings: { models: string[]; focus: string; intent?: string; skipDialog: boolean; triageMode?: string } | null;
     agentReviewSettingsError?: string;
     agentReviewSuggestedModels?: string[];
     busy?: boolean | null;
@@ -122,6 +124,8 @@ async function loadApp(globals: Record<string, unknown> & { fetch?: MockFetch } 
                 innerHTML: "", textContent: "", className: "", hidden: false, inert: false, scrollTop: 0,
                 insertAdjacentHTML: (_position: InsertPosition, html: string) => { element.innerHTML = html + element.innerHTML; },
                 focus: () => focused.push(selector),
+                // Page-level mock nodes sit outside any fold.
+                closest: (ancestor: string) => ancestor.startsWith("details") ? null : element,
                 setSelectionRange: (start: number, end: number) => { element.selectionRange = [start, end]; },
             });
             nodes.set(selector, element);
@@ -253,7 +257,7 @@ test("tree root and root folder use the repository identity, retaining the check
     for (const name of ["Self-Review", "local-repo", "Repo <name>"]) {
         app.state.settings = settingsFixture({ repoName: name });
         const escaped = name.replace("<", "&lt;").replace(">", "&gt;");
-        const tree = app.run<string>('(() => { const out = []; treeHtml(buildTree([]), 0, out); return out.join(""); })()');
+        const tree = app.run<string>('(() => { const out = []; treeHtml(buildTree([]), 0, out, new Map()); return out.join(""); })()');
         assert.ok(tree.includes(`<span class="name">${escaped}</span>`));
         assert.ok(tree.includes('title="C:\\worktrees\\generated-workspace-id'));
         assert.ok(app.run<string>('folderView("")').includes(`<span class="path">${escaped}</span>`));
@@ -540,7 +544,7 @@ test("tree rows and file headers reveal the file in the platform file manager an
     app.state.review = reviewFixture();
     const file = { path: "src/a b.ts", status: "modified", additions: 1, deletions: 0, hunks: [] };
     app.state.snapshot = { revisionId: "r1", files: [file] };
-    const tree = app.run<string>(`(() => { const out = []; treeHtml(buildTree(${JSON.stringify([file])}), 0, out); return out.join(""); })()`);
+    const tree = app.run<string>(`(() => { const out = []; treeHtml(buildTree(${JSON.stringify([file])}), 0, out, new Map()); return out.join(""); })()`);
     assert.match(tree, /<button type="button" class="reveal-file tree" data-action="reveal-file" data-path="src\/a b\.ts" title="Reveal in File Explorer" aria-label="Reveal in File Explorer: src\/a b\.ts" tabindex="-1">/);
     assert.match(app.run<string>(`revealButtonHtml("x.ts", "head")`), /class="reveal-file head"[^>]*title="Reveal in File Explorer"(?![^>]*tabindex)/);
     app.run(`globalThis.navigator = { platform: "MacIntel" }`);
@@ -633,6 +637,26 @@ test("an outdated thread keeps its unfinished reply visible and labels it if man
     assert.match(html(), /aria-expanded="false">Show/);
     await clicker(app)("toggle", { thread: "t1" });
     assert.match(html(), /aria-expanded="true">Hide/);
+});
+
+test("a changed agent-finding anchor stays expanded and offers rechecking without declaring the claim obsolete", async () => {
+    const app = await loadApp();
+    app.state.review = reviewFixture({ currentRevisionId: "r2", threads: [{
+        threadId: "t1", kind: "line", status: "active",
+        location: { path: "src/a.cs", side: "new", startLine: 10, endLine: 10, state: "outdated" },
+        messages: [{ messageId: "m1", author: "agent", body: "Check the caller.", createdAt: "2026-01-01T00:00:00Z" }],
+        agentReview: { runId: "run", revisionId: "r1", model: "reviewer", category: "bug", severity: "required",
+            assessment: "confirmed", evidence: { source: "caller", baseline: "base", validation: "checked" } },
+    }] });
+    app.state.snapshot = { revisionId: "r2", files: [] };
+    const html = () => app.run<string>("threadHtml(state.review.threads[0])");
+    assert.match(html(), /aria-expanded="true">Hide/);
+    assert.match(html(), />Original code changed<\/span>/);
+    assert.match(html(), /data-action="approve-finding"[^>]*data-revalidate="true"[^>]*>Recheck &amp; apply/);
+    assert.doesNotMatch(html(), />Outdated<\/span>/);
+    await clicker(app)("toggle", { thread: "t1" });
+    assert.match(html(), /aria-expanded="false">Show/);
+    assert.equal(app.state.review.threads[0].status, "active");
 });
 
 test("an unposted reply can be recovered when its thread is outside the current view", async () => {
@@ -747,12 +771,12 @@ test("status shows the parallel limit separately from queued, running and applyi
     app.state.busy = true;
     const status = () => { app.run("renderTop()"); return app.node("#top").innerHTML; };
     assert.match(status(), /Parallelism: 4/);
-    assert.match(status(), /Copilot working · 1 queued · 2 running/);
+    assert.match(status(), /Copilot working · comments: 1 queued · 2 running/);
     app.state.review.threads[0].messages = [{ delivery: { state: "processing", parallelPhase: "applying" } }];
     assert.match(status(), /0 queued · 0 running · 1 applying/);
     app.state.review.threads[0].messages = [{ delivery: { state: "queued", parallel: true } }];
     const waiting = status();
-    assert.match(waiting, /Copilot busy · 1 queued · 0 running/, "a busy conversation that has not started a comment is not working on it");
+    assert.match(waiting, /Copilot busy · comments: 1 queued · 0 running/, "a busy conversation that has not started a comment is not working on it");
     assert.doesNotMatch(waiting, /Copilot working/);
     assert.match(waiting, /title="Copilot is finishing other work in this conversation\. Queued comments start when it picks them up\."/);
     app.state.review.threads = [];
@@ -980,16 +1004,26 @@ test("agent review is opt-in and its dialog collects models, focus, and guidance
     app.state.view = { type: "agent-comments" };
     app.run("renderTop(); renderMain()");
     assert.match(app.node("#top").innerHTML, /data-action="agent-review"[^>]*>Run agentic review/);
-    assert.match(app.node("#main").innerHTML, /data-action="agent-review"/);
+    assert.doesNotMatch(app.node("#main").innerHTML, /data-action="agent-review"/, "the top bar holds the only launcher");
     const click = clicker(app);
     await click("agent-review");
     const d = required(app.state.dialog);
     assert.equal(d.type, "agent-review");
-    assert.equal(d.models, "", "no paid model is implicitly selected");
+    assert.equal(d.models, "", "no model is implicitly selected");
     assert.equal(d.intent, "");
     assert.equal(d.revisionId, "r1");
     assert.match(app.node("#dialog").innerHTML, /may consume credits/);
-    assert.match(app.node("#dialog").innerHTML, /No files are changed until you approve/);
+    assert.match(app.node("#dialog").innerHTML, /value="auto" selected>Apply all eligible findings/);
+    await app.run("onChange")({ target: { name: "review-triage", value: "required" } });
+    assert.equal(app.run<{ triageMode: string }>("agentReviewOptions(state.dialog)").triageMode, "required");
+    assert.match(app.node("#dialog").innerHTML, /Read-only review; no triage or fixes/);
+    assert.match(app.node("#dialog").innerHTML, /value="sessions" selected>Review sub-sessions: a root, one per model, and a consensus session/);
+    assert.match(app.node("#dialog").innerHTML, /name="review-keep-sessions" checked/);
+    await app.run("onChange")({ target: { name: "review-transport", value: "background" } });
+    assert.equal(d.transport, "background");
+    assert.doesNotMatch(app.node("#dialog").innerHTML, /review-keep-sessions/, "keeping sessions applies only to sub-session runs");
+    assert.equal(app.run<{ keepSessions?: boolean }>("agentReviewOptions(state.dialog)").keepSessions, undefined);
+    await app.run("onChange")({ target: { name: "review-transport", value: "sessions" } });
     assert.match(app.node("#dialog").innerHTML, /role="dialog".*aria-modal="true"/);
     assert.match(app.node("#dialog").innerHTML, /Goal, spec, or review guidance \(optional\)/);
     assert.match(app.node("#dialog").innerHTML, /Bundled review skills are unavailable in this build/);
@@ -1029,7 +1063,7 @@ test("built-in reviewer suggestions prefill only without saved or previous choic
     assert.equal(dialog(app).models, "model-saved", "saved defaults win over the previous run");
     await click("dialog-cancel");
     app.state.review = reviewFixture({ agentReviews: [{ runId: "ar-fusion", state: "running", focus: "both", revisionId: "r1", models: ["model-a", "copilot-fusion"], results: [] }] });
-    const html = app.run("agentReviewsHtml()");
+    const html = app.run("agentActivityPanelHtml(state.review.agentReviews)");
     assert.match(activityRow(html, "ar-fusion", "copilot-fusion")[1] ?? "", /^Awaiting result from the Copilot Fusion child session\./);
     assert.equal(activityRow(html, "ar-fusion", "model-a")[2], "Reviewing");
     assert.equal(posts.length, 0);
@@ -1063,21 +1097,63 @@ test("the prominent review action and agent-comment counts include findings, not
     app.run("renderLoadStatus()");
     assert.doesNotMatch(app.node("#review-status-controls").innerHTML, /Delivery:|Auto-save learned rules:/, "preferences live in Settings, not the status bar");
     const side = app.node("#side").innerHTML;
-    assert.match(side, /data-view="overview".*<span class="count"[^>]*>2<\/span><span class="name">Agent reviews<\/span>/);
+    const agentNav = required(side.match(/data-view="agent-comments"[^>]*>(.*?)<\/div>/)?.[1]);
+    assert.match(agentNav, /<span class="name">Agent reviews<\/span>.*class="discussion-total"[^>]*>0\/2 discussions<\/span>/, "the total includes closed findings, not human threads or replies");
+    assert.doesNotMatch(agentNav, /class="count"/, "unverified findings and discussion alone carry no work badge");
     assert.match(side, /Files \(\d+\)<\/div><div class="tree-scope"><span class="seg" role="group" aria-label="Review scope">.*data-scope="all".*data-scope="pending"/s);
     assert.doesNotMatch(app.run("overviewView()"), /agent-review-run|Review runs|<h2>Revisions/, "Overview omits agent review runs and the revisions list");
-    assert.match(app.run("agentCommentsView()"), /1 active, 1 closed or resolved; 1 from older revisions/);
-    assert.match(app.run("agentCommentsView()"), /<div class="agent-reviews-heading"><h2>Agent reviews<\/h2><button class="primary agent-review-launch"[^>]*>Run agentic review/);
+    assert.match(app.run("agentCommentsView()"), /<h3>Other agent comments<\/h3>.*data-thread-id="one".*<details class="agent-review-closed"[^>]*><summary>1 resolved or closed comment<\/summary>.*data-thread-id="two"/s,
+        "findings whose run is no longer recorded still show, closed ones folded");
+    assert.match(app.run("agentCommentsView()"), /^<h2>Agent reviews<\/h2>/);
+    assert.doesNotMatch(app.run("agentCommentsView()"), /agent-review-launch|data-action="agent-review"/, "the header's button is the only launcher");
     assert.doesNotMatch(app.run("agentCommentsView()"), /Reply to human feedback/);
     await clicker(app)("nav", { view: "agent-comments" });
     assert.equal(required(app.state.view).type, "agent-comments");
-    assert.match(app.node("#main").innerHTML, /<h2>Agent reviews<\/h2>.*Agent comments \(<span aria-live="polite">2<\/span>\)/);
+    assert.match(app.node("#main").innerHTML, /<h2>Agent reviews<\/h2>.*<h3>Other agent comments<\/h3>/s);
     app.state.review = reviewFixture({ agentReviews: [{ runId: "ar-running", state: "running", focus: "review", revisionId: "r1", models: ["model-a"], results: [] }] });
     app.run("renderTop()");
     assert.match(app.node("#top").innerHTML, /data-action="agent-activity-toggle"[^>]*>Agentic review running/);
     assert.doesNotMatch(app.node("#top").innerHTML, /data-action="agent-review"/, "a new review cannot start while one is active");
-    assert.match(app.run("agentCommentsView()"), /data-action="agent-activity-toggle"[^>]*>Agentic review running/);
-    assert.equal(app.run("agentComments().length"), 0, "scope switches never carry another scope's counts");
+    assert.doesNotMatch(app.run("agentCommentsView()"), /agent-activity-toggle/, "the page has no second control for the running review");
+    assert.match(app.run("agentCommentsView()"), /class="ar-pill"[^>]*>0\/0 discussions<\/span>/);
+    assert.equal(app.run("currentAgentReviews().outstanding.size"), 0, "scope switches never carry another scope's counts");
+});
+
+test("active/total discussion counters retain history and share the same semantics across surfaces", async () => {
+    const app = await loadApp();
+    const path = "src/change.ts";
+    const file = { path, status: "modified", additions: 1, deletions: 1, hunks: [] };
+    app.state.snapshot = { files: [file] };
+    const current = { runId: "current", revisionId: "r1", state: "completed", models: ["a"], results: [] };
+    const finding = (id: string, runId: string, locationState: string, approved = false) => ({
+        threadId: id, kind: "file", status: "active", location: { path, state: locationState }, messages: [],
+        agentReview: { runId, revisionId: "r1", model: "a", category: "bug", severity: "required", assessment: "confirmed", evidence,
+            ...(approved ? { approvalMessageId: "approval" } : {}) },
+    });
+    const pending = finding("accepted", "old", "outdated", true);
+    app.state.review = reviewFixture({ currentRevisionId: "r2", agentReviews: [{ ...current, runId: "old" }, current],
+        threads: [finding("superseded", "old", "current"), finding("lost-anchor", "current", "outdated"), pending,
+            { kind: "overview", threadId: "question", status: "active", messages: [{ author: "agent", outcome: "needs-input" }] },
+            { kind: "overview", threadId: "answered", status: "active", messages: [{ author: "agent", outcome: "answered" }] }] });
+    const counts = () => {
+        app.run("renderSide()");
+        assert.doesNotMatch(app.node("#side").innerHTML, /class="count"/, "no separate badge repeats the active count");
+        return [...app.node("#side").innerHTML.matchAll(/class="discussion-total"[^>]*>([^<]*)<\/span>/g)].map(m => m[1]);
+    };
+    assert.deepEqual(counts(), ["1/2 discussions", "1/3 discussions", "1/3 discussions", "1/3 discussions", "1/3 discussions"]);
+    assert.match(app.node("#side").innerHTML, /title="1 active \/ 3 total discussions\./);
+    app.run('state.fileFold.set("src/change.ts", true)');
+    assert.match(app.run('folderView("src")'), /class="discussion-total"[^>]*>1\/3 discussions<\/span>/);
+    app.state.review.threads[2]!.messages.push({ author: "agent", outcome: "changed", verification: "Regression passed." });
+    app.state.review.threads[3]!.status = "resolved";
+    assert.deepEqual(counts(), ["0/2 discussions", "0/3 discussions", "0/3 discussions", "0/3 discussions", "0/3 discussions"],
+        "completion changes only the active count; replies do not increase the total");
+    assert.match(app.run('folderView("src")'), /class="discussion-total"[^>]*>0\/3 discussions<\/span>/);
+    assert.doesNotMatch(app.run('folderView("src")'), /class="count"/, "folded file headers share the sidebar semantics");
+    app.state.review.threads[3]!.status = "active";
+    assert.deepEqual(counts(), ["1/2 discussions", "0/3 discussions", "0/3 discussions", "0/3 discussions", "0/3 discussions"],
+        "reopening the question restores active work without adding a discussion");
+    assert.equal(app.state.review.threads.length, 5);
 });
 
 test("saved user choices prefill configuration and save-only never starts a review", async () => {
@@ -1101,7 +1177,7 @@ test("saved user choices prefill configuration and save-only never starts a revi
     assert.match(app.node("#dialog").innerHTML, /User defaults for all repositories/);
     await app.run("onChange")({ target: { name: "review-skip-dialog", checked: false } });
     await clicker(app)("agent-review-save-defaults");
-    assert.deepEqual(posts, [["/api/agent-review-settings", { defaults: { ...defaults, skipDialog: false } }]]);
+    assert.deepEqual(posts, [["/api/agent-review-settings", { defaults: { ...defaults, skipDialog: false, triageMode: "off", transport: "sessions", keepSessions: true } }]]);
     assert.equal(app.state.dialog, null);
     assert.equal(required(app.state.agentReviewSettings).skipDialog, false);
     await clicker(app)("agent-review");
@@ -1215,7 +1291,7 @@ test("saving user defaults remains available after the review scope or revision 
         app.state.review = reviewFixture(change);
         await app.run("startAgentReview(true)");
         assert.deepEqual(posts, [["/api/agent-review-settings", {
-            defaults: { models: ["model-a"], focus: "review", intent: "", skipDialog: false },
+            defaults: { models: ["model-a"], focus: "review", intent: "", skipDialog: false, triageMode: "auto", transport: "sessions", keepSessions: true },
         }]]);
         assert.equal(app.state.dialog, null);
         assert.match(app.node("#toast").textContent, /User defaults saved\. No review was started/);
@@ -1242,13 +1318,13 @@ test("one-click failures surface errors and release the button even if reloading
         await clicker(app)("agent-review");
         assert.equal(app.state.startingReview, false);
         assert.equal(app.state.dialog, null);
-        const reviews = app.node("#main").innerHTML;
+        const reviews = app.node("#top").innerHTML;
         assert.match(reviews, /data-action="agent-review"[^>]*>Run agentic review/);
         assert.doesNotMatch(reviews, /data-action="agent-review"[^>]*disabled/);
-        assert.equal(app.node("#main").scrollTop, 42, "redrawing the launcher preserves the current main-view scroll position");
+        assert.equal(app.node("#main").scrollTop, 42, "redrawing the header preserves the current main-view scroll position");
         assert.equal(app.node("#toast").textContent, reloadFails ? "State reload failed" : "Review could not be queued");
         assert.match(app.node("#toast").className, /error/);
-        if (reloadFails) assert.match(reviews, /data-composer="preserved-draft"/, "pinned comment drafts remain visible after the failed reload");
+        if (reloadFails) assert.match(app.node("#main").innerHTML, /data-composer="preserved-draft"/, "pinned comment drafts remain visible after the failed reload");
     }
 });
 
@@ -1331,7 +1407,7 @@ test("agent review start sends selected models and pinned revision and preserves
     dialog(app).focus = "both";
     dialog(app).intent = "Use Addy's skills if installed.";
     await app.run("startAgentReview()");
-    assert.deepEqual(posts, [["/api/agent-reviews", { models: ["model-a", "model-b"], focus: "both", intent: "Use Addy's skills if installed.", revisionId: "r1" }]]);
+    assert.deepEqual(posts, [["/api/agent-reviews", { models: ["model-a", "model-b"], focus: "both", intent: "Use Addy's skills if installed.", revisionId: "r1", triageMode: "auto", transport: "sessions", keepSessions: true }]]);
     assert.equal(dialog(app).saving, false);
     assert.match(app.node("#dialog").innerHTML, /role="alert">Selected model unavailable/);
     app.state.review.reviewId = "different-scope";
@@ -1349,33 +1425,146 @@ test("agent review results distinguish findings, assessments, limits, and missin
             models: ["model-a", "<bad-model>", "model-c", "model-d"],
             results: [
                 { model: "model-a", state: "completed", threadIds: [], summary: "<coverage>: spec unavailable; tests not run." },
-                { model: "<bad-model>", state: "failed", error: "<failed>" },
+                { model: "<bad-model>", state: "failed", error: "<failed>", threadIds: [] },
                 { model: "model-d", state: "completed", threadIds: ["t1", "t2", "t3", "t4"] },
             ],
         }],
-        threads: [
-            { threadId: "t1", agentReview: { assessment: "confirmed" } },
-            { threadId: "t2", agentReview: { assessment: "pre-existing" } },
-            { threadId: "t3", agentReview: { assessment: "rejected" } },
-            { threadId: "t4", agentReview: {} },
-        ],
+        threads: [["t1", "confirmed"], ["t2", "pre-existing"], ["t3", "rejected"], ["t4", undefined]].map(([threadId, assessment]) => ({
+            threadId, kind: "overview", status: "active", messages: [],
+            agentReview: { runId: "ar-one", model: "model-d", revisionId: "r0", category: "bug", severity: "required", ...(assessment ? { assessment } : {}) },
+        })),
     });
-    const html = app.run("agentReviewsHtml()");
-    assert.equal(activityRow(html, "ar-one", "model-a")[2], "Completed · 0 published");
-    assert.equal(activityRow(html, "ar-one", "&lt;bad-model&gt;")[2], "Failed (&lt;failed&gt;)");
-    assert.equal(activityRow(html, "ar-one", "model-c")[2], "Reviewing");
-    assert.equal(activityRow(html, "ar-one", "model-d")[2], "Completed · 4 published");
-    assert.match(html, /1 confirmed, 1 pre-existing, 1 rejected, 1 unverified/);
+    const panel = app.run("agentActivityPanelHtml(state.review.agentReviews)");
+    const html = app.run("agentCommentsView()");
+    const expected: Array<[string, string]> = [["model-a", "Completed · 0 published"], ["&lt;bad-model&gt;", "Failed (&lt;failed&gt;)"],
+        ["model-c", "Reviewing"], ["model-d", "Completed · 4 published"]];
+    for (const [model, status] of expected) {
+        assert.equal(activityRow(panel, "ar-one", model)[2], status);
+        assert.deepEqual(modelStatus(html, model), activityRow(panel, "ar-one", model), "the page row says what the panel says");
+    }
     assert.match(html, /&lt;coverage&gt;: spec unavailable; tests not run/);
-    assert.match(html, /Goal \/ spec \/ guidance: &lt;goal&gt;/);
+    assert.match(html, /Goal and guidance given to reviewers: &lt;goal&gt;/);
     assert.match(html, /No coverage or verification summary recorded/);
-    assert.match(html, /older diff/);
-    assert.match(html, /does not stop agents already running/);
+    assert.doesNotMatch(html, /No review has run on/);
+    assert.match(html, /wait for its reviewers to finish before starting another/);
     assert.doesNotMatch(html, /<bad-model>|<failed>|<coverage>|<goal>/);
 });
 
 const activityRow = (html: string, runId: string, model: string) => html.match(new RegExp(`<li class="agent-activity-row" data-phase="(\\w+)" data-run="${runId}" data-model="${model}">`
     + `.*?<span class="agent-activity-status" title="([^"]*)">([^<]*)</span>`))?.slice(1) ?? [];
+// The Agent reviews page: a model's status under its name, as [phase, detail, status], and its table cells.
+const modelRow = (html: string, model: string) => html.match(new RegExp(`<tr class="[^"]*" data-model="${model}"><th scope="row">.*?</tr>`, "s"))?.[0] ?? "";
+const modelStatus = (html: string, model: string) => modelRow(html, model)
+    .match(/<small class="ar-model-status" data-phase="(\w+)" title="([^"]*)">([^<]*)<\/small>/)?.slice(1) ?? [];
+const roleRow = (html: string, role: string) => html.match(new RegExp(`<tr class="ar-join" data-role="${role}">.*?</tr>`, "s"))?.[0] ?? "";
+const totalRow = (html: string) => html.match(/<tr class="ar-total">.*?<\/tr>/s)?.[0] ?? "";
+const rowCells = (row: string) => [...row.matchAll(/<td[^>]*>(.*?)<\/td>/gs)]
+    .map((cell) => (cell[1] ?? "").replace(/<span class="ar-(?:bar|meter)".*$/s, "").replace(/<[^>]+>/g, "").trim());
+const modelCells = (html: string, model: string) => rowCells(modelRow(html, model));
+
+test("a direct reviewer is running until its report is ready; a failed run never implies a saved report", async () => {
+    const app = await loadApp();
+    const run = { runId: "ar-direct", state: "running", protocol: "consensus-v1", focus: "both", revisionId: "r1", createdAt: "2026-01-01T00:00:00Z",
+        models: ["model-a", "model-b"], workers: { "model-a": "task-a", "model-b": "task-b" }, results: [] as unknown[], finishedAt: undefined as string | undefined };
+    app.state.review = reviewFixture({ agentReviews: [run] });
+    const page = () => app.run("agentCommentsView()");
+    const row = (model: string) => {
+        const status = activityRow(app.run("agentActivityPanelHtml(state.review.agentReviews)"), run.runId, model);
+        assert.deepEqual(modelStatus(page(), model), status, "the page row says what the panel says");
+        return status[2];
+    };
+    const time = (model: string) => modelCells(page(), model)[2];
+    assert.equal(row("model-a"), "Running");
+    assert.equal(time("model-a"), "—");
+    run.results.push({ model: "model-a", state: "completed", candidates: [], threadIds: [], finishedAt: "2026-01-01T00:01:38Z" });
+    assert.equal(row("model-a"), "Report ready · 0 findings · awaiting consensus");
+    assert.equal(time("model-a"), "1m 38s");
+    assert.equal(row("model-b"), "Running");
+    assert.doesNotMatch(page(), /Duration:/);
+    run.finishedAt = "2026-01-01T00:02:07Z";
+    assert.match(page(), /Duration: 2m 7s/);
+    delete (run as { workers?: unknown }).workers;
+    assert.equal(time("model-a"), "—", "a conversation-mediated run may have queued, so its per-model time is unknown");
+    run.finishedAt = undefined;
+    run.state = "failed";
+    run.results = [];
+    assert.equal(modelStatus(page(), "model-a")[2], "No report saved");
+    assert.match(page(), /class="ar-run-state" data-state="failed">Failed</);
+});
+
+test("failed and withdrawn history never looks pending, while an older live run still owns both launch buttons", async () => {
+    const app = await loadApp();
+    app.state.agentReviewAvailable = true;
+    app.state.busy = true;
+    app.state.settings = { ...settingsFixture(), commentConcurrency: 4 };
+    const stopped = { runId: "stopped", state: "stopped", revisionId: "r0", focus: "both", models: ["a"], results: [], transportState: "withdrawn" };
+    const direct = { runId: "direct", state: "failed", revisionId: "r0", focus: "both", models: ["b"], results: [], workers: { b: "task-b" } };
+    app.state.review = reviewFixture({ currentRevisionId: "r1", agentReviews: [stopped, direct] });
+    const top = () => { app.run("renderTop()"); return app.node("#top").innerHTML; };
+    const page = () => app.run("agentCommentsView()");
+    assert.match(top(), /Run agentic review/);
+    assert.match(top(), /Last review failed · r0/);
+    assert.doesNotMatch(top(), /0 queued · 0 running/);
+    assert.doesNotMatch(page(), /No review has run on/);
+    assert.match(page(), /<option value="direct" selected>r0 · Failed · code changed · 0\/0 discussions<\/option><option value="stopped">r0 · Stopped · code changed · 0\/0 discussions<\/option>/,
+        "the newest run is shown first; older runs are picked from the list");
+    assert.match(page(), /class="ar-run-state" data-state="failed">Failed<\/strong>/);
+    app.run('agentRunState.runId = "stopped"');
+    assert.equal(modelStatus(page(), "a")[2], "Not started");
+    app.run('agentRunState.runId = "direct"');
+    assert.equal(modelStatus(page(), "b")[2], "No report saved");
+    assert.doesNotMatch(page(), /Not completed|may still be running/i);
+    direct.state = "running";
+    assert.match(top(), /Agentic review running/);
+    assert.doesNotMatch(top(), /Last review failed/);
+    assert.match(page(), /<strong class="ar-run-state" data-state="running">Running<\/strong>/);
+    assert.equal(modelStatus(page(), "b")[2], "Running");
+    assert.doesNotMatch(page(), /No agentic review is running/);
+    direct.state = "stopping";
+    assert.match(top(), /Stopping agentic review/);
+    assert.match(page(), /data-state="stopping">Stopping…<\/strong>/);
+    direct.state = "stopped";
+    assert.match(top(), /Run agentic review/);
+    assert.doesNotMatch(top(), /Last review failed/);
+    assert.equal(modelStatus(page(), "b")[2], "Stopped");
+});
+
+test("a failed replacement keeps the last completed run's work in the picker and its closed findings last", async () => {
+    const app = await loadApp();
+    const run = { runId: "with-comments", state: "completed", revisionId: "r23", focus: "review", models: ["a"], results: [] };
+    const finding = (threadId: string, status: string) => ({
+        threadId, kind: "overview", status, messages: [], agentReview: { runId: run.runId, revisionId: "r23", severity: "required", assessment: "confirmed", evidence },
+    });
+    const threads = [finding("f1", "active"), finding("f2", "active"), finding("f3", "closed")];
+    app.state.review = reviewFixture({ currentRevisionId: "r70", threads, agentReviews: [run, { ...run, runId: "newer", state: "failed" }] });
+    const page = () => app.run("agentCommentsView()");
+    const option = () => page().match(/<option value="with-comments"[^>]*>([^<]*)<\/option>/)?.[1];
+    const pill = () => page().match(/<span class="ar-pill"[^>]*>([^<]*)<\/span>/)?.[1];
+    assert.doesNotMatch(page(), /No review has run on/);
+    assert.match(page(), /<option value="newer" selected>r23 · Failed · code changed · 0\/0 discussions<\/option>/, "the newest run is shown first without losing its actual result");
+    assert.equal(option(), "r23 · Needs attention · code changed · 2/3 discussions", "an older run with outstanding findings stands out in the picker");
+    app.run('agentRunState.runId = "with-comments"');
+    assert.equal(pill(), "2/3 discussions");
+    assert.match(page(), /data-value="f1".*data-value="f2".*data-value="f3"[^>]*>.*?<span class="ar-disposition"[^>]*>Closed<\/span>/s, "closed findings follow open ones");
+    app.run('agentRunState.filter = "open"');
+    assert.doesNotMatch(page(), /data-value="f3"/, "the Open filter hides closed findings");
+    app.run('agentRunState.filter = "all"');
+    threads[0]!.status = "resolved";
+    assert.equal(pill(), "1/3 discussions");
+    assert.equal(option(), "r23 · Needs attention · code changed · 1/3 discussions");
+    threads[1]!.status = "closed";
+    assert.equal(pill(), "0/3 discussions");
+    assert.equal(option(), "r23 · Completed · code changed · 0/3 discussions", "closing findings retains both the total and the code-change note");
+    threads[0]!.status = "active";
+    assert.equal(option(), "r23 · Needs attention · code changed · 1/3 discussions", "a reopened finding marks its run again");
+    (threads[0]!.messages as unknown[]).push({ author: "agent", outcome: "changed", body: "Added the timeout.", verification: "Timeout regression passed." });
+    const disposition = () => page().match(/data-value="f1".*?<span class="ar-disposition"[^>]*>([^<]*)<\/span>/s)?.[1];
+    assert.equal(disposition(), "Fixed", "legacy open thread status does not add another completion step to a reported fix");
+    assert.equal(pill(), "0/3 discussions", "legacy open thread status does not imply an outstanding fix");
+    threads[0]!.status = "resolved";
+    assert.equal(disposition(), "Fixed");
+    assert.match(page(), />Addressed · 1</, "the Addressed filter counts reported outcomes");
+});
 
 test("the running button opens a panel listing each active run's models with their phase, without per-model elapsed time", async () => {
     const app = await loadApp();
@@ -1407,7 +1596,7 @@ test("the running button opens a panel listing each active run's models with the
     assert.match(panel, new RegExp(`<h3 id="agent-activity-run-0">correctness · r1</h3><span class="muted">Active · 2 of 4 reported · <span data-elapsed-since="${createdAt}"`));
     const [reportedPhase, reportedTitle, reported] = activityRow(panel, "ar-live", "model-a");
     assert.equal(reportedPhase, "reported");
-    assert.equal(reported, "Reported · 2 findings · awaiting consensus");
+    assert.equal(reported, "Report ready · 2 findings · consensus blocked");
     assert.match(reportedTitle ?? "", /^Reported 2 candidate findings at .+\. Findings are published only after every model reports/);
     const [reviewingPhase, reviewingTitle, reviewing] = activityRow(panel, "ar-live", "model-b");
     assert.equal(reviewingPhase, "reviewing");
@@ -1431,16 +1620,17 @@ test("the running button opens a panel listing each active run's models with the
     app.run("renderTop()");
     const discussing = app.node("#agent-activity-layer").innerHTML;
     assert.match(discussing, /Active · all 2 reported · discussing and voting · <span data-elapsed-since/);
-    assert.equal(activityRow(discussing, "ar-d", "model-a")[2], "Reported · 1 finding · awaiting consensus");
+    assert.equal(activityRow(discussing, "ar-d", "model-a")[2], "Report ready · 1 finding · awaiting consensus");
     assert.doesNotMatch(discussing, /data-phase="discussing"|Discussion and voting/, "no separate discussion row");
 
     const votes = ["model-a", "model-b"].map((model) => ({ model, decision: "agree" }));
     app.state.review = reviewFixture({ agentReviews: [{ runId: "ar-done", state: "completed", protocol: "consensus-v1", focus: "both", revisionId: "r1", createdAt, models: ["model-a", "model-b"],
-        consensus: [{ kind: "finding", votes }, { kind: "ponytail", votes }, { kind: "finding", votes: [votes[0], { model: "model-b", decision: "disagree" }] }],
+        consensus: [{ kind: "finding", sources: [{ model: "model-a", index: 0 }], votes }, { kind: "ponytail", sources: [{ model: "model-a", index: 1 }], votes },
+            { kind: "finding", sources: [{ model: "model-a", index: 2 }], votes: [votes[0], { model: "model-b", decision: "disagree" }] }],
         results: [{ model: "model-a", state: "completed", threadIds: ["t1"] }, { model: "model-b", state: "completed", threadIds: [] }] }] });
     app.run("renderTop()");
     assert.equal(app.node("#agent-activity-layer").innerHTML, "", "a finished run is only on the Agent reviews page");
-    assert.equal(activityRow(app.run("agentReviewsHtml()"), "ar-done", "model-b")[2], "Completed · 1 supported", "an agreeing voter need not be a source");
+    assert.equal(modelCells(app.run("agentCommentsView()"), "model-b")[0], "0/0", "votes do not create useful findings");
 });
 
 test("the activity panel takes focus, closes on Escape, its close button or an outside click, and ticks the run age in place", async () => {
@@ -1457,10 +1647,9 @@ test("the activity panel takes focus, closes on Escape, its close button or an o
     assert.equal(timers.length, baseline, "no ticker while the panel is closed");
     const click = clicker(app);
     const toggle = '[data-action="agent-activity-toggle"]';
-    const triggers = [app.node("#top .agent-review-launch"), app.node("#main .agent-review-launch")];
+    const triggers = [app.node("#top .agent-review-launch")];
     const queryToggles = (selector: string) => selector === toggle ? triggers : [];
     app.document.querySelectorAll = queryToggles;
-    app.node("#main").contains = () => true;
     await click("agent-activity-toggle");
     assert.equal(app.state.agentActivityOpen, true);
     assert.equal(app.focused.at(-1), "#agent-activity-panel");
@@ -1495,14 +1684,14 @@ test("the activity panel takes focus, closes on Escape, its close button or an o
     assert.equal(app.state.agentActivityOpen, false);
     assert.equal(app.node("#agent-activity-panel").hidden, true);
     assert.ok(triggers.every((node) => Reflect.get(node, "ariaExpanded") === "false"));
-    assert.equal(app.focused.at(-1), "#main .agent-review-launch");
+    assert.equal(app.focused.at(-1), "#top .agent-review-launch");
     assert.deepEqual(cleared.slice(clearedBefore), [baseline + 2], "closing stops the ticker");
 
     await click("agent-activity-toggle");
     assert.equal(app.focused.at(-1), "#agent-activity-panel");
     await click("agent-activity-close");
     assert.equal(app.state.agentActivityOpen, false);
-    assert.equal(app.focused.at(-1), "#main .agent-review-launch");
+    assert.equal(app.focused.at(-1), "#top .agent-review-launch");
 
     await click("agent-activity-toggle");
     const focusCount = app.focused.length;
@@ -1536,12 +1725,12 @@ test("the panel closes when the last active run finishes, and the Agent reviews 
     assert.equal(app.node("#agent-activity-layer").innerHTML, "");
     assert.match(app.node("#top").innerHTML, /data-action="agent-review"[^>]*>Run agentic review/);
     assert.equal(app.focused.at(-1), "#top .agent-review-launch", "focus moves to the Run button the running button became");
-    const page = app.run("agentReviewsHtml()");
-    assert.equal(activityRow(page, "ar-1", "model-a")[2], "Completed · 1 published", "without vote records, show the known published count");
-    assert.equal(activityRow(page, "ar-0", "model-b")[2], "Failed (boom)");
+    assert.equal(modelCells(app.run("agentCommentsView()"), "model-a")[0], "—", "missing finding records are not usefulness ratings");
+    app.run('agentRunState.runId = "ar-0"');
+    assert.equal(modelStatus(app.run("agentCommentsView()"), "model-b")[2], "Failed (boom)", "the page keeps finished runs");
 });
 
-test("the Agent reviews page shows the same per-model status as the activity panel", async () => {
+test("the Agent reviews page keeps live errors and report counts while usefulness waits for consensus", async () => {
     const app = await loadApp();
     const createdAt = new Date(Date.now() - 90_000).toISOString();
     const reportedAt = new Date(Date.parse(createdAt) + 45_000).toISOString();
@@ -1559,23 +1748,298 @@ test("the Agent reviews page shows the same per-model status as the activity pan
     ] });
     app.run("renderTop()");
     const top = app.node("#agent-activity-layer").innerHTML;
-    const [running, ended] = app.run("agentReviewsHtml()").split('<div class="card agent-review-run">').slice(1);
+    const running = app.run("agentCommentsView()");
+    app.run('agentRunState.runId = "ar-e"');
+    const ended = app.run("agentCommentsView()");
+    app.run('agentRunState.runId = "ar-p"');
     for (const model of ["model-a", "model-b", "model-c"]) {
         const panel = activityRow(top, "ar-p", model);
         assert.equal(panel.length, 3, `${model} is in the panel`);
-        assert.deepEqual(activityRow(required(running), "ar-p", model), panel, `${model} matches`);
+        assert.deepEqual(modelStatus(running, model), panel, `${model} matches`);
     }
-    assert.equal(activityRow(top, "ar-p", "model-a")[2], "Reported · 1 finding · awaiting consensus");
+    assert.equal(modelCells(running, "model-a")[0], "—", "a proposed finding is not yet a useful published finding");
+    assert.equal(activityRow(top, "ar-p", "model-a")[2], "Report ready · 1 finding · consensus blocked");
     assert.equal(activityRow(top, "ar-p", "model-b")[2], "Failed (quota)");
     assert.equal(activityRow(top, "ar-p", "model-c")[2], "Reviewing");
     assert.equal(activityRow(top, "ar-e", "model-a").length, 0, "a partial run is not active, so only the page lists it");
-    assert.equal(activityRow(required(ended), "ar-e", "model-a")[2], "Completed · 1 published");
-    assert.equal(activityRow(required(ended), "ar-e", "model-d")[2], "Not completed");
-    assert.match(running ?? "", /Coverage and verification.*data-action="agent-review-close"/s, "coverage details and Close review remain");
-    assert.match(ended ?? "", /<p class="err">Timed out\.<\/p>/);
+    assert.equal(modelStatus(ended, "model-a")[2], "Completed · 1 published");
+    assert.equal(modelStatus(ended, "model-d")[2], "No report saved");
+    assert.match(running, /data-action="agent-review-stop"[^>]*>Stop review.*model-a · Coverage & verification/s, "Stop review and coverage details remain");
+    assert.match(ended, /<p class="err">Timed out\.<\/p>/);
+
+    const runs = app.state.review.agentReviews;
+    assert.ok(Array.isArray(runs));
+    const stoppingRun = runs.find((run: { runId: string; state: string }) => run.runId === "ar-p");
+    if (stoppingRun) stoppingRun.state = "stopping";
+    app.run("renderTop()");
+    const stopping = app.run("agentCommentsView()");
+    assert.match(stopping, /Stopping…/);
+    assert.match(stopping, /Retry stop request/);
+    assert.match(app.node("#top").innerHTML, /Stopping agentic review…/);
 });
 
-test("Ponytail run details retain each contributing model's wording and evidence", async () => {
+test("a completed run heads its summary with counts, severities, AI credits and duration, then groups findings by severity", async () => {
+    const app = await loadApp();
+    const finding = (threadId: string, severity: string, status: string, usefulness?: string, category = "bug") => ({
+        threadId, kind: "line", status, messages: [{ messageId: threadId, author: "agent", body: "Finding", createdAt: "2026-01-01" }],
+        agentReview: { runId: "ar-quality", model: "model-a", revisionId: "r1", assessment: "confirmed", severity, category, usefulness, criticality: "high", evidence },
+    });
+    app.state.review = reviewFixture({
+        threads: [
+            finding("required-fixed", "required", "resolved", "useful"),
+            finding("required-open", "required", "active", "not-useful"),
+            finding("optional-open", "optional", "active", undefined, "simplification"),
+        ],
+        agentReviews: [{
+            runId: "ar-quality", state: "completed", focus: "both", revisionId: "r1",
+            createdAt: "2026-01-01T00:00:00Z", finishedAt: "2026-01-01T00:02:06Z",
+            models: ["model-a"], reviewerUsage: { "model-a": { totalNanoAiu: 875_000_000, status: "complete" } },
+            results: [{ model: "model-a", state: "completed", threadIds: ["required-fixed", "required-open", "optional-open"], finishedAt: "2026-01-01T00:01:00Z", summary: "Inspected." }],
+        }],
+    });
+    const html = app.run("agentCommentsView()");
+    const findingsHtml = app.run("state.review.threads.map(threadHtml).join('')");
+    const head = required(html.match(/<section class="ar-dense-head"[^>]*>(.*?)<\/section>/s)?.[1]);
+    assert.match(head, /Needs attention.*1\/3 discussions.*Bugs: 2 · Simplifications: 1.*2 Required.*Total AI credits: 0\.875.*Duration: 2m 6s/s, "AI credits come before the duration, which goes last");
+    assert.doesNotMatch(head, /criticality/i, "the summary uses only merge priority");
+    assert.doesNotMatch(html, /data-criticality=/, "collapsed finding rows do not repeat the second priority scale");
+    assert.doesNotMatch(html, /Quality:|Revision:/, "the Useful column and the run picker replace the quality and revision labels");
+    const table = required(html.match(/<section class="ar-dense-models"[\s\S]*?<\/table>/)?.[0]);
+    const headings = [...required(table.match(/<thead>(.*?)<\/thead>/s)?.[1]).matchAll(/<th[^>]*>(.*?)<\/th>/g)].map(match => match[1]);
+    assert.deepEqual(headings, ["Model", "Useful", "Simplifications", "Time", "AI credits"]);
+    assert.equal(modelCells(html, "model-a").length, 4);
+    assert.equal(modelCells(html, "model-a")[3], "0.875");
+    assert.doesNotMatch(table, /ar-opt|>Proposed<|>Kept<|Only this|>Simpl\.</);
+    assert.match(html, /<h3 title="[^"]*">Required · 2<\/h3>.*<h3 title="[^"]*">Optional · 1<\/h3>/s);
+    assert.doesNotMatch(html, /class="ar-severity"/, "the group heading already says Required or Optional; findings do not repeat it");
+    assert.match(html, /<summary>Review setup · Bugs \+ simplifications<\/summary>/);
+    assert.match(findingsHtml, /data-action="rate-finding" data-thread="required-fixed" data-usefulness="useful" aria-pressed="true"/);
+    assert.match(findingsHtml, /data-action="rate-finding" data-thread="required-open" data-usefulness="not-useful" aria-pressed="true"/);
+    app.run('agentRunState.selected = "required-fixed"');
+    const expanded = app.run<string>("agentCommentsView()");
+    const audit = expanded.indexOf('<details class="ar-audit"');
+    assert.ok(audit > 0);
+    assert.doesNotMatch(expanded.slice(0, audit), /data-criticality=/, "criticality is not repeated in the detail header");
+    assert.match(expanded.slice(audit), /<summary>Evidence & attribution<\/summary>.*data-criticality="high"[^>]*>Criticality: High/s,
+        "the stored consequence rating remains in expanded evidence");
+});
+
+test("the review log summarizes decisions, explains dropped issues with every vote, and folds the review setup", async () => {
+    const app = await loadApp();
+    const finding = (threadId: string, decision?: string) => ({
+        threadId, kind: "line", status: "active", messages: [{ messageId: threadId, author: "agent", body: "Finding", createdAt: "2026-01-01" }],
+        agentReview: { runId: "ar-card", model: "a", revisionId: "r1", assessment: "confirmed", severity: "required", category: "bug", ...(decision ? { triage: { decision } } : {}) },
+    });
+    const candidate = {
+        anchor: { path: "src/<x>.ts", startLine: 12 },
+        messages: [{ body: `Stop can leave <reviewers> running.\n\nLonger evidence that the card omits.` }],
+    };
+    const vote = (model: string, decision: string, rationale: string) => ({ model, decision, discussion: "", rationale });
+    const run = {
+        runId: "ar-card", state: "completed", focus: "review", revisionId: "r1", transport: "sessions",
+        createdAt: "2026-01-01T00:00:00Z", finishedAt: "2026-01-01T00:05:00Z", models: ["a", "b"],
+        intent: "Fixes #89: Stop must leave no <reviewer> running.", skills: [{ name: "code-review", release: "v1.2" }, { name: "plain" }],
+        triage: { state: "completed" },
+        consensus: [
+            { kind: "finding", sources: [{ model: "a", index: 0 }], votes: [vote("a", "agree", "Saw it."), vote("b", "agree", "Same.")] },
+            { kind: "finding", sources: [{ model: "b", index: 0 }, { model: "a", index: 1 }], votes: [vote("a", "uncertain", "Could not <confirm>."), vote("b", "disagree", "Guarded.")] },
+            { kind: "simplification", sources: [{ model: "b", index: 1 }], votes: [vote("a", "disagree", "Not simpler.")] },
+        ],
+        results: [
+            { model: "a", state: "completed", threadIds: ["t-fix", "t-skip"], candidates: [{ threadId: "t-fix" }, {}], finishedAt: "2026-01-01T00:02:00Z" },
+            { model: "b", state: "completed", threadIds: ["t-ask", "t-open"], candidates: [candidate, {}], finishedAt: "2026-01-01T00:03:00Z" },
+        ],
+    };
+    app.state.review = reviewFixture({ agentReviews: [run], threads: [finding("t-fix", "fix"), finding("t-skip", "skip"), finding("t-ask", "ask"), finding("t-open")] });
+    const html = app.run("agentCommentsView()");
+    assert.match(html, /<p class="review-summary agent-review-decisions" title="[^"]+">Decisions:/);
+    assert.match(html, /<summary>Not published · 1 finding<\/summary>/, "only finding groups belong in the unpublished finding count");
+    assert.match(html, /<p class="ar-path">src\/&lt;x&gt;\.ts:12<\/p>/);
+    assert.match(html, /Proposed by <span class="ar-chip"[^>]*>b<\/span> <span class="ar-chip"[^>]*>a<\/span>/);
+    assert.match(html, /Stop can leave &lt;reviewers&gt; running/);
+    assert.match(html, /Longer evidence/, "the expanded candidate retains the full report");
+    assert.match(html, /<strong>a · unsure<\/strong> Could not &lt;confirm&gt;\.<\/p><p><strong>b · rejected<\/strong> Guarded\./);
+    assert.match(html, /<summary>Review setup · Bugs<\/summary><p class="review-summary">Goal and guidance given to reviewers: Fixes #89: Stop must leave no &lt;reviewer&gt; running\.<\/p>/);
+    assert.match(html, /Review skills: <span title="Bundled release v1\.2">code-review<\/span>, <span title="Bundled with Self-Review">plain<\/span>/);
+    assert.doesNotMatch(html, /<reviewers>|<confirm>|<x>/, "reports and votes must be escaped");
+
+    app.state.review = reviewFixture({ agentReviews: [{ ...run, triage: { state: "discussing" }, consensus: [], intent: undefined, skills: [] }] });
+    const pending = app.run("agentCommentsView()");
+    assert.match(pending, /<p class="review-summary">The consensus sub-session is deciding what to fix\.<\/p>/);
+    assert.doesNotMatch(pending, /Not published ·/);
+    assert.match(pending, /No goal, guidance, or review skills were supplied\./);
+    app.state.review = reviewFixture({ agentReviews: [{ ...run, transport: undefined, triage: { state: "failed", error: "<boom>" } }] });
+    assert.match(app.run("agentCommentsView()"), /<p class="err">The child session could not decide what to fix: &lt;boom&gt;<\/p>/);
+});
+
+test("reviewer totals distinguish zero, partial billing and historical runs with no usable amounts", async () => {
+    const app = await loadApp();
+    const cost = (a: unknown, b: unknown) => {
+        app.state.review = reviewFixture({ agentReviews: [{ runId: "cost", state: "completed", models: ["a", "b"], results: [], reviewerUsage: { a, b } }] });
+        return app.run("agentCommentsView()");
+    };
+    const complete = (totalNanoAiu: number) => ({ status: "complete", totalNanoAiu });
+    assert.match(cost(complete(0), complete(0)), /Total AI credits: 0/);
+    assert.match(cost(complete(125_000_000), complete(875_000_000)), /Total AI credits: 1/);
+    assert.match(cost({ ...complete(125_000_000), status: "partial" }, undefined), /AI credits subtotal \(partial\): 0.125/);
+    assert.match(cost(undefined, { status: "unavailable" }), /AI credits unavailable/);
+});
+
+test("sub-session runs total the root, reviewer, and consensus sessions and show each role", async () => {
+    const app = await loadApp();
+    const complete = (totalNanoAiu: number) => ({ status: "complete", totalNanoAiu });
+    const run = {
+        runId: "ar-sessions", state: "completed", focus: "review", revisionId: "r1", transport: "sessions",
+        createdAt: "2026-01-01T00:00:00Z", finishedAt: "2026-01-01T00:05:00Z", models: ["a", "b"],
+        sessions: { root: "root-1", reviewers: { a: "rev-a", b: "rev-b" }, consensus: "con-1" },
+        reviewerUsage: { a: complete(100_000_000), b: complete(200_000_000) },
+        sessionUsage: {
+            "root-1": { role: "root", ...complete(50_000_000) }, "rev-a": { role: "reviewer", model: "a", ...complete(100_000_000) },
+            "rev-b": { role: "reviewer", model: "b", ...complete(200_000_000) }, "con-1": { role: "consensus", ...complete(150_000_000) },
+        },
+        results: [
+            { model: "a", state: "completed", threadIds: [], finishedAt: "2026-01-01T00:02:00Z" },
+            { model: "b", state: "completed", threadIds: [], finishedAt: "2026-01-01T00:03:00Z" },
+        ],
+    };
+    assert.equal(app.run(`isAgentReviewRun(${JSON.stringify(run)})`), true);
+    app.state.review = reviewFixture({ agentReviews: [run] });
+    assert.match(app.run("agentCommentsView()"), /Total AI credits: 0\.5/, "root + reviewers + consensus");
+    const missingConsensus = { ...run, sessionUsage: { ...run.sessionUsage, "con-1": { role: "consensus", status: "unavailable" } } };
+    app.state.review = reviewFixture({ agentReviews: [missingConsensus] });
+    assert.match(app.run("agentCommentsView()"), /AI credits subtotal \(partial\): 0\.35/);
+    app.state.review = reviewFixture({ agentReviews: [run] });
+    const html = app.run("agentCommentsView()");
+    assert.deepEqual(rowCells(roleRow(html, "root")), ["Starts the sub-sessions and records results", "—", "0.05"]);
+    assert.deepEqual(rowCells(roleRow(html, "consensus")), ["No consensus record saved", "—", "0.15"]);
+    assert.match(roleRow(html, "root"), /<td colspan="2" class="ar-note">/);
+    assert.match(roleRow(html, "consensus"), /<td colspan="2" class="ar-note">/);
+    assert.equal(modelCells(html, "a")[3], "0.1");
+    const active = { ...run, state: "running", sessions: { root: "root-1", reviewers: { a: "rev-a" } }, results: [], sessionUsage: {}, reviewerUsage: {} };
+    assert.equal(app.run(`agentRunSummary(${JSON.stringify(active)})`), "Active · 0 of 2 reported");
+    assert.equal(app.run<{ status: string }>(`modelActivity(${JSON.stringify(active)}, "a")`).status, "Reviewing");
+    assert.equal(app.run<{ status: string }>(`modelActivity(${JSON.stringify(active)}, "b")`).status, "Starting");
+    assert.equal(app.run(`agentRunSummary(${JSON.stringify({ ...active, sessions: { reviewers: {} } })})`), "Active · starting the root sub-session");
+    const timed = { ...run, launches: { "reviewer:a": { startedAt: "2026-01-01T00:00:30Z" } } };
+    assert.equal(app.run<{ time: string }>(`reviewerTime(${JSON.stringify(timed)}, "a")`).time, "1m 30s", "from starting the reviewer's sub-session to its report");
+    assert.equal(app.run(`reviewerTime(${JSON.stringify(timed)}, "b")`), null, "an unrecorded start is not timed from the run start");
+    const logged = {
+        ...timed,
+        sessionUsage: {
+            ...run.sessionUsage,
+            "root-1": { ...run.sessionUsage["root-1"], requestMs: [20_000, 25_000] },
+            "rev-a": { ...run.sessionUsage["rev-a"], requestMs: [150_000, 20_000, 10_000] },
+            "con-1": { ...run.sessionUsage["con-1"], requestMs: [60_000] },
+        },
+    };
+    assert.equal(app.run(`isAgentReviewRun(${JSON.stringify(logged)})`), true);
+    assert.deepEqual({ ...app.run<object>(`reviewerTime(${JSON.stringify(logged)}, "a")`) }, {
+        time: "3m 0s", title: "Working time in this reviewer's sub-session: review 2m 30s · discussion and voting 30s. Idle time is not counted.",
+    }, "the logged working time wins over launch-to-report time");
+    app.state.review = reviewFixture({ agentReviews: [logged] });
+    const loggedHtml = app.run("agentCommentsView()");
+    assert.equal(rowCells(roleRow(loggedHtml, "root"))[1], "45s");
+    assert.equal(rowCells(roleRow(loggedHtml, "consensus"))[1], "1m 0s");
+    assert.match(modelRow(loggedHtml, "a"), /title="Review 2m 30s · discussion and voting 30s\. Idle time is not counted\.">3m 0s</);
+    const activeLogged = { ...logged, state: "running", finishedAt: undefined };
+    app.state.review = reviewFixture({ agentReviews: [activeLogged] });
+    const activeHtml = app.run("agentCommentsView()");
+    assert.equal(rowCells(roleRow(activeHtml, "root"))[1], "—", "coordinator times wait for the run to end");
+    assert.equal(rowCells(roleRow(activeHtml, "root"))[2], "0.05", "coordinator AI credits show while the run is active");
+    assert.match(modelRow(activeHtml, "a"), /title="Review 2m 30s · discussion and voting 30s so far\. Idle time is not counted\.">3m 0s</);
+    assert.match(app.run<{ title: string }>(`reviewerTime(${JSON.stringify(activeLogged)}, "a")`).title, /sub-session so far:/);
+    assert.equal(app.run(`isAgentReviewRun(${JSON.stringify({ ...logged, sessionUsage: { "rev-a": { role: "reviewer", status: "complete", requestMs: [-1] } } })})`), false);
+    const stopping = { ...active, state: "stopping" };
+    assert.equal(app.run(`agentRunSummary(${JSON.stringify(stopping)})`), "Stopping · waiting for the review sub-sessions to stop");
+    assert.equal(app.run<{ status: string }>(`sessionRoleActivity(${JSON.stringify(stopping)}, "root")`).status, "Stopping…");
+    assert.equal(app.run<{ status: string }>(`sessionRoleActivity(${JSON.stringify(stopping)}, "consensus")`).status, "Not started");
+    assert.equal(app.run<{ status: string }>(`sessionRoleActivity(${JSON.stringify({ ...stopping, sessions: { ...stopping.sessions, consensus: "con-1" } })}, "consensus")`).status, "Stopping…");
+    assert.equal(app.run(`isAgentReviewRun(${JSON.stringify({ ...run, sessionUsage: { x: { role: "main", status: "complete" } } })})`), false);
+});
+
+test("usefulness counts each finding once, human votes override child assessments and questions stay unrated", async () => {
+    const app = await loadApp();
+    const findings = [
+        { agentReview: { triage: { decision: "skip" }, usefulness: "useful" } },
+        { agentReview: { triage: { decision: "fix" } } },
+        { agentReview: { triage: { decision: "ask" } } },
+        { agentReview: { triage: { decision: "fix" }, usefulness: "not-useful" } },
+    ];
+    app.state.review = reviewFixture({
+        threads: findings.map((f, index) => ({
+            ...f, threadId: `q-${index}`, kind: "line", status: "active",
+            messages: [{ messageId: `q-${index}`, author: "agent", body: "Finding", createdAt: "2026-01-01" }],
+            agentReview: { ...f.agentReview, runId: "q", model: "m", revisionId: "r1", severity: "required", category: "bug" },
+        })),
+        agentReviews: [{ runId: "q", state: "completed", models: ["m"], results: [], triage: { state: "completed" } }],
+    });
+    const html = app.run("agentCommentsView()");
+    assert.match(modelRow(html, "m"), /title="2 useful · 1 not useful · 1 not rated, of 4 published/);
+    assert.equal(modelCells(html, "m")[0], "2/4");
+    assert.equal(rowCells(totalRow(html))[0], "2/4");
+    assert.match(html, /Ratings: 2 human ratings · 1 agent assessment · 1 unrated\./);
+    assert.doesNotMatch(html, /Quality:/);
+});
+
+test("usefulness never substitutes reviewer agreement for ratings", async () => {
+    const app = await loadApp();
+    const models = ["model-a", "model-b"];
+    const finding = (threadId: string, usefulness?: string) => ({
+        threadId, kind: "line", status: "active", messages: [{ messageId: threadId, author: "agent", body: "Finding", createdAt: "2026-01-01" }],
+        agentReview: { runId: "ar-agreed", model: "model-a", revisionId: "r1", assessment: "confirmed", severity: "required", category: "issue", usefulness },
+    });
+    const vote = (model: string, severity: string, decision = "agree") => ({ model, decision, severity, discussion: "Discussed.", rationale: "Reviewed." });
+    const group = (severities: [string, string], decision = "agree") => ({
+        kind: "finding", sources: [{ model: "model-a", index: 0 }],
+        votes: [vote("model-a", severities[0]), vote("model-b", severities[1], decision)],
+    });
+    const run = (runId: string, state: string, extra: Record<string, unknown>) => ({
+        runId, state, focus: "both", revisionId: "r1", models, createdAt: "2026-01-01T00:00:00Z", finishedAt: "2026-01-01T00:01:00Z",
+        results: models.map((model) => ({ model, state: "completed", threadIds: [], summary: "Inspected." })), ...extra,
+    });
+    const threads = (rated: boolean) => ["one", "two", "three"].map((threadId) => finding(threadId, rated ? (threadId === "three" ? "not-useful" : "useful") : undefined));
+    const runs = [
+        run("ar-agreed", "completed", { protocol: "consensus-v1", consensus: [
+            group(["required", "required"]), group(["required", "optional"]), group(["optional", "optional"]), group(["required", "required"], "disagree"),
+        ] }),
+        run("ar-empty", "completed", { protocol: "consensus-v1", consensus: [] }),
+        run("ar-old", "completed", {}),
+        run("ar-running", "running", { protocol: "consensus-v1", finishedAt: undefined }),
+    ];
+    const show = (runId: string) => {
+        app.run(`agentRunState.runId = "${runId}"`);
+        return app.run("agentCommentsView()");
+    };
+    app.state.review = reviewFixture({ threads: threads(false), agentReviews: runs });
+    const unrated = show("ar-agreed");
+    assert.match(modelRow(unrated, "model-a"), /title="0 useful · 0 not useful · 3 not rated, of 3 published/);
+    assert.equal(modelCells(unrated, "model-a")[0], "0/3");
+    assert.equal(modelCells(unrated, "model-b")[0], "0/0", "a decided model with no published findings has 0 of 0 useful");
+    assert.equal(rowCells(totalRow(unrated))[0], "—", "agreeing votes are not usefulness ratings");
+    for (const runId of ["ar-agreed", "ar-empty", "ar-old", "ar-running"]) assert.doesNotMatch(show(runId), /Quality:|\d+\/\d+ agreed/, runId);
+
+    app.state.review = reviewFixture({ threads: threads(true), agentReviews: runs });
+    const rated = show("ar-agreed");
+    assert.equal(modelCells(rated, "model-a")[0], "2/3");
+    assert.equal(rowCells(totalRow(rated))[0], "2/3");
+});
+
+test("final severity votes supersede reported severities in the approval gate", async () => {
+    const app = await loadApp();
+    const evidence = { source: "a", baseline: "b", validation: "c" };
+    const vote = (severity?: string) => ({ model: "model-a", decision: "agree", ...(severity ? { severity } : {}), discussion: "d", rationale: "r" });
+    const finding = (votes: unknown[]) => JSON.stringify({
+        model: "model-a", runId: "r", revisionId: "r1", category: "issue", assessment: "confirmed", severity: "required", evidence, votes,
+        contributions: [{ model: "model-a", body: "b", evidence, assessment: "confirmed", severity: "fyi" }],
+    });
+    const approval = (votes: unknown[]) => app.run<{ state: string; reason: string }>(`findingApproval({ status: "active", messages: [], agentReview: ${finding(votes)} }, "r1")`);
+    assert.match(approval([]).reason, /FYI or non-actionable/, "without votes the reported FYI blocks approval");
+    assert.equal(approval([]).state, "blocked");
+    assert.equal(approval([vote("required"), vote("optional")]).state, "ready", "agreeing votes supersede the reported FYI");
+    assert.match(approval([vote("required"), vote("fyi")]).reason, /voted this finding FYI/);
+});
+
+test("Ponytail simplifications retain each contributing model's wording and evidence", async () => {
     const app = await loadApp();
     const models = ["model-a", "model-b"];
     app.state.review = reviewFixture({
@@ -1594,7 +2058,7 @@ test("Ponytail run details retain each contributing model's wording and evidence
             }],
         }],
     });
-    const html = app.run("agentReviewsHtml()");
+    const html = app.run("agentCommentsView()");
     for (const index of [0, 1]) {
         for (const field of ["Proposal", "Benefit", "Source", "Baseline", "Validation"]) {
             assert.match(html, new RegExp(`${field} ${index}`));
@@ -1602,7 +2066,7 @@ test("Ponytail run details retain each contributing model's wording and evidence
     }
 });
 
-test("Ponytail run details label and retain agreed, disputed, pending, and incomplete evidence", async () => {
+test("Ponytail simplifications label agreed and disputed votes and keep pending and incomplete proposals as unvoted records", async () => {
     const app = await loadApp();
     const benefit = (label: string) => ({
         proposal: `${label} proposal`, benefit: `${label} benefit`,
@@ -1617,7 +2081,7 @@ test("Ponytail run details label and retain agreed, disputed, pending, and incom
         { model: "model-b", decision, discussion: "Discussed.", rationale: "Reviewed." },
     ];
     app.state.review = reviewFixture({ agentReviews: [
-        { runId: "completed", state: "completed", focus: "both", revisionId: "r1", protocol: "consensus-v1",
+        { runId: "completed", state: "completed", focus: "both", revisionId: "r1", protocol: "consensus-v1", ponytailThreadId: "overview",
             models: ["model-a", "model-b"], results: [result([benefit("Agreed"), benefit("Disputed")])],
             consensus: [
                 { kind: "ponytail", sources: [{ model: "model-a", index: 0 }], votes: votes("agree") },
@@ -1628,17 +2092,68 @@ test("Ponytail run details label and retain agreed, disputed, pending, and incom
         { runId: "partial", state: "partial", focus: "both", revisionId: "r1", protocol: "consensus-v1",
             models: ["model-a"], results: [result([benefit("Incomplete")])] },
     ] });
-    const html = app.run("agentReviewsHtml()");
-    assert.match(html, /Ponytail: 1 agreed opportunities/);
-    for (const [label, status] of [["Agreed", "Agreed"], ["Disputed", "Not agreed (not published)"], ["Pending", "Awaiting consensus (not published)"], ["Incomplete", "Not finalized (not published)"]]) {
+    const show = (runId: string) => {
+        app.run(`agentRunState.runId = "${runId}"`);
+        return app.run("agentCommentsView()");
+    };
+    const entry = (html: string, label: string) => {
         const start = html.indexOf(`${label} proposal`);
         assert.notEqual(start, -1, `${label} proposal is visible`);
-        const entry = html.slice(start, html.indexOf("</div>", start));
-        assert.match(entry, new RegExp(`${label} source`));
-        assert.match(entry, new RegExp(`${label} baseline`));
-        assert.match(entry, new RegExp(`${label} validation`));
-        assert.ok(entry.includes(status), `${label} is labeled ${status}`);
+        const text = html.slice(start, html.indexOf("</details>", start));
+        for (const field of ["source", "baseline", "validation"]) assert.match(text, new RegExp(`${label} ${field}`));
+        return text;
+    };
+    const completed = show("completed");
+    assert.match(required(completed.match(/<section class="ar-dense-head"[^>]*>(.*?)<\/section>/s)?.[1]), /Simplification: /);
+    assert.match(completed, /<h3>Simplification · 1 agreed<\/h3>/, "a disputed proposal is not a second published opportunity");
+    assert.match(completed, /<span class="ar-severity">Agreed<\/span> Agreed proposal/);
+    assert.match(completed, /<span class="ar-severity">Not published<\/span> Disputed proposal/);
+    entry(completed, "Agreed");
+    entry(completed, "Disputed");
+    assert.doesNotMatch(completed, /Reported, not voted/);
+    for (const [runId, label] of [["running", "Pending"], ["partial", "Incomplete"]] as const) {
+        const html = show(runId);
+        assert.match(html, /<summary>Reported, not voted · 1 proposal<\/summary>/, runId);
+        assert.doesNotMatch(entry(html, label), /ar-severity/, "independent proposals must not mix in later vote outcomes");
     }
+});
+
+test("an older run's simplification report moves from the Overview to its run; newer runs list simplification findings with line estimates", async () => {
+    const app = await loadApp();
+    const report = { threadId: "report", kind: "overview", status: "active", ponytailReport: { runId: "legacy", revisionId: "r1" },
+        messages: [{ messageId: "report", author: "agent", body: "Simplification report body", createdAt: "2026-01-01" }] };
+    const simplification = (threadId: string, lineEstimate?: unknown) => ({ threadId, kind: "overview", status: "active",
+        messages: [{ messageId: threadId, author: "agent", body: `Simplify ${threadId}. Rationale.`, createdAt: "2026-01-01" }],
+        agentReview: { runId: "unified", model: "model-a", revisionId: "r1", severity: "optional", category: "simplification", assessment: "confirmed", evidence, ...(lineEstimate ? { lineEstimate } : {}) } });
+    app.state.review = reviewFixture({
+        agentReviews: [
+            { runId: "legacy", state: "completed", focus: "both", revisionId: "r1", models: ["model-a"],
+                results: [{ model: "model-a", state: "completed", threadIds: [], ponytail: { status: "used", summary: "", benefits: [] } }] },
+            { runId: "unified", state: "completed", focus: "both", revisionId: "r1", protocol: "consensus-v1", unifiedSimplification: true,
+                models: ["model-a"], results: [], consensus: [] },
+        ],
+        threads: [report, simplification("merge", { ranges: [{ path: "f.ts", startLine: 1, endLine: 10 }], replacementLines: 4 }), simplification("inline")],
+    });
+    app.state.agentReviewAvailable = true;
+    app.state.settings = settingsFixture();
+    app.run("renderSide()");
+    const side = app.node("#side").innerHTML;
+    assert.match(side, /<span class="name">Overview<\/span>.*class="discussion-total"[^>]*>2\/2 discussions<\/span>/, "reports do not count as discussions or outstanding work");
+    assert.match(side, /<span class="name">Agent reviews<\/span>.*class="discussion-total"[^>]*>2\/2 discussions<\/span>/, "a standalone report is available under its run but is not a finding");
+    assert.doesNotMatch(app.run("overviewView()"), /Simplification report body/);
+
+    app.run(`agentRunState.runId = "unified"`);
+    const unified = app.run("agentCommentsView()");
+    assert.match(unified, /<h3>Simplification · 2 agreed<\/h3>/);
+    assert.match(unified, /data-action="agent-run-show" data-value="merge".*?data-estimate[^>]*>−6 lines</s);
+    assert.match(unified, /data-action="agent-run-show" data-value="inline".*?data-estimate[^>]*>Lines not estimated</s);
+    assert.doesNotMatch(unified, /Simplification report/);
+    await clicker(app)("agent-run-show", { value: "inline" });
+    assert.equal(app.run("agentRunState.selected"), "inline", "a listed simplification opens its finding");
+
+    await clicker(app)("jump", { thread: "report" });
+    assert.deepEqual([required(app.state.view).type, app.run("agentRunState.runId")], ["agent-comments", "legacy"], "jumping to a report opens its run");
+    assert.match(app.run("agentCommentsView()"), /<h4 class="ar-report-head">Simplification report<\/h4>.*data-thread-id="report".*Simplification report body/s);
 });
 
 test("agreed finding exposes all reviewer evidence and votes without treating them as HTML", async () => {
@@ -1664,15 +2179,37 @@ test("agreed finding exposes all reviewer evidence and votes without treating th
 
 test("FYI contribution disables approval even when the grouped severity is actionable", async () => {
     const app = await loadApp();
-    const issue = app.run<(finding: unknown) => string>("findingApprovalIssue")({
-        assessment: "confirmed", severity: "required",
-        evidence: { source: "source", baseline: "baseline", validation: "validation" },
-        contributions: [{ model: "model-b", severity: "fyi", evidence: { source: "source", baseline: "baseline", validation: "validation" } }],
-    });
-    assert.match(issue, /FYI/);
+    const evidence = { source: "source", baseline: "baseline", validation: "validation" };
+    const approval = app.run<(thread: unknown, revisionId: string) => { state: string; reason: string }>("findingApproval")({
+        status: "active", messages: [],
+        agentReview: { assessment: "confirmed", severity: "required", revisionId: "r1", evidence, contributions: [{ model: "model-b", severity: "fyi", evidence }] },
+    }, "r1");
+    assert.equal(approval.state, "blocked");
+    assert.match(approval.reason, /FYI/);
 });
 
-test("model findings have Approve and Discuss controls; stale, closed, and approved findings cannot be approved again", async () => {
+test("findingApproval preserves approvals and distinguishes unchanged files from findings needing revalidation", async () => {
+    const app = await loadApp();
+    const evidence = { source: "source", baseline: "baseline", validation: "validation" };
+    const check = (status: string, finding: Record<string, unknown> | undefined, current: string | undefined) => app.run<{ state: string; reason: string }>(
+        `findingApproval(${JSON.stringify({ status, messages: [], agentReview: finding && { assessment: "confirmed", severity: "required", revisionId: "r1", evidence, ...finding } })}, ${JSON.stringify(current)})`);
+    assert.equal(check("active", {}, "r1").state, "ready");
+    assert.equal(check("active", { approvalMessageId: "m" }, "r2").state, "approved");
+    assert.equal(check("closed", {}, "r1").state, "closed");
+    assert.equal(check("closed", {}, "r2").state, "closed", "a closed finding is not reported as outdated");
+    const recheck = check("active", {}, "r2");
+    assert.equal(recheck.state, "revalidate");
+    assert.match(recheck.reason, /Reviewed on r1; current code is r2\. Recheck/);
+    assert.equal(check("active", { fileCheck: { revisionId: "r2", unchanged: true } }, "r2").state, "ready");
+    assert.equal(check("active", { fileCheck: { revisionId: "r2", unchanged: true } }, "r3").state, "revalidate", "a file check never applies to a later revision");
+    assert.equal(check("active", { fileCheck: { revisionId: "r2", unchanged: false } }, "r2").state, "revalidate");
+    assert.equal(check("active", { assessment: "rejected" }, "r2").state, "blocked", "rechecking does not authorize an unconfirmed finding");
+    assert.equal(check("active", { assessment: "rejected" }, "r1").state, "blocked");
+    assert.equal(check("active", undefined, "r1").state, "blocked");
+    assert.equal(check("active", {}, undefined).state, "outdated");
+});
+
+test("model findings can be rechecked, while closed, unconfirmed and already approved findings stay disabled", async () => {
     const app = await loadApp();
     app.state.review = reviewFixture();
     const thread: {
@@ -1720,7 +2257,8 @@ test("model findings have Approve and Discuss controls; stale, closed, and appro
     assert.match(html(), /data-action="approve-finding"[^>]*disabled/);
     finding.evidence.baseline = "Compared both sides.";
     finding.revisionId = "r0";
-    assert.match(html(), /data-action="approve-finding"[^>]*disabled/);
+    assert.match(html(), /data-action="approve-finding"[^>]*data-revalidate="true"[^>]*>Recheck &amp; apply<\/button>/);
+    assert.doesNotMatch(html(), /data-action="approve-finding"[^>]*disabled/);
     finding.revisionId = "r1";
     finding.approvalMessageId = "approved";
     assert.match(html(), /disabled>Approved/);
@@ -1729,6 +2267,180 @@ test("model findings have Approve and Discuss controls; stale, closed, and appro
     assert.match(html(), /data-action="approve-finding"[^>]*disabled/);
     delete thread.agentReview;
     assert.doesNotMatch(html(), /approve-finding|discuss-finding/);
+});
+
+const evidence = { source: "source", baseline: "baseline", validation: "validation" };
+
+function nextStepFixture(run: Record<string, unknown>, findings: Array<{ id: string; revisionId?: string; triage?: string; usefulness?: string; severity?: string; approved?: boolean }>, currentRevisionId = "r1") {
+    return reviewFixture({
+        currentRevisionId,
+        threads: findings.map((f) => ({
+            threadId: f.id, kind: "line", status: "active", messages: [{ messageId: `${f.id}-m`, author: "agent", body: `Finding ${f.id}`, createdAt: "2026-01-01" }],
+            agentReview: {
+                runId: "ar-next", model: "model-a", revisionId: f.revisionId ?? "r1", category: "bug", assessment: "confirmed", severity: f.severity ?? "required", evidence,
+                ...(f.triage ? { triage: { decision: f.triage, reason: "Because." } } : {}), ...(f.usefulness ? { usefulness: f.usefulness } : {}),
+                ...(f.approved ? { approvalMessageId: "sent" } : {}),
+            },
+        })),
+        agentReviews: [{ runId: "ar-next", state: "completed", focus: "both", revisionId: "r1", models: ["model-a"], results: [], ...run }],
+    });
+}
+
+test("open findings of a finished run say why they were not applied", async () => {
+    const app = await loadApp();
+    const next = () => {
+        const html = app.run<string>("agentCommentsView()");
+        return { html, section: html.match(/<section class="ar-next"[^>]*>.*?<\/section>/s)?.[0] ?? "" };
+    };
+    const findings = [{ id: "t1" }, { id: "t2", triage: "skip" }, { id: "t3", triage: "ask" }, { id: "t4", approved: true }];
+
+    app.state.review = nextStepFixture({}, findings);
+    assert.match(next().section, /Next step · 2 open findings/);
+    assert.match(next().section, /This review was read-only, so no one decided what to fix\./);
+
+    app.state.review = nextStepFixture({ triageMode: "ask", triage: { state: "completed" } }, findings);
+    assert.match(next().section, /Your setting asks you before fixing, so nothing was applied automatically\./);
+
+    app.state.agentReviewSettingsAvailable = true;
+    app.state.agentReviewSettings = { models: ["model-a", "model-b"], focus: "both", skipDialog: false, triageMode: "required" };
+    app.state.review = nextStepFixture({ triageMode: "required", triage: { state: "completed" } }, [{ id: "opt", severity: "optional", triage: "fix" }]);
+    assert.match(next().section, /only recommended Required and Critical fixes/);
+    assert.match(next().section, /Apply 1 finding/);
+    assert.doesNotMatch(next().section, /agent-auto-apply/);
+
+    app.state.review = nextStepFixture({ triageMode: "auto", triage: { state: "completed" } }, findings);
+    assert.match(next().section, /Consensus decided not to apply these automatically: 1 need your input, 1 got no decision\./);
+
+    app.state.review = nextStepFixture({ triageMode: "auto", triage: { state: "failed", error: "model unavailable" } }, findings);
+    assert.match(next().section, /The consensus session could not decide what to fix: model unavailable/);
+
+    app.state.review = nextStepFixture({ triageMode: "auto", triage: { state: "completed" } }, [{ id: "t4", approved: true }]);
+    assert.equal(next().section, "", "nothing is left to apply once every finding is approved");
+    app.state.review = nextStepFixture({ state: "running" }, findings);
+    assert.equal(next().section, "", "a running review has not finished deciding");
+});
+
+test("a finished review retains its report after edits and shows remaining fix work without demanding a rerun", async () => {
+    const app = await loadApp();
+    app.state.agentReviewSettingsAvailable = true;
+    app.state.agentReviewAvailable = true;
+    app.state.review = nextStepFixture({ triageMode: "auto", triage: { state: "completed" } }, [{ id: "t1" }, { id: "t2" }], "r2");
+    const html = app.run<string>("agentCommentsView()");
+    assert.doesNotMatch(html, /No review has run on|Status: Outdated|data-state="outdated"/);
+    assert.match(html, /class="ar-run-picker">Review <select/);
+    assert.match(html, /class="ar-run-state" data-state="needs-attention">Needs attention<\/strong>/);
+    assert.match(html, /Code changed since review/);
+    assert.match(html, /This review covers r1; current code is r2\. Existing approvals are preserved\./);
+    assert.doesNotMatch(html, /Findings cannot be applied to changed code/);
+    assert.match(html, /data-action="agent-review"[^>]*>Rerun<\/button>/);
+    assert.match(html, /data-action="agent-apply-findings"[^>]*>Recheck &amp; apply 2 findings<\/button>/);
+    assert.equal((html.match(/data-outdated/g) ?? []).length, 2, "each finding needing rechecking is tagged on its row");
+    assert.match(html, /Recheck · r1/);
+    app.run('agentRunState.findingId = "t1"');
+    const threadHtml = app.run<string>("state.review.threads.map(threadHtml).join('')");
+    assert.match(threadHtml, /class="finding-note" data-state="revalidate">Reviewed on r1; current code is r2/);
+    assert.match(threadHtml, /data-action="approve-finding"[^>]*data-revalidate="true"[^>]*>Recheck &amp; apply<\/button>/);
+    assert.doesNotMatch(threadHtml, /data-action="approve-finding"[^>]*disabled/);
+    await clicker(app)("agent-review");
+    assert.equal(app.state.dialog?.revisionId, "r2", "Rerun opens a review of the current revision");
+});
+
+test("bulk rechecking preserves approvals and requests current-code checks only where needed", async () => {
+    const posts: CapturedPost[] = [];
+    const app = await loadApp({
+        fetch: async (url: string, opts?: { method?: string; body?: string }) => {
+            posts.push([url, requestBody(opts)]);
+            return jsonResponse({ ok: true });
+        },
+    });
+    app.run("render = () => {}; loadState = async () => {}");
+    app.state.review = nextStepFixture({}, [
+        { id: "changed" }, { id: "untouched" }, { id: "approved", approved: true }, { id: "skip", triage: "skip" },
+    ], "r2");
+    app.run('state.review.threads[1].agentReview.fileCheck = { revisionId: "r2", unchanged: true }');
+    await clicker(app)("agent-apply-findings", { run: "ar-next" });
+    assert.deepEqual(posts, [
+        ["/api/threads/changed/approve", { revisionId: "r2", revalidate: true }],
+        ["/api/threads/untouched/approve", { revisionId: "r2" }],
+    ]);
+});
+
+test("Recheck and apply explicitly requests revalidation without starting another agentic review", async () => {
+    const posts: CapturedPost[] = [];
+    const app = await loadApp({
+        fetch: async (url: string, opts?: { method?: string; body?: string }) => {
+            posts.push([url, requestBody(opts)]);
+            return jsonResponse({ ok: true });
+        },
+    });
+    app.run("render = () => {}; loadState = async () => {}");
+    app.state.review = nextStepFixture({}, [{ id: "changed" }], "r2");
+    await clicker(app)("approve-finding", { thread: "changed", revalidate: "true" });
+    assert.deepEqual(posts, [["/api/threads/changed/approve", { revisionId: "r2", revalidate: true }]]);
+    assert.match(app.node("#toast").textContent, /recheck before applying/);
+    assert.equal(app.state.approving.size, 0);
+});
+
+test("Apply approves only the findings consensus kept, and always-apply saves the automatic-fix default", async () => {
+    const posts: CapturedPost[] = [];
+    const app = await loadApp({
+        fetch: async (url: string, opts?: { method?: string; body?: string }) => {
+            posts.push([url, requestBody(opts)]);
+            return jsonResponse(url.endsWith("agent-review-settings") ? requestBody(opts).defaults : { ok: true });
+        },
+    });
+    app.run("render = () => {}; loadState = async () => {}");
+    app.state.agentReviewSettingsAvailable = true;
+    app.state.agentReviewSettings = { models: ["model-a", "model-b"], focus: "both", intent: "", skipDialog: true };
+    app.state.review = nextStepFixture({ triageMode: "ask", triage: { state: "completed" } }, [
+        { id: "keep" }, { id: "fix", triage: "fix" }, { id: "skip", triage: "skip" }, { id: "no", usefulness: "not-useful" }, { id: "done", approved: true },
+    ]);
+    const section = () => required(app.run<string>("agentCommentsView()").match(/<section class="ar-next"[^>]*>.*?<\/section>/s)?.[0]);
+    assert.match(section(), /data-action="agent-apply-findings" data-run="ar-next"[^>]*>Apply 2 findings<\/button>/);
+    assert.match(section(), /data-action="agent-auto-apply"[^>]*>Always apply all eligible findings<\/button>/);
+
+    const click = clicker(app);
+    await click("agent-apply-findings", { run: "ar-next" });
+    assert.deepEqual(posts, [["/api/threads/keep/approve", { revisionId: "r1" }], ["/api/threads/fix/approve", { revisionId: "r1" }]]);
+    assert.match(app.node("#toast").textContent, /Approved 2 findings and sent them to the coding agent\./);
+    assert.equal(app.state.approving.size, 0);
+
+    posts.length = 0;
+    await click("agent-apply-findings", { run: "another-run" });
+    assert.deepEqual(posts, [], "a button for a different run applies nothing");
+
+    await click("agent-auto-apply");
+    assert.deepEqual(posts, [["/api/agent-review-settings", { defaults: { models: ["model-a", "model-b"], focus: "both", intent: "", skipDialog: true, triageMode: "auto" } }]],
+        "the other saved defaults are kept as they were");
+    assert.equal(required(app.state.agentReviewSettings).triageMode, "auto");
+    assert.match(section(), /Automatic fixes are on for new reviews\./);
+    assert.doesNotMatch(section(), /agent-auto-apply/);
+});
+
+test("a failed bulk Apply reports which findings were not delivered", async () => {
+    const posts: CapturedPost[] = [];
+    const app = await loadApp({
+        fetch: async (url: string, opts?: { method?: string; body?: string }) => {
+            posts.push([url, requestBody(opts)]);
+            return url.includes("/bad/") ? jsonResponse({ error: { message: "stale" } }, 409) : jsonResponse({ error: "transport unavailable" });
+        },
+    });
+    app.run("render = () => {}; loadState = async () => {}; scheduleReload = () => {}");
+    app.state.review = nextStepFixture({ triageMode: "ask", triage: { state: "completed" } }, [{ id: "bad" }, { id: "lost" }]);
+    await clicker(app)("agent-apply-findings", { run: "ar-next" });
+    assert.equal(posts.length, 2, "one failure does not stop the remaining approvals");
+    assert.match(app.node("#toast").textContent, /Approved 1 of 2; 1 not delivered; 1 rejected: stale\. Retry in the thread\./);
+    assert.equal(app.node("#toast").className, "error");
+    assert.equal(app.state.approving.size, 0);
+});
+
+test("without saved defaults the banner offers to set up automatic fixes", async () => {
+    const app = await loadApp();
+    app.state.review = nextStepFixture({ triageMode: "ask", triage: { state: "completed" } }, [{ id: "t1" }]);
+    const html = () => app.run<string>("agentCommentsView()");
+    assert.doesNotMatch(html(), /Always apply|Set up automatic fixes/, "no control when settings are unavailable");
+    app.state.agentReviewSettingsAvailable = true;
+    assert.match(html(), /data-action="agent-review-configure"[^>]*>Set up automatic fixes…<\/button>/);
 });
 
 test("Discuss only opens a composer; Approve explicitly sends the finding and reports delivery failure", async () => {
@@ -1825,11 +2537,31 @@ test("thread status buttons stay disabled through the reload and restore focus o
     // Reactivating a placed thread from Closed threads leaves only its Active threads row.
     app.document.activeElement = null;
     const findNode = app.document.querySelector;
-    app.document.querySelector = (selector: string) => selector.startsWith("[data-thread-id") ? null as unknown as MockNode : findNode(selector);
+    app.document.querySelector = (selector: string) => /^(\[data-thread-id|\.ar-issue)/.test(selector) ? null as unknown as MockNode : findNode(selector);
     saving = click("thread-status", { thread: "t1", status: "active" });
     release();
     await saving;
     assert.deepEqual(app.focused, ['.list-row [data-action="jump"][data-thread="t1"]']);
+
+    // An agent finding whose detail closed keeps focus on its row in Agent reviews.
+    app.document.querySelector = (selector: string) => selector.startsWith("[data-thread-id") ? null as unknown as MockNode : findNode(selector);
+    saving = click("thread-status", { thread: "t1", status: "resolved" });
+    release();
+    await saving;
+    assert.equal(app.focused.at(-1), '.ar-issue[data-value="t1"]');
+
+    // Resolving an agent finding moves it into its run's closed fold; focus lands on that fold's summary.
+    const summary = Object.assign(new MockElement("SUMMARY"), { focus: () => app.focused.push("closed-fold summary") });
+    const fold = Object.assign(new MockElement("DETAILS"), { parentElement: null, querySelector: (selector: string) => (selector === ":scope > summary" ? summary : null) });
+    const hidden = Object.assign(new MockElement("BUTTON"), {
+        closest: (selector: string) => (selector === "details:not([open])" ? fold : null),
+        focus: () => assert.fail("a button inside a closed fold cannot take focus"),
+    });
+    app.document.querySelector = (selector: string) => (selector.includes('[data-action="thread-status"]') ? hidden : null) as unknown as MockNode;
+    saving = click("thread-status", { thread: "t1", status: "resolved" });
+    release();
+    await saving;
+    assert.equal(app.focused.at(-1), "closed-fold summary");
 });
 
 test("file views show mode changes and side-specific EOF notes without selectable phantom lines", async () => {
@@ -2178,8 +2910,8 @@ test("a merged PR moves its comments to review history with their disposition, a
 
     app.run("renderSide()");
     const side = app.node("#side").innerHTML;
-    assert.match(side, /data-view="overview"><span class="name">Overview<\/span><span class="count">1<\/span>/, "an archived unresolved comment is not counted as active work");
-    assert.match(side, /data-view="history"[^>]*><span class="name">Delivered in PR #7<\/span><span class="muted"[^>]*>2<\/span>/);
+    assert.match(side, /data-view="overview"><span class="nav-label"><span class="name">Overview<\/span>.*class="discussion-total"[^>]*>1\/1 discussion<\/span>/, "an archived unresolved comment is not counted as active work");
+    assert.match(side, /data-view="history"[^>]*><span class="name">Delivered in PR #7<\/span><\/div>/);
     app.run("renderTop()");
     assert.match(app.node("#top").innerHTML, /PR #7 head<\/span>/);
 
@@ -2200,7 +2932,10 @@ test("a merged PR moves its comments to review history with their disposition, a
     let summaryFocused = false;
     rebuilt.querySelector = () => Object.assign(new MockElement("SUMMARY"), { focus: () => { summaryFocused = true; } });
     let renders = 0;
-    Object.assign(app.node("#main"), { querySelectorAll: () => (renders++ ? [rebuilt] : [before]), contains: () => true });
+    Object.assign(app.node("#main"), {
+        querySelectorAll: (selector: string) => (selector.startsWith("details[data-history-key]") ? (renders++ ? [rebuilt] : [before]) : []),
+        contains: () => true,
+    });
     app.document.activeElement = Object.assign(new MockElement("SUMMARY"), { closest: () => before });
     app.run("state.view = { type: 'history' }; renderMain()");
     assert.equal(rebuilt.open, true);

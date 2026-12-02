@@ -10,6 +10,7 @@
   },
   "include": [
     "extensions/self-review/types/contracts.d.ts",
+    "extensions/self-review/types/review.d.ts",
     "extensions/self-review/src/web/**/*.ts",
     "extensions/self-review/src/web/**/*.mts",
     "extensions/self-review/type-tests/settings.mts"

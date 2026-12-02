@@ -1,11 +1,14 @@
-import { isRecord, REVIEW_FOCUSES, SUGGESTED_REVIEWERS } from "../web/contracts.mjs";
+import { isRecord, REVIEW_FOCUSES, SUGGESTED_REVIEWERS, TRIAGE_MODES } from "../web/contracts.mjs";
 export const agentReviewSettingsSchema = {
     type: "object",
     properties: {
         models: { type: "array", minItems: 2, maxItems: 4, uniqueItems: true, items: { type: "string", minLength: 1, maxLength: 120 } },
         focus: { type: "string", enum: REVIEW_FOCUSES },
         intent: { type: "string", maxLength: 4000 },
-        skipDialog: { type: "boolean", description: "An explicit Run agentic review click uses these defaults without reopening configuration. Does not auto-start reviews or authorize fixes." },
+        triageMode: { type: "string", enum: [...TRIAGE_MODES], description: "auto: approve all eligible recommended fixes; required: only final Critical or Required merge priorities; ask: discuss but approve none automatically; off: no triage or fixes." },
+        transport: { type: "string", enum: ["sessions", "background"], description: "sessions (default): a root sub-session runs one reviewer sub-session per model and a consensus sub-session. background: this conversation's background agents." },
+        keepSessions: { type: "boolean", description: "Keep finished review sub-sessions for inspection (default true)." },
+        skipDialog: { type: "boolean", description: "An explicit Run click uses these defaults without reopening configuration. Does not auto-start reviews." },
     },
     required: ["models", "focus", "skipDialog"],
     additionalProperties: false,
@@ -19,7 +22,7 @@ export function settingsActions({ settings, changed, guard, }) {
         },
         {
             name: "set_agent_review_settings",
-            description: "Save user-selected review defaults across repositories, or clear them with defaults:null. Only on the user's explicit configuration request. Never select paid models on the user's behalf.",
+            description: "Save user-selected review defaults across repositories, or clear them with defaults:null. Only on the user's explicit configuration request. Save only models the user chose.",
             inputSchema: {
                 type: "object",
                 properties: { defaults: { anyOf: [agentReviewSettingsSchema, { type: "null" }] } },

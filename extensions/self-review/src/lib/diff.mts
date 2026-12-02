@@ -41,7 +41,8 @@ export interface DiffFile {
     note?: string;
 }
 
-export type DiffSide = "old" | "new";
+import type { DiffSide } from "../../types/review.js";
+export type { DiffSide };
 type ParsedFile = Omit<DiffFile, "path"> & { path: string | null };
 
 function stripCr(line: string) {

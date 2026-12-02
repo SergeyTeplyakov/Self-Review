@@ -3,6 +3,14 @@ export type DeliveryMode = "immediate" | "batch" | "ask";
 export type DeliveryChoice = Exclude<DeliveryMode, "ask"> | null;
 export type ReviewScope = "all" | "pending";
 export type ReviewFocus = "review" | "simplify" | "both";
+export type TriageMode = "auto" | "required" | "ask" | "off";
+// sessions: a root sub-session runs one reviewer sub-session per model and a consensus sub-session.
+// background: the owning conversation's background agents, or its own turns when the host has none.
+export type ReviewTransport = "sessions" | "background";
+export interface FindingTriage {
+    decision: "fix" | "skip" | "ask";
+    reason: string;
+}
 
 export interface InstructionMapping {
     pathPrefix: string;
@@ -15,6 +23,11 @@ export interface AgentReviewOptions {
     focus: ReviewFocus;
     intent: string;
     skillNames?: string[];
+    triageMode?: TriageMode;
+    // Absent means sessions.
+    transport?: ReviewTransport;
+    // Keep finished sub-sessions for inspection; absent means true.
+    keepSessions?: boolean;
 }
 
 export interface AgentReviewDefaults extends AgentReviewOptions {

@@ -20,6 +20,7 @@ import { crc32, deflateSync } from "node:zlib";
 import { chromium, type Browser, type Page } from "playwright-core";
 import assert from "node:assert/strict";
 import type { ReviewService as ReviewServiceContract } from "../../extensions/self-review/src/lib/review-service.mjs";
+import type { ReviewRevision } from "../../extensions/self-review/types/review.js";
 import {
     AgentReview, Delivery, ReviewService, ReviewSkills, SettingsService, Store, runGit, startReviewServer,
 } from "../../extensions/self-review/test/modules.mjs";
@@ -504,7 +505,8 @@ async function seed(tmp: string) {
     const savedJitter = await service.saveLesson(reviewId, jitterReply.lessonIds![0], { scope: "repo", rule: jitterRule });
     assert.equal(savedJitter.status, "saved", savedJitter.saveError);
     assert.equal(savedJitter.savedTo, ".github/copilot-instructions.md");
-    await service.setThreadStatus(reviewId, jitter.threadId, "resolved");
+    assert.equal((await service.getReview(reviewId)).threads.find(thread => thread.threadId === jitter.threadId)?.status, "resolved",
+        "a verified fix resolves without a separate status action");
 
     const clamp = await onLine(15, R2, "src/http/retry.ts", "const retryAfter = error instanceof HttpError",
         "Clamp this. A server that sends `Retry-After: 3600` would stall the request for an hour.");
@@ -760,6 +762,183 @@ function demoAgentRuns(review: { currentRevisionId: string; revisions: Array<{ r
     ];
 }
 
+// A completed three-model run for the Agent reviews page: six published findings (two of them simplifications with line
+// estimates; fixed and resolved, being fixed, skipped, or waiting for the user), three unpublished proposals, and per-model
+// working time and AI credits. Like demoAgentRuns, it exists only in the state the browser loads.
+function demoCompletedRun(review: { currentRevisionId: string; revisions: ReviewRevision[] }, revisionId: string) {
+    const ago = (seconds: number) => new Date(Date.now() - seconds * 1000).toISOString();
+    const runId = "demo-complete";
+    const [mai, sol, astra] = ["mai-code-2", "gpt-6.2-sol", "gpt-6.2-astra"] as const;
+    const files: Record<string, string> = {
+        "src/http/retry.ts": R3["src/http/retry.ts"],
+        "src/http/client.ts": FEATURE["src/http/client.ts"],
+        "test/retry.test.ts": R3["test/retry.test.ts"],
+    };
+    const range = (filePath: string, from: string, to = from) => {
+        const lines = files[filePath]!.split("\n");
+        const startLine = lineOf(files[filePath]!, from);
+        const endLine = lines.findIndex((line, i) => i >= startLine - 1 && line.includes(to)) + 1;
+        if (!endLine) throw new Error(`Demo range end not found: ${to}`);
+        return { revisionId, path: filePath, side: "new", startLine, endLine, selectedLines: lines.slice(startLine - 1, endLine) };
+    };
+    type Decision = "agree" | "disagree" | "uncertain";
+    const vote = (model: string, decision: Decision, rationale: string, severity?: string, criticality?: string) =>
+        ({ model, decision, rationale, discussion: "", ...(severity ? { severity, criticality } : {}) });
+    const evidence = (source: string, baseline: string, validation: string) => ({ source, baseline, validation });
+    const finding = (threadId: string, spec: {
+        anchor: ReturnType<typeof range>; body: string; category: string; severity: string; criticality: string; status: string;
+        contributors: string[]; evidence: ReturnType<typeof evidence>; votes: ReturnType<typeof vote>[];
+        triage: { decision: "fix" | "skip" | "ask"; reason: string }; usefulness?: "useful"; replies?: object[]; approvalMessageId?: string;
+        lineEstimate?: { ranges: Array<{ path: string; startLine: number; endLine: number }>; replacementLines: number };
+    }) => ({
+        threadId, kind: "line", status: spec.status, author: "agent", createdAt: ago(170), anchor: spec.anchor,
+        location: { ...spec.anchor, state: "current" },
+        messages: [{ messageId: `${threadId}-0`, author: "agent", body: spec.body, createdAt: ago(170) }, ...(spec.replies ?? [])],
+        agentReview: {
+            runId, revisionId, model: spec.contributors[0], category: spec.category, assessment: "confirmed", severity: spec.severity,
+            criticality: spec.criticality, evidence: spec.evidence, triage: spec.triage, votes: spec.votes,
+            contributions: spec.contributors.map((model) => ({ model, body: spec.body, evidence: spec.evidence })),
+            ...(spec.usefulness ? { usefulness: spec.usefulness } : {}),
+            ...(spec.approvalMessageId ? { approvalMessageId: spec.approvalMessageId } : {}),
+            ...(spec.lineEstimate ? { lineEstimate: spec.lineEstimate } : {}),
+        },
+    });
+    const timeout = finding("demo-finding-timeout", {
+        anchor: range("src/http/retry.ts", "export function isRetryable", "return error instanceof TypeError;"),
+        body: "Timeouts are never retried. `AbortSignal.timeout` rejects with a `TimeoutError` `DOMException`, not a `TypeError`, "
+            + "so `isRetryable` treats a slow backend as a permanent failure and the request fails on its first attempt.",
+        category: "bug", severity: "required", criticality: "high", status: "resolved", contributors: [mai, sol],
+        evidence: evidence("The description promises retries for dropped connections and deployments, which often surface as timeouts.",
+            "Before this change a timeout also failed the request, but the PR now claims to cover it.",
+            "Reproduced with a fetch stub that rejects with `new DOMException(\"\", \"TimeoutError\")`: one attempt, no retry."),
+        votes: [vote(mai, "agree", "Timeouts are the most common transient failure here.", "required", "high"),
+            vote(sol, "agree", "Confirmed with a stubbed timeout.", "required", "high"),
+            vote(astra, "agree", "Real, though callers can raise timeoutMs as a workaround.", "optional", "medium")],
+        triage: { decision: "fix", reason: "Small change inside the PR's scope; the PR promises this behavior." },
+        usefulness: "useful",
+        replies: [{ messageId: "demo-finding-timeout-1", author: "agent", outcome: "changed", createdAt: ago(25),
+            body: "`isRetryable` now treats a `TimeoutError` like a network failure. Added a test that times out once, then succeeds.",
+            verification: "`npm test -- retry`: 7 passed, including the new timeout case." }],
+    });
+    const pastDate = finding("demo-finding-past-date", {
+        anchor: range("src/http/retry.ts", "const date = Date.parse(value);", "return Number.isNaN(date)"),
+        body: "A past `Retry-After` date disables backoff. `parseRetryAfter` clamps a past HTTP-date to 0 ms, so a server with a skewed clock "
+            + "gets every retry immediately. Fall back to the jittered backoff when the parsed delay is not positive.",
+        category: "bug", severity: "required", criticality: "medium", status: "active", contributors: [astra],
+        evidence: evidence("RFC 9110 section 10.2.3 makes the date relative to the server's clock.",
+            "New in this change: the earlier revision ignored `Retry-After`.",
+            "`computeDelay(policy, 1, new HttpError(503, \"\", \"Wed, 21 Oct 2015 07:28:00 GMT\"))` returns 0."),
+        votes: [vote(astra, "agree", "Four immediate retries against a recovering backend.", "required", "medium"),
+            vote(sol, "agree", "Confirmed; the clamp only bounds the upper end.", "required", "medium"),
+            vote(mai, "agree", "Real but rare.", "optional", "low")],
+        triage: { decision: "fix", reason: "One-line guard; it restores the backoff the PR adds." },
+        approvalMessageId: "demo-finding-past-date-approval",
+        replies: [{ messageId: "demo-finding-past-date-approval", author: "user", createdAt: ago(20),
+            body: "Apply this fix and verify the fallback.", reviewIntent: "auto-approve",
+            delivery: { state: "processing", parallelPhase: "applying" } }],
+    });
+    const lenient = finding("demo-finding-lenient", {
+        anchor: range("src/http/retry.ts", "const seconds = Number(value);", "if (Number.isFinite(seconds))"),
+        body: "Malformed `Retry-After` seconds are accepted. `Number(value)` also parses `-5`, `1e3` and `0x10`, which RFC 9110 does not allow. "
+            + "Accept only digits so a malformed header falls back to backoff.",
+        category: "bug", severity: "optional", criticality: "low", status: "active", contributors: [mai],
+        evidence: evidence("RFC 9110 defines delay-seconds as a non-negative integer.", "New in this change.",
+            "`parseRetryAfter(\"1e3\")` returns 1,000,000 ms before the clamp."),
+        votes: [vote(mai, "agree", "Cheap to tighten.", "optional", "low"),
+            vote(sol, "agree", "The clamp limits the damage, so optional.", "optional", "low"),
+            vote(astra, "disagree", "Servers do not send these; lenient parsing is harmless after the clamp.", "nit", "low")],
+        triage: { decision: "ask", reason: "Changes behavior for malformed headers; confirm whether lenient parsing is intended." },
+    });
+    const pureDelay = finding("demo-finding-pure-delay", {
+        anchor: range("src/http/retry.ts", "export function computeDelay", "if (retryAfter != null)"),
+        body: "`computeDelay` does not need the error. It takes `error: unknown` only to read `Retry-After`; passing the parsed delay keeps "
+            + "it a pure function of the policy and the attempt.",
+        category: "suggestion", severity: "optional", criticality: "low", status: "wontfix", contributors: [sol, mai],
+        evidence: evidence("Readability of the backoff math.", "New in this change.", "Not a behavior change."),
+        votes: [vote(sol, "agree", "Simpler to test.", "optional", "low"), vote(mai, "agree", "Agree, low value.", "optional", "low"),
+            vote(astra, "uncertain", "The signature mirrors isRetryable; either is fine.", "nit", "low")],
+        triage: { decision: "skip", reason: "Kept as is: the signature mirrors `isRetryable`, and the tests read well." },
+    });
+    const candidate = (thread: { threadId: string; anchor: object; messages: object[] }) =>
+        ({ threadId: thread.threadId, anchor: thread.anchor, messages: thread.messages.slice(0, 1) });
+    const dropped = (id: string, anchor: ReturnType<typeof range>, body: string) =>
+        ({ threadId: id, anchor, messages: [{ messageId: `${id}-0`, author: "agent", body, createdAt: ago(200) }] });
+    const deadline = dropped("demo-candidate-deadline", range("src/http/retry.ts", "export async function withRetry"),
+        "The retry loop has no overall deadline. With four attempts and a 5 s cap, one request can block for about 15 s plus four timeouts.");
+    const truncated = dropped("demo-candidate-truncate", range("src/http/client.ts", "super(`HTTP ${status}"),
+        "`HttpError` keeps only 200 characters of the body, which can cut off the server's error detail.");
+    const estimate = (anchor: ReturnType<typeof range>, replacementLines: number) =>
+        ({ ranges: [{ path: anchor.path, startLine: anchor.startLine, endLine: anchor.endLine }], replacementLines });
+    const simplifyEvidence = evidence("Ponytail review of the added lines.", "Same behavior.", "Covered by retry.test.ts.");
+    const parse = range("src/http/retry.ts", "const seconds = Number(value);", "return Number.isNaN(date)");
+    const loop = range("test/retry.test.ts", "for (let attempt = 1; attempt <= 6; attempt++)", "        }");
+    // The most conservative reviewer estimate is published with each simplification.
+    const merge = finding("demo-simplify-parse", {
+        anchor: parse, body: "Parse `Retry-After` in one expression. One digit check and one `Date.parse` replace the two branches in `parseRetryAfter`.",
+        category: "simplification", severity: "optional", criticality: "low", status: "resolved", contributors: [sol, mai],
+        evidence: simplifyEvidence, lineEstimate: estimate(parse, 2),
+        votes: [mai, sol, astra].map((m) => vote(m, "agree", "Same behavior, fewer branches.", "optional", "low")),
+        triage: { decision: "fix", reason: "Small and behavior-preserving." }, usefulness: "useful",
+        replies: [{ messageId: "demo-simplify-parse-1", author: "agent", outcome: "changed", createdAt: ago(30),
+            body: "`parseRetryAfter` now uses one digit check, then `Date.parse`.", verification: "`npm test -- retry`: 7 passed." }],
+    });
+    const bound = finding("demo-simplify-bound", {
+        anchor: loop, body: "Assert the jitter bound once with `Math.random` stubbed. A stubbed `Math.random` returning 0.999 checks the cap without looping over attempts.",
+        category: "simplification", severity: "optional", criticality: "low", status: "active", contributors: [astra, mai],
+        evidence: simplifyEvidence, lineEstimate: estimate(loop, 2),
+        votes: [mai, sol, astra].map((m) => vote(m, "agree", "Clearer test, same coverage.", "optional", "low")),
+        triage: { decision: "fix", reason: "Test-only and behavior-preserving." },
+    });
+    const statusRange = dropped("demo-candidate-status", range("src/http/retry.ts", "const RETRYABLE_STATUS"),
+        "Replace `RETRYABLE_STATUS` with a range check. `status >= 500 || status === 408 || status === 429` drops the set.");
+    const summary = (text: string) => `**Coverage:** ${text}\n\n**Verification:** ran \`npm test\`; read the diff against \`main\`.`;
+    const usage = (ms: number[], aiu: number, role: string, model?: string) =>
+        ({ role, ...(model ? { model } : {}), status: "complete", totalNanoAiu: aiu * 1_000_000_000, requestMs: ms });
+    const sessions = { root: "demo-root", consensus: "demo-consensus", reviewers: { [mai]: "demo-mai", [sol]: "demo-sol", [astra]: "demo-astra" } };
+    const credits = { [mai]: 2.4, [sol]: 3.1, [astra]: 1.7 };
+    const run = {
+        runId, state: "completed", protocol: "consensus-v1", focus: "both", transport: "sessions", triageMode: "auto", revisionId,
+        intent: "Check the retry policy for correctness, and find code it does not need.",
+        owner: "demo", claimPid: 0, createdAt: ago(470), finishedAt: ago(45), models: [mai, sol, astra],
+        unifiedSimplification: true, triage: { state: "completed" }, sessions,
+        reviewerUsage: Object.fromEntries(Object.entries(credits).map(([m, aiu]) => [m, { status: "complete", totalNanoAiu: aiu * 1_000_000_000 }])),
+        sessionUsage: {
+            "demo-root": usage([18_000, 9_000], 0.3, "root"),
+            "demo-consensus": usage([64_000, 48_000], 1.2, "consensus"),
+            "demo-mai": usage([252_000, 41_000, 23_000], credits[mai], "reviewer", mai),
+            "demo-sol": usage([298_000, 37_000, 26_000], credits[sol], "reviewer", sol),
+            "demo-astra": usage([176_000, 33_000, 19_000], credits[astra], "reviewer", astra),
+        },
+        results: [
+            { model: mai, digest: "demo", state: "completed", finishedAt: ago(215),
+                threadIds: [timeout.threadId, pureDelay.threadId, lenient.threadId, merge.threadId, bound.threadId],
+                candidates: [candidate(timeout), candidate(pureDelay), candidate(lenient), deadline, candidate(merge), candidate(bound)],
+                summary: summary("retry.ts, client.ts, config.ts and both test files.") },
+            { model: sol, digest: "demo", state: "completed", finishedAt: ago(170), threadIds: [timeout.threadId, pureDelay.threadId, merge.threadId],
+                candidates: [candidate(timeout), candidate(pureDelay), truncated, candidate(merge)], summary: summary("every changed file; traced HttpError through withRetry.") },
+            { model: astra, digest: "demo", state: "completed", finishedAt: ago(290), threadIds: [pastDate.threadId, bound.threadId],
+                candidates: [candidate(pastDate), truncated, candidate(bound), statusRange], summary: summary("retry.ts and client.ts; skimmed the tests.") },
+        ],
+        consensus: [
+            { kind: "finding", sources: [{ model: mai, index: 0 }, { model: sol, index: 0 }], votes: timeout.agentReview.votes },
+            { kind: "finding", sources: [{ model: astra, index: 0 }], votes: pastDate.agentReview.votes },
+            { kind: "finding", sources: [{ model: sol, index: 1 }, { model: mai, index: 1 }], votes: pureDelay.agentReview.votes },
+            { kind: "finding", sources: [{ model: mai, index: 2 }], votes: lenient.agentReview.votes },
+            { kind: "finding", sources: [{ model: mai, index: 3 }], votes: [vote(mai, "agree", "Unbounded in practice.", "optional", "low"),
+                vote(sol, "disagree", "maxAttempts and maxDelayMs already bound it; a deadline is a new feature.", "fyi", "low"),
+                vote(astra, "disagree", "Out of scope for this change.", "fyi", "low")] },
+            { kind: "finding", sources: [{ model: sol, index: 2 }, { model: astra, index: 1 }], votes: [vote(sol, "agree", "Loses detail.", "optional", "low"),
+                vote(astra, "uncertain", "Unchanged by this PR.", "nit", "low"), vote(mai, "disagree", "Pre-existing and intentional.", "fyi", "low")] },
+            { kind: "finding", sources: [{ model: mai, index: 4 }, { model: sol, index: 3 }], votes: merge.agentReview.votes },
+            { kind: "finding", sources: [{ model: astra, index: 2 }, { model: mai, index: 5 }], votes: bound.agentReview.votes },
+            { kind: "finding", sources: [{ model: astra, index: 3 }], votes: [vote(astra, "agree", "Shorter.", "optional", "low"),
+                vote(mai, "uncertain", "Shorter, but the set is easier to scan.", "nit", "low"),
+                vote(sol, "disagree", "The set documents the exact codes; 501 and 505 must not be retried.", "fyi", "low")] },
+        ],
+    };
+    return { run, threads: [timeout, pastDate, lenient, pureDelay, merge, bound] };
+}
+
 async function capture(
     browser: Browser,
     url: string,
@@ -788,8 +967,34 @@ async function capture(
     await page.locator("#banner").waitFor({ state: "hidden" });
     await page.locator("#toast").waitFor({ state: "hidden" });
 
+    const retryNav = page.locator('#side [data-view="file"][data-path="src/http/retry.ts"]');
+    assert.equal(await retryNav.locator(".discussion-total").innerText(), "1/3 discussions");
+    assert.equal(await retryNav.locator(".count").count(), 0, "the active count is not repeated in a separate badge");
+    const clientNav = page.locator('#side [data-view="file"][data-path="src/http/client.ts"]');
+    assert.equal(await clientNav.locator(".discussion-total").innerText(), "0/1 discussion");
+    assert.equal(await clientNav.locator(".count").count(), 0, "an answered discussion stays visible without a work badge");
+    for (const width of [320, 200]) {
+        await page.locator("#side").evaluate((side, width) => { side.style.width = `${width}px`; }, width);
+        const layout = await page.locator("#side .nav-item .thread-counts").evaluateAll(elements => elements.map(element => {
+            const row = element.closest(".nav-item")!;
+            const right = row.getBoundingClientRect().right;
+            const stat = row.querySelector(".stat")?.getBoundingClientRect();
+            return [...element.children].map(child => {
+                const rect = child.getBoundingClientRect();
+                return { text: child.textContent, fits: rect.right <= right, belowStat: !stat || rect.top >= stat.bottom };
+            });
+        }));
+        for (const item of layout.flat()) {
+            assert.ok(item.fits && item.belowStat, `${width}px sidebar: ${item.text} must fit below the filename and diff statistics`);
+        }
+    }
+    await page.locator("#side").evaluate(side => { side.style.width = ""; });
+
     // A file with an answered thread (change, verification, lesson) and one Copilot is working on.
     await nav(page, "file", "src/http/retry.ts");
+    const completed = page.locator(".thread.collapsed").filter({ hasText: "Clamp this." });
+    await completed.locator('[data-action="toggle"]').click();
+    assert.equal(await page.locator(".thread").filter({ hasText: "Clamp this." }).getByRole("button", { name: "Reactivate", exact: true }).count(), 1);
     await fitHeight(page, 1290);
     await shot("conversation");
 
@@ -906,19 +1111,17 @@ async function capture(
         await shot("agent-activity", undefined, activity);
         await activity.keyboard.press("Escape");
         await panel.waitFor({ state: "hidden" });
-        const pageToggle = activity.locator('#main [data-action="agent-activity-toggle"]');
-        await pageToggle.click();
+        await toggle.click();
         await panel.waitFor();
-        for (const trigger of [toggle, pageToggle]) assert.equal(await trigger.getAttribute("aria-expanded"), "true");
+        assert.equal(await toggle.getAttribute("aria-expanded"), "true");
         await activity.keyboard.press("Escape");
-        assert.equal(await pageToggle.evaluate((element) => element === document.activeElement), true);
-        for (const trigger of [toggle, pageToggle]) assert.equal(await trigger.getAttribute("aria-expanded"), "false");
+        assert.equal(await toggle.evaluate((element) => element === document.activeElement), true);
+        assert.equal(await toggle.getAttribute("aria-expanded"), "false");
         await activity.setViewportSize({ width: WIDTH, height: 280 });
         extraRuns = 6;
         notifyReviewChanged();
         await activity.locator('#agent-activity-layer [data-run="demo-extra-5"]').first().waitFor({ state: "attached" });
-        await activity.addStyleTag({ content: '#main .agent-review-launch { position: fixed; top: 195px; right: 8px }' });
-        await pageToggle.click();
+        await toggle.click();
         const footer = await panel.locator(".agent-activity-footer").boundingBox();
         assert.ok(footer && footer.y >= 0 && footer.y + footer.height <= 280, "the footer fits inside a short viewport");
         const body = panel.locator(".agent-activity-body");
@@ -930,6 +1133,80 @@ async function capture(
         assert.equal(await body.evaluate((el) => el.scrollTop), offset, "new activity rows preserve the scrolled list");
         await activity.unrouteAll({ behavior: "wait" });
         await activity.close();
+    }
+
+    // The Agent reviews page for a completed run, with one finding expanded to its problem, code and reported fix.
+    if (!only || only.includes("agent-reviews")) {
+        const runs = await context.newPage();
+        await runs.route("**/api/state", async (route) => {
+            const response = await route.fetch();
+            const json = await response.json() as { review: Parameters<typeof demoCompletedRun>[0] & { agentReviews?: unknown[]; threads: unknown[] } };
+            const currentRevision = json.review.revisions.find((revision) => revision.revisionId === json.review.currentRevisionId);
+            if (!currentRevision) throw new Error("Cannot find the current revision for the changed-code Agent reviews screenshot.");
+            const previousRevision = json.review.revisions.find((revision) => revision.revisionId !== json.review.currentRevisionId)
+                ?? { ...currentRevision, revisionId: "r0" };
+            if (!json.review.revisions.some((revision) => revision.revisionId === previousRevision.revisionId)) json.review.revisions.push(previousRevision);
+            const demo = demoCompletedRun(json.review, previousRevision.revisionId);
+            json.review.agentReviews = [demo.run];
+            json.review.threads = [...json.review.threads, ...demo.threads];
+            await route.fulfill({ response, json });
+        });
+        await runs.setViewportSize({ width: WIDTH, height: 900 });
+        await runs.goto(url);
+        await runs.locator("#side .nav-item").first().waitFor();
+        await nav(runs, "agent-comments");
+        await runs.locator('.ar-run[data-run="demo-complete"] .ar-dense-models').filter({ hasText: "14 proposals → 9 distinct → 6 kept" }).waitFor();
+        assert.equal(await runs.locator('.ar-run-state[data-state="fixing"]').innerText(), "Fixes in progress");
+        assert.equal(await runs.locator(".ar-dense-head [data-criticality], .ar-issue [data-criticality]").count(), 0);
+        assert.match(await runs.locator(".ar-run-changed").innerText(), /Code changed since review/);
+        assert.equal(await runs.locator('.ar-run-state[data-state="outdated"]').count(), 0);
+        assert.match(await runs.locator(".ar-dense-head").innerText(), /Simplification: Estimated [\d.]+% fewer added lines/);
+        await runs.locator('.ar-issue[data-value="demo-finding-timeout"]').click();
+        await runs.locator('.ar-detail[data-thread-id="demo-finding-timeout"] .ar-disposition').filter({ hasText: "Fixed" }).waitFor();
+        const audit = runs.locator('.ar-detail[data-thread-id="demo-finding-timeout"] .ar-audit');
+        assert.equal(await audit.locator('[data-criticality="high"]').isVisible(), false);
+        await audit.locator(":scope > summary").click();
+        assert.equal(await audit.locator('[data-criticality="high"]').isVisible(), true);
+        await audit.locator(":scope > summary").click();
+        await runs.mouse.move(0, 0);
+        await fitHeight(runs, 2600);
+        await runs.evaluate(() => document.querySelector("#main")?.scrollTo(0, 0));
+        await runs.waitForTimeout(150);
+        await shot("agent-reviews", undefined, runs);
+        const table = runs.locator(".ar-dense-models table");
+        assert.deepEqual(await table.locator("thead th").allTextContents(), ["Model", "Useful", "Simplifications", "Time", "AI credits"]);
+        for (const width of [WIDTH, 900, 600, 390]) {
+            await runs.setViewportSize({ width, height: 900 });
+            for (const heading of await table.locator("thead th").all()) {
+                assert.ok(await heading.isVisible(), `width ${width}: every model-comparison column stays visible`);
+            }
+            const rows = await table.locator("tr").evaluateAll(elements => elements.map(row => {
+                const cells = [...row.querySelectorAll("th, td")];
+                return {
+                    columns: cells.reduce((sum, cell) => sum + Number(cell.getAttribute("colspan") ?? 1), 0),
+                    metrics: cells.slice(-2).map(cell => cell.getBoundingClientRect().left),
+                };
+            }));
+            const header = rows[0];
+            assert.ok(header);
+            for (const row of rows) {
+                assert.equal(row.columns, 5, `width ${width}: reviewer, coordination and Total rows span five columns`);
+                row.metrics.forEach((left, index) => {
+                    assert.ok(Math.abs(left - header.metrics[index]!) < 1, `width ${width}: time and credits align with their headings`);
+                });
+            }
+            const layout = await runs.evaluate(() => ({
+                width: window.innerWidth,
+                scrollWidth: document.documentElement.scrollWidth,
+                overflow: [...document.querySelectorAll("#top button, #top .pill, .ar-run-toolbar > *, .ar-dense-head, .ar-table-scroll, .ar-detail")]
+                    .map(element => ({ element: element.className, right: element.getBoundingClientRect().right }))
+                    .filter(element => element.right > window.innerWidth),
+            }));
+            assert.ok(layout.scrollWidth <= layout.width,
+                `width ${width}: Agent reviews stays within the page: ${JSON.stringify(layout)}`);
+        }
+        await runs.unrouteAll({ behavior: "wait" });
+        await runs.close();
     }
 
     // The per-repository settings: switch delivery to Batch before saving.
@@ -1060,6 +1337,8 @@ async function checkFindingLayout(browser: Browser, url: string, service: Review
                 await page.goto(url);
                 await nav(page, "agent-comments");
                 const card = page.locator(`#main .thread[data-thread-id="${threadId}"]`);
+                // Resolved findings from unrecorded runs sit in a collapsed "resolved or closed" group.
+                await page.locator(`#main details.agent-review-closed:has(.thread[data-thread-id="${threadId}"]) > summary`).click();
                 await card.locator('[data-action="toggle"][aria-expanded="false"]').click();
                 const header = card.locator(".thread-head");
                 const link = header.getByRole("button", { name: filePath, exact: true });
@@ -1067,14 +1346,14 @@ async function checkFindingLayout(browser: Browser, url: string, service: Review
                 assert.ok(loc && head && loc.width >= Math.min(head.width - 24, 180), `width ${width}: keep the path readable`);
                 assert.ok(await header.evaluate(el => el.scrollWidth <= el.clientWidth), `width ${width}: no horizontal overflow`);
                 const buttons = card.locator(".finding-actions button");
-                assert.deepEqual(await buttons.allTextContents(), ["Approve", "Discuss", "Reactivate"]);
+                assert.deepEqual(await buttons.allTextContents(), ["Approve", "Discuss", "Useful", "Not useful", "Reactivate"]);
                 if (width === WIDTH) {
                     const tops = await buttons.evaluateAll(els => els.map(el => el.getBoundingClientRect().top));
                     assert.ok(tops.every(top => top === tops[0]), "keep actions on one row when space permits");
                 }
                 assert.ok(await buttons.nth(0).isDisabled());
                 await card.locator(".finding-evidence summary").focus();
-                for (const next of [buttons.nth(1), buttons.nth(2), card.getByPlaceholder("Reply…")]) {
+                for (const next of [buttons.nth(1), buttons.nth(2), buttons.nth(3), buttons.nth(4), card.getByPlaceholder("Reply…")]) {
                     await page.keyboard.press("Tab");
                     assert.ok(await next.evaluate(el => el === document.activeElement), "Tab skips Approve and reaches Reply after Reactivate");
                 }
