@@ -1,6 +1,35 @@
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
-import { agentReviewsView, agentRunView, createSettingsApi, CRITICALITY_LABELS, discussionCountView, FINDING_SEVERITIES, findingApproval, FIX_POLICY_LABELS, isActiveAgentRun, isAgentRunFilter, isCriticality, isLineEstimate, isTriageMode, TRIAGE_MODES, REVIEW_COMMANDS, reviewCommandSuggestions, sidebarCounts, sumDiscussionCounts, threadView } from "./modules.mjs";
+import * as ts from "typescript";
+import * as rendererModules from "./modules.mjs";
+
+const rendererExports: Record<string, unknown> = rendererModules;
+
+export function prepareRendererSource(source: string): { source: string; bindings: Record<string, unknown> } {
+    const file = ts.createSourceFile("app.js", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+    const bindings: Record<string, unknown> = {};
+    const imports: Array<{ start: number; end: number }> = [];
+    for (const statement of file.statements) {
+        if (!ts.isImportDeclaration(statement)) continue;
+        const namedBindings = statement.importClause?.namedBindings;
+        if (!namedBindings || !ts.isNamedImports(namedBindings)) {
+            throw new Error("The renderer test harness supports named imports only.");
+        }
+        for (const element of namedBindings.elements) {
+            const exported = element.propertyName?.text ?? element.name.text;
+            if (!Object.hasOwn(rendererExports, exported)) {
+                throw new Error(`Expose ${exported} from test/modules.mts before loading the renderer.`);
+            }
+            bindings[element.name.text] = rendererExports[exported];
+        }
+        imports.push({ start: statement.getStart(file), end: statement.end });
+    }
+    let appSource = source;
+    for (const range of imports.reverse()) {
+        appSource = appSource.slice(0, range.start) + appSource.slice(range.end);
+    }
+    return { source: appSource, bindings };
+}
 
 export class MockElement {
     readonly tagName: string;
@@ -66,27 +95,12 @@ class MockButtonElement extends MockElement {
     }
 }
 
-// Keep the renderer's existing classic-script VM harness, using its real imported API.
+// Run the emitted browser module in a VM while resolving its named imports from the test module registry.
 export async function loadApp(context: vm.Context) {
     const source = await readFile(new URL("../dist/web/app.js", import.meta.url), "utf8");
-    const declarations = [
-        'import { createSettingsApi } from "./settings-api.mjs";',
-        'import { isCriticality, isLineEstimate, isTriageMode, TRIAGE_MODES } from "./contracts.mjs";',
-        'import { REVIEW_COMMANDS, reviewCommandSuggestions } from "./review-commands.mjs";',
-        'import { agentReviewsView, FINDING_SEVERITIES, findingApproval, isActiveAgentRun } from "./agent-reviews-view.mjs";',
-        'import { agentRunView, CRITICALITY_LABELS, FIX_POLICY_LABELS, isAgentRunFilter } from "./agent-run-view.mjs";',
-        'import { discussionCountView, sidebarCounts, sumDiscussionCounts, threadView } from "./thread-view.mjs";',
-    ];
-    if (!declarations.every((declaration) => source.includes(declaration))) throw new Error("Update the renderer test harness for its module imports.");
+    const prepared = prepareRendererSource(source);
     Object.assign(context, {
-        createSettingsApi,
-        REVIEW_COMMANDS,
-        reviewCommandSuggestions,
-        agentReviewsView,
-        FINDING_SEVERITIES, findingApproval,
-        agentRunView, CRITICALITY_LABELS, FIX_POLICY_LABELS, isAgentRunFilter, isTriageMode, TRIAGE_MODES,
-        discussionCountView, sidebarCounts, sumDiscussionCounts, threadView,
-        isActiveAgentRun,
+        ...prepared.bindings,
         URL,
         Element: MockElement,
         HTMLElement: MockElement,
@@ -95,5 +109,5 @@ export async function loadApp(context: vm.Context) {
         HTMLSelectElement: MockSelectElement,
         HTMLButtonElement: MockButtonElement,
     });
-    vm.runInContext(declarations.reduce((script, declaration) => script.replace(declaration, ""), source), context);
+    vm.runInContext(prepared.source, context);
 }
