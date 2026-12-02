@@ -6,7 +6,7 @@
   "scripts": {
     "build:tools": "npm --prefix ../.. run build:tools",
     "render": "npm run build:tools && node ../../.build/docs/screenshots/render.mjs",
-    "scenario": "npm run build:tools && node ../../.build/docs/screenshots/render.mjs"
+    "scenario": "npm --prefix ../.. run build && node ../../.build/docs/screenshots/render.mjs --require-scenario"
   },
   "devDependencies": {
     "playwright-core": "1.64.1"

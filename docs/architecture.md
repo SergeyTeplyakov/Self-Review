@@ -68,7 +68,7 @@ Start with the task, then follow that module to its focused check:
 | Change stored review data or lifecycle | [`types/review.d.ts`](../extensions/self-review/types/review.d.ts), then the owning module in [`src/lib/`](../extensions/self-review/src/lib/) | After `npm run build`, run `node --test .build/extensions/self-review/test/<module>.test.mjs` for the owning module. |
 | Change a repository setting | [`settings.mts`](../extensions/self-review/src/lib/settings.mts), [`settings-api.mts`](../extensions/self-review/src/web/settings-api.mts), and [`contracts.mts`](../extensions/self-review/src/web/contracts.mts) | [`scope-settings.test.mts`](../extensions/self-review/test/scope-settings.test.mts) for storage/API behavior; [`scope-settings-ui.test.mts`](../extensions/self-review/test/scope-settings-ui.test.mts) for canvas behavior. |
 
-`npm run scenario -- --scenario=agent-reviews` runs only the named screen's
-real-browser assertions in light and dark themes. It does not write screenshots;
-add `--capture` to update the two tracked images. The scenario and its screenshot
-capture use the same fixture and checks.
+`npm run scenario -- --scenario=agent-reviews` builds the runtime, then runs only
+the named screen's real-browser assertions in light and dark themes. It does not
+write screenshots; add `--capture` to update the two tracked images. The scenario
+and its screenshot capture use the same fixture and checks.

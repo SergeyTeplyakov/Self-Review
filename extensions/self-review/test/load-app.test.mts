@@ -17,3 +17,10 @@ test("renderer test imports resolve regardless of named-import order", () => {
     assert.equal(first.bindings.renderModels, agentRunModelsHtml);
     assert.deepEqual(reversed.bindings, first.bindings);
 });
+
+test("renderer test imports resolve by module specifier, not only export name", () => {
+    assert.throws(() => prepareRendererSource('import { agentRunModelsHtml } from "./settings-api.mjs";'),
+        /Module \.\/settings-api\.mjs does not export agentRunModelsHtml\./);
+    assert.throws(() => prepareRendererSource('import { agentRunModelsHtml } from "./missing.mjs";'),
+        /Register renderer module \.\/missing\.mjs in test\/modules\.mts/);
+});

@@ -1,9 +1,7 @@
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import * as ts from "typescript";
-import * as rendererModules from "./modules.mjs";
-
-const rendererExports: Record<string, unknown> = rendererModules;
+import { rendererModuleExports } from "./modules.mjs";
 
 export function prepareRendererSource(source: string): { source: string; bindings: Record<string, unknown> } {
     const file = ts.createSourceFile("app.js", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
@@ -15,12 +13,17 @@ export function prepareRendererSource(source: string): { source: string; binding
         if (!namedBindings || !ts.isNamedImports(namedBindings)) {
             throw new Error("The renderer test harness supports named imports only.");
         }
+        const specifier = ts.isStringLiteral(statement.moduleSpecifier) ? statement.moduleSpecifier.text : statement.moduleSpecifier.getText(file);
+        if (!Object.hasOwn(rendererModuleExports, specifier)) {
+            throw new Error(`Register renderer module ${specifier} in test/modules.mts before loading the renderer.`);
+        }
+        const moduleExports = rendererModuleExports[specifier]!;
         for (const element of namedBindings.elements) {
             const exported = element.propertyName?.text ?? element.name.text;
-            if (!Object.hasOwn(rendererExports, exported)) {
-                throw new Error(`Expose ${exported} from test/modules.mts before loading the renderer.`);
+            if (!Object.hasOwn(moduleExports, exported)) {
+                throw new Error(`Module ${specifier} does not export ${exported}.`);
             }
-            bindings[element.name.text] = rendererExports[exported];
+            bindings[element.name.text] = moduleExports[exported];
         }
         imports.push({ start: statement.getStart(file), end: statement.end });
     }

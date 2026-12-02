@@ -37,9 +37,14 @@ const KEEP = process.argv.includes("--keep");
 const CHECK_REFRESH = process.argv.includes("--check-refresh-layout");
 const CHECK_SEED = process.argv.includes("--check-seed");
 const only = process.argv.find((arg) => arg.startsWith("--only="))?.slice("--only=".length).split(",");
-const scenario = process.argv.find((arg) => arg.startsWith("--scenario="))?.slice("--scenario=".length);
+const scenarioArg = process.argv.find((arg) => arg.startsWith("--scenario="));
+const scenario = scenarioArg?.slice("--scenario=".length);
 const captureScenario = process.argv.includes("--capture");
-if (scenario && scenario !== "agent-reviews") throw new Error(`Unknown screenshot scenario: ${scenario}`);
+// `npm run scenario` passes --require-scenario so a missing name fails instead of running the full screenshot writer.
+if (process.argv.includes("--require-scenario") && scenarioArg === undefined) {
+    throw new Error("Pass --scenario=<name>, for example --scenario=agent-reviews.");
+}
+if (scenarioArg !== undefined && scenario !== "agent-reviews") throw new Error(`Unknown screenshot scenario: "${scenario}"`);
 if (scenario && only) throw new Error("--scenario cannot be combined with --only.");
 if (captureScenario && !scenario) throw new Error("--capture requires --scenario.");
 if (scenario && (CHECK_REFRESH || CHECK_SEED)) throw new Error("--scenario cannot be combined with seed or refresh checks.");
@@ -566,7 +571,7 @@ async function seed(tmp: string) {
         throw new Error("Expected the jitter thread to be outdated after revision 2.");
     }
 
-    return { reviewId, service, delivery, store, threads: { clamp: clamp.threadId, idempotent: idempotent.threadId } };
+    return { repo, reviewId, service, delivery, store, threads: { clamp: clamp.threadId, idempotent: idempotent.threadId } };
 }
 
 // ---------- Image diff review ----------
@@ -948,6 +953,11 @@ function demoCompletedRun(review: { currentRevisionId: string; revisions: Review
     return { run, threads: [timeout, pastDate, lenient, pureDelay, merge, bound] };
 }
 
+// README screenshots are captured at 2x so they stay sharp on high-density displays.
+function newScreenshotContext(browser: Browser, theme: "light" | "dark"): Promise<BrowserContext> {
+    return browser.newContext({ viewport: { width: WIDTH, height: 900 }, deviceScaleFactor: 2, colorScheme: theme });
+}
+
 async function capture(
     browser: Browser,
     url: string,
@@ -956,7 +966,7 @@ async function capture(
     notifyReviewChanged: () => void,
 ) {
     await resetLearning();
-    const context = await browser.newContext({ viewport: { width: WIDTH, height: 900 }, deviceScaleFactor: 2, colorScheme: theme });
+    const context = await newScreenshotContext(browser, theme);
     const page = await context.newPage();
     await page.goto(url);
     await page.locator("#side .nav-item").first().waitFor();
@@ -1280,17 +1290,22 @@ async function checkAgentReviewsScenario(context: BrowserContext, url: string, t
         assert.ok(layout.scrollWidth <= layout.width,
             `width ${width}: Agent reviews stays within the page: ${JSON.stringify(layout)}`);
     }
-    const modelFilter = table.locator(".ar-model-btn").first();
+    const modelFilter = table.locator('tr[data-model="mai-code-2"] .ar-model-btn');
+    const contributedFinding = runs.locator('.ar-issue[data-value="demo-finding-timeout"]');
+    const otherModelFinding = runs.locator('.ar-issue[data-value="demo-finding-past-date"]');
     await modelFilter.click();
     assert.equal(await modelFilter.getAttribute("aria-pressed"), "true");
+    assert.equal(await contributedFinding.isVisible(), true, "the model filter keeps findings the model proposed");
+    assert.equal(await otherModelFinding.count(), 0, "the model filter hides findings only other models proposed");
     await modelFilter.click();
     assert.equal(await modelFilter.getAttribute("aria-pressed"), "false");
+    assert.equal(await otherModelFinding.isVisible(), true, "clearing the model filter restores every finding");
     await runs.unrouteAll({ behavior: "wait" });
     return runs;
 }
 
 async function captureImages(browser: Browser, url: string, theme: "light" | "dark") {
-    const context = await browser.newContext({ viewport: { width: WIDTH, height: 900 }, deviceScaleFactor: 2, colorScheme: theme });
+    const context = await newScreenshotContext(browser, theme);
     const page = await context.newPage();
     await page.goto(url);
     await page.locator("#side .nav-item").first().waitFor();
@@ -1437,15 +1452,15 @@ try {
             await checkRefreshLayout(browser, server.url);
             console.log("Refresh layout stable during progress, error, and retry.");
         } else if (scenario === "agent-reviews") {
+            // The full renderer reaches Agent reviews after choosing manual saving; start the scenario in that state.
+            await settings.update(seeded.repo, { autoSaveLearnedRules: false });
             for (const theme of THEMES) {
                 console.log(`${theme}:`);
-                const context = await browser.newContext({ viewport: { width: WIDTH, height: 900 }, colorScheme: theme });
+                const context = await newScreenshotContext(browser, theme);
                 try {
                     await checkAgentReviewsScenario(context, server.url, theme, captureScenario);
+                } finally {
                     await context.close();
-                } catch (error) {
-                    await context.close();
-                    throw error;
                 }
             }
         } else {

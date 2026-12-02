@@ -394,11 +394,11 @@ To work on image diffs in parallel, use one branch and worktree per session. Fro
 Run `npm run render -- --check-refresh-layout` from `docs/screenshots` after building to check that the file tree, Overview pane, and Refresh button stay in place during refresh, an error, and a successful retry. This opt-in check uses the same browser prerequisites and does not regenerate screenshots.
 
 For a focused check of the Agent reviews screen, run
-`npm run scenario -- --scenario=agent-reviews` from `docs/screenshots`. It runs
-only that real-browser scenario in light and dark themes, including narrow
-layouts, without writing screenshots. Add `--capture` to update its README
-screenshots. The scenario shares its fixture and assertions with the full
-screenshot renderer.
+`npm run scenario -- --scenario=agent-reviews` from `docs/screenshots`. It builds
+the runtime first, then runs only that real-browser scenario in light and dark
+themes, including narrow layouts, without writing screenshots. Add `--capture` to
+update its README screenshots. The scenario shares its fixture and assertions with
+the full screenshot renderer.
 
 ## Status
 
