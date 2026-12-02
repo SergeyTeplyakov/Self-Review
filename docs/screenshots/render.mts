@@ -19,7 +19,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { crc32, deflateSync } from "node:zlib";
-import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
+import { chromium, type Browser, type BrowserContext, type Locator, type Page } from "playwright-core";
 import assert from "node:assert/strict";
 import type { ReviewService as ReviewServiceContract } from "../../extensions/self-review/src/lib/review-service.mjs";
 import type { ReviewRevision } from "../../extensions/self-review/types/review.js";
@@ -1244,7 +1244,18 @@ async function checkAgentReviewsScenario(context: BrowserContext, url: string, t
     assert.equal(await runs.locator('.ar-run-state[data-state="outdated"]').count(), 0);
     assert.match(await runs.locator(".ar-dense-head").innerText(), /Simplification: Estimated [\d.]+% fewer added lines/);
     const timeoutRow = runs.locator('.ar-issue[data-value="demo-finding-timeout"]');
-    await timeoutRow.click();
+    const lenientRow = runs.locator('.ar-issue[data-value="demo-finding-lenient"]');
+    const clickInPlace = async (row: Locator, what: string) => {
+        await row.scrollIntoViewIfNeeded();
+        const before = await row.boundingBox();
+        await row.click();
+        const after = await row.boundingBox();
+        assert.ok(before && after && Math.abs(after.y - before.y) < 1, `${what} keeps the clicked row in place: ${before?.y} -> ${after?.y}`);
+    };
+    await clickInPlace(timeoutRow, "expanding a finding");
+    await clickInPlace(lenientRow, "expanding a finding below an expanded one");
+    await clickInPlace(lenientRow, "collapsing a finding");
+    await clickInPlace(timeoutRow, "expanding a finding again");
     assert.equal(await timeoutRow.locator(".ar-disposition").innerText(), "Fixed");
     const detail = runs.locator('.ar-detail[data-thread-id="demo-finding-timeout"]');
     await detail.locator(".ar-fix").waitFor();

@@ -2286,6 +2286,9 @@ function updateAgentRun(action: string, value: string): void {
     const s = agentRunState;
     const previousSelection = s.selected;
     const previousModel = s.model;
+    // Expanding or collapsing a finding keeps its row where it was clicked, even when another finding above it collapses.
+    const rowSelector = action === "select" ? `.ar-issue[data-value="${CSS.escape(value)}"]` : "";
+    const rowTop = rowSelector ? document.querySelector(rowSelector)?.getBoundingClientRect().top : undefined;
     if (action === "run") {
         s.runId = value;
         s.selected = s.model = "";
@@ -2308,6 +2311,9 @@ function updateAgentRun(action: string, value: string): void {
         return;
     }
     renderMain();
+    const main = $("#main");
+    const row = rowTop === undefined ? null : document.querySelector(rowSelector);
+    if (main && row && rowTop !== undefined) main.scrollTop += row.getBoundingClientRect().top - rowTop;
     const selector = action === "select" ? (s.selected ? ".ar-detail" : `.ar-issue[data-value="${CSS.escape(previousSelection)}"]`)
         : action === "show" ? ".ar-detail"
         : action === "run" ? "[data-agent-run]"
@@ -2317,9 +2323,9 @@ function updateAgentRun(action: string, value: string): void {
     if (focus) {
         if (!focus.matches("button, select")) focus.tabIndex = -1;
         focus.focus({ preventScroll: true });
-        if (action !== "run") focus.scrollIntoView({ block: "nearest" });
+        if (action !== "run" && !row) focus.scrollIntoView({ block: "nearest" });
     }
-    if (action === "run") $("#main")?.scrollTo({ top: 0 });
+    if (action === "run") main?.scrollTo({ top: 0 });
 }
 
 // Open findings first, then the resolved and closed ones in a fold that remembers being opened.
