@@ -234,7 +234,9 @@ function estimatedReduction(run: AgentReviewRun, findings: RunFinding[], additio
     let estimates: (LineEstimate | undefined)[];
     if (run.unifiedSimplification) {
         if (run.focus === "review") return unavailable("This run did not review for simplification.");
-        estimates = findings.filter((f) => f.thread.agentReview?.category === "simplification").map((f) => f.thread.agentReview?.lineEstimate);
+        estimates = findings.filter((f) => f.thread.agentReview?.category === "simplification"
+            && f.thread.agentReview.assessment === "confirmed").map((f) => f.thread.agentReview?.lineEstimate);
+        if (!estimates.length) return unavailable("No confirmed simplification was published.");
     } else {
         if (!run.results.length || run.results.some((r) => r.ponytail?.status !== "used")) return unavailable("Not all reviewers assessed simplification.");
         // Different reviewers can describe the same remedy. Count one complete, conservative estimate per agreed group.
@@ -290,14 +292,9 @@ function runDetail(review: Review, all: AgentReviewsView, selectedRun: AgentRevi
     const complete = run.state === "completed";
     // Until consensus has decided (or a legacy run published findings), nothing is kept or rejected yet.
     const decided = Boolean(run.consensus) || findings.length > 0;
-    const ratings = findings.map(({ thread }) => ({
-        human: thread.agentReview!.usefulness,
-        effective: thread.agentReview!.usefulness ?? (thread.agentReview!.triage?.decision === "fix" ? "useful"
-            : thread.agentReview!.triage?.decision === "skip" ? "not-useful" : undefined),
-    }));
-    const useful = ratings.filter((r) => r.effective === "useful").length;
-    const rated = ratings.filter((r) => r.effective !== undefined).length;
-    const humanRated = ratings.filter((r) => r.human !== undefined).length;
+    const useful = findings.filter((f) => f.rating === "useful").length;
+    const rated = findings.filter((f) => f.rating !== "unrated").length;
+    const humanRated = findings.filter((f) => f.thread.agentReview!.usefulness !== undefined).length;
     const reported = findings.filter((f) => f.resolution !== null).length;
     const reportWithChecks = findings.filter((f) => f.resolution?.verification?.trim()).length;
     const open = findings.filter((f) => f.open).length;

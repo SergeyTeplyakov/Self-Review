@@ -989,9 +989,9 @@ test("dense reduction uses net savings against pinned additions, not votes or du
     assert.match(read().detail, /baseline/);
 });
 
-test("unified runs estimate each published simplification finding and only when simplification was reviewed", () => {
-    const simplification = (threadId: string, lineEstimate?: { ranges: { path: string; startLine: number; endLine: number }[]; replacementLines: number }) => threadFixture({
-        threadId, agentReview: { runId: "run", revisionId: "r1", model: "a", severity: "optional", category: "simplification", assessment: "confirmed",
+test("unified runs estimate only confirmed simplifications and only when simplification was reviewed", () => {
+    const simplification = (threadId: string, lineEstimate?: { ranges: { path: string; startLine: number; endLine: number }[]; replacementLines: number }, assessment = "confirmed") => threadFixture({
+        threadId, agentReview: { runId: "run", revisionId: "r1", model: "a", severity: "optional", category: "simplification", assessment,
             evidence: { source: "", baseline: "", validation: "" }, ...(lineEstimate ? { lineEstimate } : {}) },
     });
     const run: AgentReviewRun = { runId: "run", revisionId: "r1", owner: "owner", state: "completed", createdAt: "", claimPid: 1,
@@ -1004,6 +1004,18 @@ test("unified runs estimate each published simplification finding and only when 
     assert.equal(read().reduction.label, "Estimated 20% fewer added lines", "(10 - 4) + (6 - 0) of 60 added lines");
     assert.deepEqual(read().simplificationFindings.map((f) => f.estimate?.label).sort(), ["−6 lines", "−6 lines"]);
     assert.deepEqual([read().hasSimplification, read().opportunityCount, read().models[0]?.opportunities], [true, 2, 2]);
+    for (const assessment of ["rejected", "pre-existing", "unverified"]) {
+        review.threads.push(simplification(`${assessment}-estimated`,
+            { ranges: [{ path: "f.ts", startLine: 30, endLine: 31 }], replacementLines: 0 }, assessment));
+        assert.equal(read().reduction.label, "Estimated 20% fewer added lines", `${assessment} estimates cannot inflate savings`);
+        review.threads.push(simplification(`${assessment}-missing`, undefined, assessment));
+        assert.equal(read().reduction.label, "Estimated 20% fewer added lines", `${assessment} missing estimates cannot suppress confirmed savings`);
+    }
+    assert.equal(read().findings.length, 8, "non-confirmed findings remain in the review log");
+    review.threads = review.threads.slice(2);
+    assert.equal(read().reduction.label, "Not estimated", "no confirmed simplification is not an estimated zero");
+    review.threads.push(simplification("zero", { ranges: [{ path: "f.ts", startLine: 1, endLine: 10 }], replacementLines: 10 }));
+    assert.equal(read().reduction.label, "Estimated 0% fewer added lines", "a real confirmed zero-saving estimate remains available");
     review.threads.push(simplification("s3"));
     assert.equal(read().reduction.label, "Not estimated", "a missing estimate is not zero");
     assert.equal(read().findings.find((f) => f.id === "s3")?.estimate?.label, "Lines not estimated");
