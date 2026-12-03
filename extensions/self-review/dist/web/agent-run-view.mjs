@@ -67,7 +67,7 @@ function findingView(thread, estimatesLines, currentRevisionId, outstanding) {
     return {
         id: thread.threadId,
         title: lead.title.replace(/^#+\s*/, "") || "Finding description not recorded",
-        problem: lead.droppedLink ? body : lead.rest,
+        problem: lead.needsFullText ? body : lead.rest,
         category: finding.category === "bug" ? "Bug" : finding.category === "simplification" ? "Simplification" : finding.category === "suggestion" ? "Suggestion" : "Issue",
         severity: Object.hasOwn(FINDING_SEVERITIES, finding.severity) ? finding.severity : "unknown",
         criticality: finding.criticality ?? null,

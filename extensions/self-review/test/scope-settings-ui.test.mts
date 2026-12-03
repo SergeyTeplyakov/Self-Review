@@ -1860,6 +1860,13 @@ test("a completed run heads its summary with counts, severities, AI credits and 
     const dotted = withBody("See [e.g. retry policy](https://example.test/policy) before retrying. Rest.");
     assert.match(dotted, /<strong class="ar-issue-title">See e\.g\. retry policy before retrying\.<\/strong>/, "a sentence ends outside link labels only");
     assert.match(detailOf(dotted), /<h4>Problem<\/h4><div class="md"><p>See <a [^>]*href="https:\/\/example\.test\/policy"[^>]*>e\.g\. retry policy<\/a> before retrying\. Rest\.<\/p>/);
+    const bold = withBody("**Never retry. Retrying duplicates the write.** Use a timeout.");
+    assert.match(bold, /<strong class="ar-issue-title"><strong>Never retry\. Retrying duplicates the write\.<\/strong><\/strong>/,
+        "a sentence ends outside bold spans only, so the title keeps both delimiters");
+    assert.match(detailOf(bold), /<h4>Problem<\/h4><div class="md"><p>Use a timeout\.<\/p>/);
+    const fenced = withBody("```ts\nfetch(url);\n```\nThis never times out.");
+    assert.match(detailOf(fenced), /<h4>Problem<\/h4><div class="md"><pre><code>fetch\(url\);<\/code><\/pre><p>This never times out\.<\/p>/,
+        "a body that opens with a code fence keeps the fence in Problem, so the code and explanation render as written");
     withBody("Timeouts are never retried. A TimeoutError is not a TypeError.");
     assert.doesNotMatch(auditOf(expanded), /data-criticality=/, "a rated finding's criticality is on its row, not repeated in evidence");
     app.run('delete state.review.threads.find((t) => t.threadId === "required-fixed").agentReview.criticality');

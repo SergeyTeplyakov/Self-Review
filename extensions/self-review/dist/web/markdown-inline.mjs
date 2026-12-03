@@ -35,17 +35,22 @@ export function closingInlineDelimiter(text, from, kind) {
     }
     return -1;
 }
-/** Splits Markdown after its first sentence or line, never inside a code span, link or image. */
+/** Splits Markdown after its first sentence or line, never inside a code span, bold span, link or image. */
 export function markdownLead(text) {
+    const [firstLine] = text.split("\n", 1);
     // Bound repeated delimiter scans as the renderer does: an over-long first line splits as plain text.
-    if (text.split("\n", 1)[0].length > 4000) {
+    if (firstLine.length > 4000) {
         const [plain] = text.split(/\r?\n|(?<=[.!?])\s+/, 1);
-        return { title: plain, rest: text.slice(plain.length).trim(), droppedLink: false };
+        return { title: plain, rest: text.slice(plain.length).trim(), needsFullText: true };
     }
-    const tokens = /\\[!-\/:-@[-`{-~]|`+|!?\[|[.!?](?=\s)|\n/g;
+    // A fence's code and closing fence render only together with its opening line.
+    const fenced = /^\s*```/.test(firstLine);
+    const tokens = /\\[!-\/:-@[-`{-~]|`+|\*\*|!?\[|[.!?](?=\s)|\n/g;
     let title = "";
     let offset = 0;
     let droppedLink = false;
+    let boldEnd = -1;
+    const lead = (end) => ({ title: (title + text.slice(offset, end)).trimEnd(), rest: text.slice(end).trim(), needsFullText: droppedLink || fenced });
     for (let match = tokens.exec(text); match; match = tokens.exec(text)) {
         const [token] = match;
         if (token.startsWith("\\"))
@@ -54,6 +59,17 @@ export function markdownLead(text) {
             const close = closingCodeRun(text, tokens.lastIndex, token.length);
             if (close)
                 tokens.lastIndex = close.index + close[0].length;
+        }
+        else if (token === "**") {
+            if (match.index >= boldEnd) {
+                // Pair bold as the renderer does, so a sentence inside it stays with its delimiters.
+                const close = closingInlineDelimiter(text, tokens.lastIndex, "bold");
+                if (close > tokens.lastIndex)
+                    boldEnd = close + token.length;
+            }
+            else if (/[.!?]/.test(text.charAt(match.index - 1)) && /\s/.test(text.charAt(boldEnd))) {
+                return lead(boldEnd);
+            }
         }
         else if (token.endsWith("[")) {
             const close = closingInlineDelimiter(text, tokens.lastIndex, "label");
@@ -67,10 +83,12 @@ export function markdownLead(text) {
             }
             tokens.lastIndex = MD_RENDER_DESTINATION.lastIndex;
         }
-        else {
-            const end = token === "\n" ? match.index : tokens.lastIndex;
-            return { title: (title + text.slice(offset, end)).trimEnd(), rest: text.slice(end).trim(), droppedLink };
+        else if (token === "\n") {
+            return lead(match.index);
+        }
+        else if (match.index >= boldEnd) {
+            return lead(tokens.lastIndex);
         }
     }
-    return { title: title + text.slice(offset), rest: "", droppedLink };
+    return lead(text.length);
 }
