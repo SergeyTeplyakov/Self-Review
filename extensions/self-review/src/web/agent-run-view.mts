@@ -138,7 +138,8 @@ function findingView(thread: ReviewThread, estimatesLines: boolean, currentRevis
     const contributors = [...new Set(finding.contributions?.length ? finding.contributions.map((c) => c.model) : [finding.model])].filter(Boolean);
     return {
         id: thread.threadId,
-        title: lead.title.replace(/^#+\s*/, "") || "Finding description not recorded",
+        // Drop only a marker the renderer reads as a heading, since the title is the only copy of this text.
+        title: lead.title.replace(/^#{1,6}\s+/, "") || "Finding description not recorded",
         problem: lead.needsFullText ? body : lead.rest,
         category: finding.category === "bug" ? "Bug" : finding.category === "simplification" ? "Simplification" : finding.category === "suggestion" ? "Suggestion" : "Issue",
         severity: Object.hasOwn(FINDING_SEVERITIES, finding.severity) ? finding.severity : "unknown",

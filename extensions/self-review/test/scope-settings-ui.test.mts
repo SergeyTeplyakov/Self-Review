@@ -1867,6 +1867,10 @@ test("a completed run heads its summary with counts, severities, AI credits and 
     const fenced = withBody("```ts\nfetch(url);\n```\nThis never times out.");
     assert.match(detailOf(fenced), /<h4>Problem<\/h4><div class="md"><pre><code>fetch\(url\);<\/code><\/pre><p>This never times out\.<\/p>/,
         "a body that opens with a code fence keeps the fence in Problem, so the code and explanation render as written");
+    assert.match(withBody("#123 regressed when retrying. Restore the guard."), /<strong class="ar-issue-title">#123 regressed when retrying\.<\/strong>/,
+        "the title keeps a leading # that the renderer does not read as a heading");
+    assert.match(withBody("## Unbounded retry\nAdd a limit."), /<strong class="ar-issue-title">Unbounded retry<\/strong>/,
+        "the title drops a heading's marker");
     withBody("Timeouts are never retried. A TimeoutError is not a TypeError.");
     assert.doesNotMatch(auditOf(expanded), /data-criticality=/, "a rated finding's criticality is on its row, not repeated in evidence");
     app.run('delete state.review.threads.find((t) => t.threadId === "required-fixed").agentReview.criticality');
