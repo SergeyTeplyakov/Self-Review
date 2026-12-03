@@ -6,6 +6,7 @@ import type { AgentFinding, AgentReviewsView, ModelProposal } from "./agent-revi
 import { agentReviewsView, FINDING_SEVERITIES, findingApproval, findingResolution, isActiveAgentRun } from "./agent-reviews-view.mjs";
 import type { FindingApproval } from "./agent-reviews-view.mjs";
 import { CRITICALITY_LEVELS, lineSavings, discussesFindings } from "./contracts.mjs";
+import { markdownLead } from "./markdown-inline.mjs";
 
 export const FIX_POLICY_LABELS: Record<TriageMode, string> = {
     auto: "Apply all eligible findings",
@@ -30,8 +31,13 @@ export interface AgentRunState {
 
 export interface RunFinding {
     id: string;
+    /** The finding's first sentence or line as inline Markdown, with each link reduced to its label. */
     title: string;
-    body: string;
+    /**
+     * The rest of the finding body, which the detail shows below the row's title; empty when nothing follows.
+     * The whole body when the title dropped a link, so the link stays clickable.
+     */
+    problem: string;
     category: string;
     severity: string;
     criticality: Criticality | null;
@@ -121,8 +127,9 @@ function estimateView(estimate: LineEstimate | undefined): NonNullable<RunFindin
 
 function findingView(thread: ReviewThread, estimatesLines: boolean, currentRevisionId: string | null, outstanding: boolean): RunFinding {
     const finding = thread.agentReview!;
-    const body = thread.messages[0]?.body ?? "";
-    const first = body.trim().split(/\r?\n|(?<=[.!?])\s+/, 1)[0] || "Finding description not recorded";
+    const body = (thread.messages[0]?.body ?? "").trim();
+    // A finding row is a button, so its title cannot hold a clickable link.
+    const lead = markdownLead(body);
     const anchor = thread.anchor;
     const lines = anchor?.selectedLines?.length ? anchor.selectedLines : anchor?.hunkText?.split("\n") ?? [];
     const resolution = findingResolution(thread);
@@ -131,8 +138,9 @@ function findingView(thread: ReviewThread, estimatesLines: boolean, currentRevis
     const contributors = [...new Set(finding.contributions?.length ? finding.contributions.map((c) => c.model) : [finding.model])].filter(Boolean);
     return {
         id: thread.threadId,
-        title: first.replace(/^#+\s*/, "").replace(/`/g, ""),
-        body,
+        // Drop only a marker the renderer reads as a heading, since the title is the only copy of this text.
+        title: lead.title.replace(/^#{1,6}\s+/, "") || "Finding description not recorded",
+        problem: lead.needsFullText ? body : lead.rest,
         category: finding.category === "bug" ? "Bug" : finding.category === "simplification" ? "Simplification" : finding.category === "suggestion" ? "Suggestion" : "Issue",
         severity: Object.hasOwn(FINDING_SEVERITIES, finding.severity) ? finding.severity : "unknown",
         criticality: finding.criticality ?? null,
@@ -344,6 +352,10 @@ function runDetail(review: Review, all: AgentReviewsView, selectedRun: AgentRevi
     });
     const severityGroups = severityCounts.map(({ severity, label }) => ({ severity, label, entries: filtered.filter((f) => f.severity === severity) }))
         .filter((g) => g.entries.length);
+    const criticalityCounts = [...CRITICALITY_LEVELS, null].flatMap((level) => {
+        const count = findings.filter((f) => f.criticality === level).length;
+        return count ? [{ level, count }] : [];
+    });
     // Newer runs publish simplifications as findings; older runs kept them as separately voted Ponytail groups.
     const simplificationFindings = findings.filter((f) => f.estimate !== null);
     const opportunityCount = unified ? simplificationFindings.length : selectedRun.simplifications.filter((s) => s.threadId !== null).length;
@@ -358,18 +370,16 @@ function runDetail(review: Review, all: AgentReviewsView, selectedRun: AgentRevi
         .map((b) => ({ model: r.model, title: b.proposal, body: b.benefit, location: "", evidence: b.evidence ?? null })));
     return {
         run, complete, active, decided, stopping: run.state === "stopping", selectedRun, findings, filtered, selected,
-        severityGroups, severityCounts, coordination, proposalTotal, groupTotal,
+        severityGroups, severityCounts, criticalityCounts, coordination, proposalTotal, groupTotal,
         // The client accepts legacy runs recorded without a start time.
-        runs: all.runs.map(({ run: r, countLabel, codeChanged, findings: own }) => ({ id: r.runId,
-            label: [r.revisionId, statusOf(r, own, all.outstanding).label, codeChanged ? "code changed" : "", r.createdAt ? r.createdAt.slice(0, 16).replace("T", " ") : "", countLabel]
+        runs: all.runs.map(({ run: r, countLabel, findings: own }) => ({ id: r.runId,
+            label: [r.revisionId, statusOf(r, own, all.outstanding).label, r.createdAt ? r.createdAt.slice(0, 16).replace("T", " ") : "", countLabel]
                 .filter(Boolean).join(" · ") })),
         open, reported, reportWithChecks,
         decisions: decisionsOf(run, selectedRun.findings),
         status: statusOf(run, selectedRun.findings, all.outstanding),
-        revisionNote: selectedRun.codeChanged
-            ? `This review covers ${run.revisionId}; current code is ${review.currentRevisionId}. Existing approvals are preserved. Each finding is checked against relevant current code before editing; a full rerun is optional.`
-            : null,
-        currentRevisionId: review.currentRevisionId,
+        // Changed code alone needs no action (each finding is rechecked before it is applied), so it only offers a rerun.
+        rerunRevisionId: selectedRun.codeChanged ? review.currentRevisionId : null,
         nextStep: active ? null : nextStepOf(run, findings),
         resolved: findings.filter((f) => f.thread.status === "resolved").length,
         useful, rated, humanRated,

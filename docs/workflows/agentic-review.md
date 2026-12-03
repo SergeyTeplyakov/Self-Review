@@ -65,8 +65,8 @@ the current model or finding filter, in this order:
 These are derived labels, not new stored run states. Reviewer timing, cost, and
 Stop still belong to the review transport. A verified outcome removes a finding
 from outstanding work once pending requests are answered; a blocker does not.
-Changing code alone leaves this result intact and adds the separate
-**Code changed since review** note.
+Changing code alone leaves this result intact and needs no action; the toolbar
+only offers an optional **Rerun on rN** for the current revision.
 
 ## Default transport: review sub-sessions
 

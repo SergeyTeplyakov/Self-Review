@@ -1506,7 +1506,7 @@ test("failed and withdrawn history never looks pending, while an older live run 
     assert.match(top(), /Last review failed · r0/);
     assert.doesNotMatch(top(), /0 queued · 0 running/);
     assert.doesNotMatch(page(), /No review has run on/);
-    assert.match(page(), /<option value="direct" selected>r0 · Failed · code changed · 0\/0 discussions<\/option><option value="stopped">r0 · Stopped · code changed · 0\/0 discussions<\/option>/,
+    assert.match(page(), /<option value="direct" selected>r0 · Failed · 0\/0 discussions<\/option><option value="stopped">r0 · Stopped · 0\/0 discussions<\/option>/,
         "the newest run is shown first; older runs are picked from the list");
     assert.match(page(), /class="ar-run-state" data-state="failed">Failed<\/strong>/);
     app.run('agentRunState.runId = "stopped"');
@@ -1541,8 +1541,8 @@ test("a failed replacement keeps the last completed run's work in the picker and
     const option = () => page().match(/<option value="with-comments"[^>]*>([^<]*)<\/option>/)?.[1];
     const pill = () => page().match(/<span class="ar-pill"[^>]*>([^<]*)<\/span>/)?.[1];
     assert.doesNotMatch(page(), /No review has run on/);
-    assert.match(page(), /<option value="newer" selected>r23 · Failed · code changed · 0\/0 discussions<\/option>/, "the newest run is shown first without losing its actual result");
-    assert.equal(option(), "r23 · Needs attention · code changed · 2/3 discussions", "an older run with outstanding findings stands out in the picker");
+    assert.match(page(), /<option value="newer" selected>r23 · Failed · 0\/0 discussions<\/option>/, "the newest run is shown first without losing its actual result");
+    assert.equal(option(), "r23 · Needs attention · 2/3 discussions", "an older run with outstanding findings stands out in the picker");
     app.run('agentRunState.runId = "with-comments"');
     assert.equal(pill(), "2/3 discussions");
     assert.match(page(), /data-value="f1".*data-value="f2".*data-value="f3"[^>]*>.*?<span class="ar-disposition"[^>]*>Closed<\/span>/s, "closed findings follow open ones");
@@ -1551,12 +1551,12 @@ test("a failed replacement keeps the last completed run's work in the picker and
     app.run('agentRunState.filter = "all"');
     threads[0]!.status = "resolved";
     assert.equal(pill(), "1/3 discussions");
-    assert.equal(option(), "r23 · Needs attention · code changed · 1/3 discussions");
+    assert.equal(option(), "r23 · Needs attention · 1/3 discussions");
     threads[1]!.status = "closed";
     assert.equal(pill(), "0/3 discussions");
-    assert.equal(option(), "r23 · Completed · code changed · 0/3 discussions", "closing findings retains both the total and the code-change note");
+    assert.equal(option(), "r23 · Completed · 0/3 discussions", "closing findings retains the total");
     threads[0]!.status = "active";
-    assert.equal(option(), "r23 · Needs attention · code changed · 1/3 discussions", "a reopened finding marks its run again");
+    assert.equal(option(), "r23 · Needs attention · 1/3 discussions", "a reopened finding marks its run again");
     (threads[0]!.messages as unknown[]).push({ author: "agent", outcome: "changed", body: "Added the timeout.", verification: "Timeout regression passed." });
     const disposition = () => page().match(/data-value="f1".*?<span class="ar-disposition"[^>]*>([^<]*)<\/span>/s)?.[1];
     assert.equal(disposition(), "Fixed", "legacy open thread status does not add another completion step to a reported fix");
@@ -1800,9 +1800,11 @@ test("a completed run heads its summary with counts, severities, AI credits and 
     const html = app.run("agentCommentsView()");
     const findingsHtml = app.run("state.review.threads.map(threadHtml).join('')");
     const head = required(html.match(/<section class="ar-dense-head"[^>]*>(.*?)<\/section>/s)?.[1]);
-    assert.match(head, /Needs attention.*1\/3 discussions.*Bugs: 2 · Simplifications: 1.*2 Required.*Total AI credits: 0\.875.*Duration: 2m 6s/s, "AI credits come before the duration, which goes last");
-    assert.doesNotMatch(head, /criticality/i, "the summary uses only merge priority");
-    assert.doesNotMatch(html, /data-criticality=/, "collapsed finding rows do not repeat the second priority scale");
+    assert.match(head, /Needs attention.*1\/3 discussions.*2 Required.*Total AI credits: 0\.875.*Duration: 2m 6s/s, "AI credits come before the duration, which goes last");
+    assert.doesNotMatch(head, /Bugs: |Simplifications: /, "the summary does not break findings down by category");
+    assert.match(head, /class="ar-critcounts"[^>]*>Criticality: <span data-criticality="high">3 High<\/span><\/span>/, "the summary breaks findings down by criticality");
+    assert.equal(html.match(/<button type="button" class="ar-issue[^>]*>.*?<\/button>/gs)?.filter((row) => /data-criticality="high"[^>]*>Criticality: High</.test(row)).length, 3,
+        "each finding row shows its criticality");
     assert.doesNotMatch(html, /Quality:|Revision:/, "the Useful column and the run picker replace the quality and revision labels");
     const table = required(html.match(/<section class="ar-dense-models"[\s\S]*?<\/table>/)?.[0]);
     const headings = [...required(table.match(/<thead>(.*?)<\/thead>/s)?.[1]).matchAll(/<th[^>]*>(.*?)<\/th>/g)].map(match => match[1]);
@@ -1815,13 +1817,66 @@ test("a completed run heads its summary with counts, severities, AI credits and 
     assert.match(html, /<summary>Review setup · Bugs \+ simplifications<\/summary>/);
     assert.match(findingsHtml, /data-action="rate-finding" data-thread="required-fixed" data-usefulness="useful" aria-pressed="true"/);
     assert.match(findingsHtml, /data-action="rate-finding" data-thread="required-open" data-usefulness="not-useful" aria-pressed="true"/);
+    const auditOf = (html: string) => {
+        const start = html.indexOf('<details class="ar-audit"');
+        assert.ok(start > 0);
+        return html.slice(start, html.indexOf("</details>", start));
+    };
+    const detailOf = (html: string) => {
+        const detail = html.slice(html.indexOf('<section class="ar-detail"'));
+        return detail.slice(0, detail.indexOf('<div class="composer"'));
+    };
     app.run('agentRunState.selected = "required-fixed"');
+    assert.match(detailOf(app.run<string>("agentCommentsView()")), /^<section class="ar-detail"[^>]*><section class="ar-code">/,
+        "a one-sentence finding is fully shown by its row title, so the detail has no Problem section");
+    app.run('state.review.threads.find((t) => t.threadId === "required-fixed").messages[0].body = "Timeouts are never retried. A TimeoutError is not a TypeError."');
     const expanded = app.run<string>("agentCommentsView()");
-    const audit = expanded.indexOf('<details class="ar-audit"');
-    assert.ok(audit > 0);
-    assert.doesNotMatch(expanded.slice(0, audit), /data-criticality=/, "criticality is not repeated in the detail header");
-    assert.match(expanded.slice(audit), /<summary>Evidence & attribution<\/summary>.*data-criticality="high"[^>]*>Criticality: High/s,
-        "the stored consequence rating remains in expanded evidence");
+    assert.match(expanded, /<strong class="ar-issue-title">Timeouts are never retried\.<\/strong>/);
+    const detail = detailOf(expanded);
+    assert.match(detail, /^<section class="ar-detail"[^>]*><section><h4>Problem<\/h4><div class="md"><p>A TimeoutError is not a TypeError\.<\/p>/,
+        "the detail starts with the rest of the problem; the row above shows the tags, status, title and location");
+    assert.doesNotMatch(detail, /class="ar-tags"|class="ar-disposition"|<h3|<select|>Close<|Timeouts are never retried/,
+        "the detail repeats no row information and offers no second status or Close button");
+    const withBody = (body: string) => {
+        app.run(`state.review.threads.find((t) => t.threadId === "required-fixed").messages[0].body = ${JSON.stringify(body)}`);
+        return app.run<string>("agentCommentsView()");
+    };
+    assert.match(withBody("`AbortSignal.timeout` rejects with a `TimeoutError`, not a ` TypeError. Retry it."),
+        /<strong class="ar-issue-title"><code>AbortSignal\.timeout<\/code> rejects with a <code>TimeoutError<\/code>, not a ` TypeError\.<\/strong>/,
+        "the title, the only copy of the first sentence, keeps its code spans and an unmatched backtick");
+    const linked = withBody("Clamp past dates per [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110). Fall back to backoff.");
+    assert.match(linked, /<strong class="ar-issue-title">Clamp past dates per RFC 9110\.<\/strong>/, "a row button shows a link's label, not its Markdown");
+    assert.match(detailOf(linked), /<h4>Problem<\/h4><div class="md"><p>Clamp past dates per <a [^>]*href="https:\/\/www\.rfc-editor\.org\/rfc\/rfc9110"[^>]*>RFC 9110<\/a>\. Fall back to backoff\.<\/p>/,
+        "when the title drops a link, Problem keeps the whole body so the link stays clickable");
+    const bracketed = withBody("Calls `handlers[key](input)` without a guard. Check membership first.");
+    assert.match(bracketed, /<strong class="ar-issue-title">Calls <code>handlers\[key\]\(input\)<\/code> without a guard\.<\/strong>/,
+        "a code span that looks like a link stays code");
+    assert.match(detailOf(bracketed), /<h4>Problem<\/h4><div class="md"><p>Check membership first\.<\/p>/);
+    assert.match(withBody("Use `a. b` here. Then more."), /<strong class="ar-issue-title">Use <code>a\. b<\/code> here\.<\/strong>/,
+        "a sentence ends outside code spans only");
+    const nested = withBody("Bounds-check [array[i]](https://example.test/arrays) before reading. Otherwise it throws.");
+    assert.match(nested, /<strong class="ar-issue-title">Bounds-check array\[i\] before reading\.<\/strong>/, "a label may hold brackets");
+    assert.match(detailOf(nested), /<h4>Problem<\/h4><div class="md"><p>Bounds-check <a [^>]*href="https:\/\/example\.test\/arrays"[^>]*>array\[i\]<\/a> before reading\. Otherwise it throws\.<\/p>/);
+    const dotted = withBody("See [e.g. retry policy](https://example.test/policy) before retrying. Rest.");
+    assert.match(dotted, /<strong class="ar-issue-title">See e\.g\. retry policy before retrying\.<\/strong>/, "a sentence ends outside link labels only");
+    assert.match(detailOf(dotted), /<h4>Problem<\/h4><div class="md"><p>See <a [^>]*href="https:\/\/example\.test\/policy"[^>]*>e\.g\. retry policy<\/a> before retrying\. Rest\.<\/p>/);
+    const bold = withBody("**Never retry. Retrying duplicates the write.** Use a timeout.");
+    assert.match(bold, /<strong class="ar-issue-title"><strong>Never retry\. Retrying duplicates the write\.<\/strong><\/strong>/,
+        "a sentence ends outside bold spans only, so the title keeps both delimiters");
+    assert.match(detailOf(bold), /<h4>Problem<\/h4><div class="md"><p>Use a timeout\.<\/p>/);
+    const fenced = withBody("```ts\nfetch(url);\n```\nThis never times out.");
+    assert.match(detailOf(fenced), /<h4>Problem<\/h4><div class="md"><pre><code>fetch\(url\);<\/code><\/pre><p>This never times out\.<\/p>/,
+        "a body that opens with a code fence keeps the fence in Problem, so the code and explanation render as written");
+    assert.match(withBody("#123 regressed when retrying. Restore the guard."), /<strong class="ar-issue-title">#123 regressed when retrying\.<\/strong>/,
+        "the title keeps a leading # that the renderer does not read as a heading");
+    assert.match(withBody("## Unbounded retry\nAdd a limit."), /<strong class="ar-issue-title">Unbounded retry<\/strong>/,
+        "the title drops a heading's marker");
+    withBody("Timeouts are never retried. A TimeoutError is not a TypeError.");
+    assert.doesNotMatch(auditOf(expanded), /data-criticality=/, "a rated finding's criticality is on its row, not repeated in evidence");
+    app.run('delete state.review.threads.find((t) => t.threadId === "required-fixed").agentReview.criticality');
+    const unrated = app.run<string>("agentCommentsView()");
+    assert.match(unrated, /Criticality: <span data-criticality="high">2 High<\/span> · <span data-criticality="unrated">1 not rated<\/span>/);
+    assert.match(auditOf(unrated), /data-criticality="unrated"[^>]*>Criticality: Not rated/, "an unrated finding explains the missing rating in evidence");
 });
 
 test("the review log summarizes decisions, explains dropped issues with every vote, and folds the review setup", async () => {
@@ -2329,10 +2384,10 @@ test("a finished review retains its report after edits and shows remaining fix w
     assert.doesNotMatch(html, /No review has run on|Status: Outdated|data-state="outdated"/);
     assert.match(html, /class="ar-run-picker">Review <select/);
     assert.match(html, /class="ar-run-state" data-state="needs-attention">Needs attention<\/strong>/);
-    assert.match(html, /Code changed since review/);
-    assert.match(html, /This review covers r1; current code is r2\. Existing approvals are preserved\./);
+    assert.doesNotMatch(html, /Code changed since review|This review covers r1/, "changed code alone is not presented as something to act on");
+    assert.doesNotMatch(html, /code changed ·/, "the picker does not repeat it either");
     assert.doesNotMatch(html, /Findings cannot be applied to changed code/);
-    assert.match(html, /data-action="agent-review"[^>]*>Rerun<\/button>/);
+    assert.match(html, /class="ar-rerun" data-action="agent-review"[^>]*>Rerun on r2<\/button>/);
     assert.match(html, /data-action="agent-apply-findings"[^>]*>Recheck &amp; apply 2 findings<\/button>/);
     assert.equal((html.match(/data-outdated/g) ?? []).length, 2, "each finding needing rechecking is tagged on its row");
     assert.match(html, /Recheck · r1/);

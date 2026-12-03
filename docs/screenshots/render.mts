@@ -7,6 +7,8 @@
 //   npm install
 //   node render.mjs           render every shot into docs/images
 //   node render.mjs --only=comment,batch  write only the selected shots
+//   node render.mjs --scenario=agent-reviews  check just that screen without writing screenshots
+//   node render.mjs --scenario=agent-reviews --capture  also update its screenshots
 //   node render.mjs --keep    also keep the demo review running and print its URL
 //
 // Uses an installed Edge or Chrome when available (set MR_BROWSER_CHANNEL to pick one).
@@ -17,7 +19,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { crc32, deflateSync } from "node:zlib";
-import { chromium, type Browser, type Page } from "playwright-core";
+import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
 import assert from "node:assert/strict";
 import type { ReviewService as ReviewServiceContract } from "../../extensions/self-review/src/lib/review-service.mjs";
 import type { ReviewRevision } from "../../extensions/self-review/types/review.js";
@@ -35,6 +37,18 @@ const KEEP = process.argv.includes("--keep");
 const CHECK_REFRESH = process.argv.includes("--check-refresh-layout");
 const CHECK_SEED = process.argv.includes("--check-seed");
 const only = process.argv.find((arg) => arg.startsWith("--only="))?.slice("--only=".length).split(",");
+const scenarioArg = process.argv.find((arg) => arg.startsWith("--scenario="));
+const scenario = scenarioArg?.slice("--scenario=".length);
+const captureScenario = process.argv.includes("--capture");
+// `npm run scenario` passes --require-scenario so a missing name fails instead of running the full screenshot writer.
+if (process.argv.includes("--require-scenario") && scenarioArg === undefined) {
+    throw new Error("Pass --scenario=<name>, for example --scenario=agent-reviews.");
+}
+if (scenarioArg !== undefined && scenario !== "agent-reviews") throw new Error(`Unknown screenshot scenario: "${scenario}"`);
+if (scenario && only) throw new Error("--scenario cannot be combined with --only.");
+if (captureScenario && !scenario) throw new Error("--capture requires --scenario.");
+if (scenario && (CHECK_REFRESH || CHECK_SEED)) throw new Error("--scenario cannot be combined with seed or refresh checks.");
+if (scenario && KEEP) throw new Error("--keep applies to the seeded demo; use --capture to inspect a named scenario.");
 const WIDTH = 1320;
 const THEMES: Array<"light" | "dark"> = ["light", "dark"];
 
@@ -557,7 +571,7 @@ async function seed(tmp: string) {
         throw new Error("Expected the jitter thread to be outdated after revision 2.");
     }
 
-    return { reviewId, service, delivery, store, threads: { clamp: clamp.threadId, idempotent: idempotent.threadId } };
+    return { repo, reviewId, service, delivery, store, threads: { clamp: clamp.threadId, idempotent: idempotent.threadId } };
 }
 
 // ---------- Image diff review ----------
@@ -939,6 +953,11 @@ function demoCompletedRun(review: { currentRevisionId: string; revisions: Review
     return { run, threads: [timeout, pastDate, lenient, pureDelay, merge, bound] };
 }
 
+// README screenshots are captured at 2x so they stay sharp on high-density displays.
+function newScreenshotContext(browser: Browser, theme: "light" | "dark"): Promise<BrowserContext> {
+    return browser.newContext({ viewport: { width: WIDTH, height: 900 }, deviceScaleFactor: 2, colorScheme: theme });
+}
+
 async function capture(
     browser: Browser,
     url: string,
@@ -947,7 +966,7 @@ async function capture(
     notifyReviewChanged: () => void,
 ) {
     await resetLearning();
-    const context = await browser.newContext({ viewport: { width: WIDTH, height: 900 }, deviceScaleFactor: 2, colorScheme: theme });
+    const context = await newScreenshotContext(browser, theme);
     const page = await context.newPage();
     await page.goto(url);
     await page.locator("#side .nav-item").first().waitFor();
@@ -1135,77 +1154,9 @@ async function capture(
         await activity.close();
     }
 
-    // The Agent reviews page for a completed run, with one finding expanded to its problem, code and reported fix.
+    // The Agent reviews model comparison and completed-run details.
     if (!only || only.includes("agent-reviews")) {
-        const runs = await context.newPage();
-        await runs.route("**/api/state", async (route) => {
-            const response = await route.fetch();
-            const json = await response.json() as { review: Parameters<typeof demoCompletedRun>[0] & { agentReviews?: unknown[]; threads: unknown[] } };
-            const currentRevision = json.review.revisions.find((revision) => revision.revisionId === json.review.currentRevisionId);
-            if (!currentRevision) throw new Error("Cannot find the current revision for the changed-code Agent reviews screenshot.");
-            const previousRevision = json.review.revisions.find((revision) => revision.revisionId !== json.review.currentRevisionId)
-                ?? { ...currentRevision, revisionId: "r0" };
-            if (!json.review.revisions.some((revision) => revision.revisionId === previousRevision.revisionId)) json.review.revisions.push(previousRevision);
-            const demo = demoCompletedRun(json.review, previousRevision.revisionId);
-            json.review.agentReviews = [demo.run];
-            json.review.threads = [...json.review.threads, ...demo.threads];
-            await route.fulfill({ response, json });
-        });
-        await runs.setViewportSize({ width: WIDTH, height: 900 });
-        await runs.goto(url);
-        await runs.locator("#side .nav-item").first().waitFor();
-        await nav(runs, "agent-comments");
-        await runs.locator('.ar-run[data-run="demo-complete"] .ar-dense-models').filter({ hasText: "14 proposals → 9 distinct → 6 kept" }).waitFor();
-        assert.equal(await runs.locator('.ar-run-state[data-state="fixing"]').innerText(), "Fixes in progress");
-        assert.equal(await runs.locator(".ar-dense-head [data-criticality], .ar-issue [data-criticality]").count(), 0);
-        assert.match(await runs.locator(".ar-run-changed").innerText(), /Code changed since review/);
-        assert.equal(await runs.locator('.ar-run-state[data-state="outdated"]').count(), 0);
-        assert.match(await runs.locator(".ar-dense-head").innerText(), /Simplification: Estimated [\d.]+% fewer added lines/);
-        await runs.locator('.ar-issue[data-value="demo-finding-timeout"]').click();
-        await runs.locator('.ar-detail[data-thread-id="demo-finding-timeout"] .ar-disposition').filter({ hasText: "Fixed" }).waitFor();
-        const audit = runs.locator('.ar-detail[data-thread-id="demo-finding-timeout"] .ar-audit');
-        assert.equal(await audit.locator('[data-criticality="high"]').isVisible(), false);
-        await audit.locator(":scope > summary").click();
-        assert.equal(await audit.locator('[data-criticality="high"]').isVisible(), true);
-        await audit.locator(":scope > summary").click();
-        await runs.mouse.move(0, 0);
-        await fitHeight(runs, 2600);
-        await runs.evaluate(() => document.querySelector("#main")?.scrollTo(0, 0));
-        await runs.waitForTimeout(150);
-        await shot("agent-reviews", undefined, runs);
-        const table = runs.locator(".ar-dense-models table");
-        assert.deepEqual(await table.locator("thead th").allTextContents(), ["Model", "Useful", "Simplifications", "Time", "AI credits"]);
-        for (const width of [WIDTH, 900, 600, 390]) {
-            await runs.setViewportSize({ width, height: 900 });
-            for (const heading of await table.locator("thead th").all()) {
-                assert.ok(await heading.isVisible(), `width ${width}: every model-comparison column stays visible`);
-            }
-            const rows = await table.locator("tr").evaluateAll(elements => elements.map(row => {
-                const cells = [...row.querySelectorAll("th, td")];
-                return {
-                    columns: cells.reduce((sum, cell) => sum + Number(cell.getAttribute("colspan") ?? 1), 0),
-                    metrics: cells.slice(-2).map(cell => cell.getBoundingClientRect().left),
-                };
-            }));
-            const header = rows[0];
-            assert.ok(header);
-            for (const row of rows) {
-                assert.equal(row.columns, 5, `width ${width}: reviewer, coordination and Total rows span five columns`);
-                row.metrics.forEach((left, index) => {
-                    assert.ok(Math.abs(left - header.metrics[index]!) < 1, `width ${width}: time and credits align with their headings`);
-                });
-            }
-            const layout = await runs.evaluate(() => ({
-                width: window.innerWidth,
-                scrollWidth: document.documentElement.scrollWidth,
-                overflow: [...document.querySelectorAll("#top button, #top .pill, .ar-run-toolbar > *, .ar-dense-head, .ar-table-scroll, .ar-detail")]
-                    .map(element => ({ element: element.className, right: element.getBoundingClientRect().right }))
-                    .filter(element => element.right > window.innerWidth),
-            }));
-            assert.ok(layout.scrollWidth <= layout.width,
-                `width ${width}: Agent reviews stays within the page: ${JSON.stringify(layout)}`);
-        }
-        await runs.unrouteAll({ behavior: "wait" });
+        const runs = await checkAgentReviewsScenario(context, url, theme, !only || only.includes("agent-reviews"));
         await runs.close();
     }
 
@@ -1259,8 +1210,128 @@ async function capture(
     await context.close();
 }
 
+async function checkAgentReviewsScenario(context: BrowserContext, url: string, theme: "light" | "dark", saveScreenshot: boolean): Promise<Page> {
+    const runs = await context.newPage();
+    runs.on("pageerror", (error) => console.error(`Agent reviews browser error: ${error.message}`));
+    runs.on("console", (message) => {
+        if (message.type() === "error") console.error(`Agent reviews browser console: ${message.text()}`);
+    });
+    runs.on("response", (response) => {
+        if (response.status() >= 400) console.error(`Agent reviews browser HTTP ${response.status()}: ${response.url()}`);
+    });
+    await runs.route("**/api/state", async (route) => {
+        const response = await route.fetch();
+        const json = await response.json() as { review: Parameters<typeof demoCompletedRun>[0] & { agentReviews?: unknown[]; threads: unknown[] } };
+        const currentRevision = json.review.revisions.find((revision) => revision.revisionId === json.review.currentRevisionId);
+        if (!currentRevision) throw new Error("Cannot find the current revision for the changed-code Agent reviews screenshot.");
+        const previousRevision = json.review.revisions.find((revision) => revision.revisionId !== json.review.currentRevisionId)
+            ?? { ...currentRevision, revisionId: "r0" };
+        if (!json.review.revisions.some((revision) => revision.revisionId === previousRevision.revisionId)) json.review.revisions.push(previousRevision);
+        const demo = demoCompletedRun(json.review, previousRevision.revisionId);
+        json.review.agentReviews = [demo.run];
+        json.review.threads = [...json.review.threads, ...demo.threads];
+        await route.fulfill({ response, json });
+    });
+    await runs.setViewportSize({ width: WIDTH, height: 900 });
+    await runs.clock.install();
+    await runs.goto(url);
+    await runs.locator("#side .nav-item").first().waitFor();
+    await nav(runs, "agent-comments");
+    await runs.locator('.ar-run[data-run="demo-complete"] .ar-dense-models').filter({ hasText: "14 proposals → 9 distinct → 6 kept" }).waitFor();
+    assert.equal(await runs.locator('.ar-run-state[data-state="fixing"]').innerText(), "Fixes in progress");
+    assert.equal(await runs.locator(".ar-critcounts").innerText(), "Criticality: 1 High · 1 Medium · 4 Low");
+    assert.equal(await runs.locator('.ar-issue[data-value="demo-finding-timeout"] .ar-tag[data-criticality="high"]').innerText(), "Criticality: High");
+    assert.match(await runs.locator(".ar-run-toolbar .ar-rerun").innerText(), /^Rerun on r\d+$/);
+    assert.equal(await runs.locator('.ar-run-state[data-state="outdated"]').count(), 0);
+    assert.match(await runs.locator(".ar-dense-head").innerText(), /Simplification: Estimated [\d.]+% fewer added lines/);
+    const rowSelector = (value: string) => `.ar-issue[data-value="${value}"]`;
+    const timeoutRow = runs.locator(rowSelector("demo-finding-timeout"));
+    // Look up and measure the row in one page task: a state push can re-render the list between Playwright's lookup and its use.
+    const rowTop = (value: string, reveal: boolean) => runs.evaluate(({ selector, reveal }) => {
+        const row = document.querySelector(selector);
+        const box = row?.getBoundingClientRect();
+        if (row && box && reveal && (box.top < 0 || box.bottom > innerHeight)) row.scrollIntoView({ block: "center" });
+        return { top: row?.getBoundingClientRect().top ?? null, focused: !!row && row === document.activeElement };
+    }, { selector: rowSelector(value), reveal });
+    const clickInPlace = async (value: string, what: string) => {
+        const { top: before } = await rowTop(value, true);
+        await runs.locator(rowSelector(value)).click();
+        const { top: after, focused } = await rowTop(value, false);
+        assert.ok(before !== null && after !== null && Math.abs(after - before) < 1, `${what} keeps the clicked row in place: ${before} -> ${after}`);
+        assert.ok(focused, `${what} keeps focus on the clicked row, which stays visible`);
+    };
+    await clickInPlace("demo-finding-timeout", "expanding a finding");
+    await clickInPlace("demo-finding-lenient", "expanding a finding below an expanded one");
+    await clickInPlace("demo-finding-lenient", "collapsing a finding");
+    await clickInPlace("demo-finding-timeout", "expanding a finding again");
+    assert.equal(await timeoutRow.locator(".ar-disposition").innerText(), "Fixed");
+    const detail = runs.locator('.ar-detail[data-thread-id="demo-finding-timeout"]');
+    await detail.locator(".ar-fix").waitFor();
+    const audit = detail.locator(".ar-audit");
+    await audit.locator(":scope > summary").click();
+    assert.equal(await audit.locator("[data-criticality]").count(), 0, "a rated finding's criticality stays on its row, not repeated in evidence");
+    await audit.locator(":scope > summary").click();
+    await runs.mouse.move(0, 0);
+    await fitHeight(runs, 2600);
+    await runs.evaluate(() => document.querySelector("#main")?.scrollTo(0, 0));
+    await runs.waitForTimeout(150);
+    if (saveScreenshot) {
+        const target = path.join(OUT, `agent-reviews-${theme}.png`);
+        await runs.screenshot({ path: target });
+        console.log(`  ${path.relative(process.cwd(), target)}`);
+    }
+    // The 30-second background render replaces the list; keyboard focus stays on the expanded finding.
+    await timeoutRow.focus();
+    await runs.clock.fastForward(30_000);
+    assert.ok((await rowTop("demo-finding-timeout", false)).focused, "a background render keeps focus on the focused finding row");
+    const table = runs.locator(".ar-dense-models table");
+    assert.deepEqual(await table.locator("thead th").allTextContents(), ["Model", "Useful", "Simplifications", "Time", "AI credits"]);
+    for (const width of [WIDTH, 900, 600, 390]) {
+        await runs.setViewportSize({ width, height: 900 });
+        for (const heading of await table.locator("thead th").all()) {
+            assert.ok(await heading.isVisible(), `width ${width}: every model-comparison column stays visible`);
+        }
+        const rows = await table.locator("tr").evaluateAll(elements => elements.map(row => {
+            const cells = [...row.querySelectorAll("th, td")];
+            return {
+                columns: cells.reduce((sum, cell) => sum + Number(cell.getAttribute("colspan") ?? 1), 0),
+                metrics: cells.slice(-2).map(cell => cell.getBoundingClientRect().left),
+            };
+        }));
+        const header = rows[0];
+        assert.ok(header);
+        for (const row of rows) {
+            assert.equal(row.columns, 5, `width ${width}: reviewer, coordination and Total rows span five columns`);
+            row.metrics.forEach((left, index) => {
+                assert.ok(Math.abs(left - header.metrics[index]!) < 1, `width ${width}: time and credits align with their headings`);
+            });
+        }
+        const layout = await runs.evaluate(() => ({
+            width: window.innerWidth,
+            scrollWidth: document.documentElement.scrollWidth,
+            overflow: [...document.querySelectorAll("#top button, #top .pill, .ar-run-toolbar > *, .ar-dense-head, .ar-table-scroll, .ar-detail")]
+                .map(element => ({ element: element.className, right: element.getBoundingClientRect().right }))
+                .filter(element => element.right > window.innerWidth),
+        }));
+        assert.ok(layout.scrollWidth <= layout.width,
+            `width ${width}: Agent reviews stays within the page: ${JSON.stringify(layout)}`);
+    }
+    const modelFilter = table.locator('tr[data-model="mai-code-2"] .ar-model-btn');
+    const contributedFinding = runs.locator('.ar-issue[data-value="demo-finding-timeout"]');
+    const otherModelFinding = runs.locator('.ar-issue[data-value="demo-finding-past-date"]');
+    await modelFilter.click();
+    assert.equal(await modelFilter.getAttribute("aria-pressed"), "true");
+    assert.equal(await contributedFinding.isVisible(), true, "the model filter keeps findings the model proposed");
+    assert.equal(await otherModelFinding.count(), 0, "the model filter hides findings only other models proposed");
+    await modelFilter.click();
+    assert.equal(await modelFilter.getAttribute("aria-pressed"), "false");
+    assert.equal(await otherModelFinding.isVisible(), true, "clearing the model filter restores every finding");
+    await runs.unrouteAll({ behavior: "wait" });
+    return runs;
+}
+
 async function captureImages(browser: Browser, url: string, theme: "light" | "dark") {
-    const context = await browser.newContext({ viewport: { width: WIDTH, height: 900 }, deviceScaleFactor: 2, colorScheme: theme });
+    const context = await newScreenshotContext(browser, theme);
     const page = await context.newPage();
     await page.goto(url);
     await page.locator("#side .nav-item").first().waitFor();
@@ -1401,11 +1472,23 @@ try {
             // The demo repository has no GitHub remote; without this the header would depend on the local gh setup.
             findPullRequest: async () => null,
         });
-        await mkdir(OUT, { recursive: true });
+        if (!scenario || captureScenario) await mkdir(OUT, { recursive: true });
         browser = await launchBrowser();
         if (CHECK_REFRESH) {
             await checkRefreshLayout(browser, server.url);
             console.log("Refresh layout stable during progress, error, and retry.");
+        } else if (scenario === "agent-reviews") {
+            // The full renderer reaches Agent reviews after choosing manual saving; start the scenario in that state.
+            await settings.update(seeded.repo, { autoSaveLearnedRules: false });
+            for (const theme of THEMES) {
+                console.log(`${theme}:`);
+                const context = await newScreenshotContext(browser, theme);
+                try {
+                    await checkAgentReviewsScenario(context, server.url, theme, captureScenario);
+                } finally {
+                    await context.close();
+                }
+            }
         } else {
             for (const theme of THEMES) {
                 console.log(`${theme}:`);

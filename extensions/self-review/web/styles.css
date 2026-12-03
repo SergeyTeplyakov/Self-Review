@@ -238,7 +238,7 @@ button.agent-activity-close:hover { background: var(--mr-subtle); color: var(--m
 .ar-run-picker { display: flex; align-items: center; gap: 8px; color: var(--mr-muted); font-size: 12px; min-width: 0; max-width: 100%; }
 .ar-run-picker select { max-width: min(100%, 440px); min-width: 0; background: var(--mr-bg); color: var(--mr-fg); border: 1px solid var(--mr-border); border-radius: 6px; padding: 6px; }
 .ar-run-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
-.ar-run-changed { display: flex; flex: 1 1 480px; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px 12px; color: var(--mr-muted); font-size: 12px; }
+.ar-rerun { margin-left: auto; }
 .ar-run-state { font-weight: 600; color: var(--mr-fg); }
 .ar-run-state[data-state="completed"] { color: var(--mr-green); }
 .ar-run-state[data-state="fixing"], .ar-run-state[data-state="fixes-queued"], .ar-run-state[data-state="triaging"] { color: var(--mr-accent); }
@@ -259,18 +259,16 @@ button.agent-activity-close:hover { background: var(--mr-subtle); color: var(--m
 .ar-issue:hover { background: var(--ar-surface); }
 .ar-issue.is-selected { box-shadow: inset 3px 0 var(--mr-accent); background: var(--mr-accent-muted); }
 .ar-detail { padding: 20px; border: 1px solid var(--mr-border); border-radius: 6px; margin: 10px 0 20px; min-width: 0; overflow-wrap: anywhere; }
-.ar-detail h3 { font-size: 18px; line-height: 1.4; margin: 14px 0 8px; }
-.ar-detail-top { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 11px; color: var(--mr-muted); }
-.ar-close { margin-inline-start: auto; font-size: 11px; }
 .ar-detail > section { margin-top: 22px; }
+.ar-detail > section:first-child { margin-top: 0; }
 .ar-detail .md { font-size: 13px; }
 .ar-code { border: 1px solid var(--mr-border); border-radius: 6px; overflow: hidden; }
 .ar-code h4 { margin: 0; padding: 10px 12px; display: flex; justify-content: space-between; gap: 10px; font-size: 11px; background: var(--ar-surface); }
 .ar-code h4 span { color: var(--mr-muted); }
+.ar-code h4 .link { font-size: inherit; }
 .ar-code pre { margin: 0; padding: 12px; overflow-x: auto; font: 11px/1.6 var(--mr-mono); max-height: 340px; background: var(--mr-bg); }
 .ar-code > p { padding: 8px 12px; }
 .ar-fix { border-inline-start: 3px solid var(--mr-green); padding-inline-start: 14px; }
-.ar-detail-top select { font-size: 11px; }
 .ar-discussion { margin-top: 16px; }
 .ar-audit { margin-top: 16px; color: var(--mr-muted); border-top: 1px solid var(--mr-border); padding-top: 12px; }
 .ar-audit[open] { color: var(--mr-fg); }
@@ -288,6 +286,8 @@ button.agent-activity-close:hover { background: var(--mr-subtle); color: var(--m
 .ar-sevcount[data-severity="critical"], .ar-sev-group[data-severity="critical"] > h3 { border-color: var(--mr-red); }
 .ar-sevcount[data-severity="required"], .ar-sev-group[data-severity="required"] > h3 { border-color: var(--mr-yellow); }
 .ar-sevcount[data-severity="optional"], .ar-sev-group[data-severity="optional"] > h3 { border-color: var(--mr-accent); }
+.ar-critcounts [data-criticality="critical"], .ar-critcounts [data-criticality="high"] { color: var(--mr-red); font-weight: 600; }
+.ar-critcounts [data-criticality="medium"] { color: var(--mr-yellow); }
 .ar-dense-models .ar-table-scroll { border: 1px solid var(--mr-border); border-radius: 6px; }
 .ar-dense-models table { border-collapse: collapse; width: 100%; font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .ar-dense-models th, .ar-dense-models td { padding: 6px 10px; text-align: right; border-bottom: 1px solid var(--mr-border); vertical-align: middle; }
@@ -722,7 +722,7 @@ tr.inline > td { padding: 6px 10px 8px 90px; background: var(--mr-bg); border-to
 .md p { margin: 0 0 6px; }
 .md p:last-child { margin-bottom: 0; }
 .md a, .verification a, .lessons a { color: var(--mr-accent); text-decoration: underline; }
-.md code { font-family: var(--mr-mono); font-size: 0.92em; background: var(--mr-subtle); padding: 0 3px; border-radius: 3px; }
+.md code, .ar-issue-title code, .ar-simplify-list code { font-family: var(--mr-mono); font-size: 0.92em; background: var(--mr-subtle); padding: 0 3px; border-radius: 3px; }
 pre {
     font-family: var(--mr-mono);
     font-size: 12px;

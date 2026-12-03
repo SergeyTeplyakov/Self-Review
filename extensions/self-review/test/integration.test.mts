@@ -483,7 +483,7 @@ test("HTTP server enforces token/host/origin and delivers posted comments", asyn
         assert.equal(page.status, 200);
         assert.match(page.text, /app\.js/);
         assert.equal((await request(port, { pathName: "/app.js" })).status, 200);
-        for (const asset of ["/contracts.mjs", "/settings-api.mjs", "/review-commands.mjs", "/agent-reviews-view.mjs", "/thread-view.mjs"]) {
+        for (const asset of ["/contracts.mjs", "/settings-api.mjs", "/review-commands.mjs", "/agent-reviews-view.mjs", "/agent-run-models.mjs", "/markdown-inline.mjs", "/thread-view.mjs"]) {
             const response = await request(port, { pathName: asset });
             assert.equal(response.status, 200);
             assert.match(response.text, /export /);

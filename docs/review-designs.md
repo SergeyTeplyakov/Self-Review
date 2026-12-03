@@ -50,15 +50,15 @@ click, in the order the questions are asked:
 | How useful was the review? | The model table keeps the **Useful** counts and bars, with a total row. |
 | How many issues, how severe, resolved? | Header: `0/10 remaining`, merge-priority counts and a **Criticality** breakdown (for example `Criticality: 1 Critical · 4 High · 3 not rated`). Fixed findings and evidence-backed no-change outcomes no longer count as outstanding work, even with open discussions. Within each priority group, findings are sorted by criticality. |
 | How effective was simplification? | When Ponytail ran, the header shows **Estimated …% fewer added lines** or **Not estimated**. The baseline is the reviewed revision's added lines. Agreed proposals count once; subtract the replacement lines (including new helpers) from the added lines each proposal would remove. Overlapping or missing estimates do not produce a percentage. |
-| How did each model contribute and perform? | Model table: proposed, kept, useful, only-this-model, simplifications, time and AI credits per model, with a total row. Clicking a model chip filters the findings to it. |
+| How did each model contribute and perform? | Model table: Model, Useful, Simplifications, Time and AI credits, with a total row. Clicking a model chip in the table filters the findings. Contributor chips on findings show which models proposed them; clicking a finding row expands or collapses it. |
 | How long and how expensive? | The header ends with total AI credits, then wall-clock duration; the table keeps per-model and per-coordinator time and credits. |
-| What is this issue? | Each row shows merge priority, category (bug, simplification, suggestion), **criticality** (when rated), **confidence**, and the proposing models above the title and file. Expand it for the problem, reviewed code, fix report and individual ballots. |
+| What is this issue? | Each row shows merge priority, category (bug, simplification, suggestion), **criticality** (when rated), **confidence**, and the proposing models above the title and file. Expand it for the problem, reviewed code, fix report and individual ballots, without repeating the row. |
 
 Coverage, verification, unpublished candidates and provenance stay in one
 collapsed **Review log**, which also defines each column and badge. The run
-picker is the only dropdown, like the commit picker. Below 460 pixels the
-secondary model columns (only-this and simplifications) are hidden so each
-model's usefulness, time and credits still fit without scrolling.
+picker is the only dropdown, like the commit picker. All five model-table
+columns remain visible at narrow widths, with the time and credit columns
+aligned under their headings.
 
 **Criticality is not confidence or merge priority.** On new runs each agreeing
 reviewer rates the consequence *if the finding is real and left unfixed*:
@@ -116,7 +116,7 @@ These are the meanings the page relies on; a layout change must not alter them.
 Missing evidence gets a compact "Not recorded" or "Not measured", not a zero
 and not a fabricated percentage. Findings identify their reviewed revision;
 their code is not silently presented as the current checkout. A completed run
-keeps its result with a separate **Code changed since review** note. Applicability
+keeps its result after code changes, with only an optional **Rerun on rN**. Applicability
 is rechecked per finding against relevant code and contracts, not inferred
 from revision or anchor changes. **To address** and **Addressed** separate
 remaining work from reported outcomes without closing discussions.

@@ -5,7 +5,9 @@ import { isCriticality, isLineEstimate, isTriageMode, TRIAGE_MODES } from "./con
 import { REVIEW_COMMANDS, reviewCommandSuggestions } from "./review-commands.mjs";
 import { agentReviewsView, FINDING_SEVERITIES, findingApproval, isActiveAgentRun } from "./agent-reviews-view.mjs";
 import { agentRunView, CRITICALITY_LABELS, FIX_POLICY_LABELS, isAgentRunFilter } from "./agent-run-view.mjs";
+import { agentRunModelsHtml, setAgentRunModel } from "./agent-run-models.mjs";
 import { discussionCountView, sidebarCounts, sumDiscussionCounts, threadView } from "./thread-view.mjs";
+import { closingCodeRun, closingInlineDelimiter, MD_RENDER_DESTINATION, MD_RENDER_TOKENS } from "./markdown-inline.mjs";
 function isRecord(value) {
     return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -723,40 +725,6 @@ function highlightFile(file) {
     }));
     highlightedFiles.set(file, rows);
     return rows;
-}
-const MD_RENDER_TOKENS = /\\[!-\/:-@[-`{-~]|`+|\*\*|!?\[/g;
-const MD_RENDER_DESTINATION = /\((?:<((?:\\[!-\/:-@[-`{-~]|[^\\<>\r\n])*)>|((?:\\[!-\/:-@[-`{-~]|[^\\<>()\s]|\((?:\\[!-\/:-@[-`{-~]|[^\\<>()\s])*\))*))(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)/y;
-function closingCodeRun(text, from, length) {
-    const runs = /`+|\n/g;
-    runs.lastIndex = from;
-    for (let run = runs.exec(text); run && run[0] !== "\n"; run = runs.exec(text)) {
-        if (run[0].length === length)
-            return run;
-    }
-    return null;
-}
-function closingInlineDelimiter(text, from, kind) {
-    const delimiters = /\\[!-\/:-@[-`{-~]|`+|\*\*|[\[\]\n]/g;
-    delimiters.lastIndex = from;
-    let depth = 1;
-    for (let match = delimiters.exec(text); match && match[0] !== "\n"; match = delimiters.exec(text)) {
-        const [token] = match;
-        if (token.startsWith("`")) {
-            const close = closingCodeRun(text, delimiters.lastIndex, token.length);
-            if (close)
-                delimiters.lastIndex = close.index + close[0].length;
-        }
-        else if (kind === "bold" && token === "**") {
-            return match.index;
-        }
-        else if (kind === "label") {
-            if (token === "[")
-                depth++;
-            if (token === "]" && --depth === 0)
-                return match.index;
-        }
-    }
-    return -1;
 }
 function externalMarkdownUrl(destination) {
     let decoder;
@@ -1957,6 +1925,7 @@ function agentRunTagsHtml(f) {
     const confidence = f.confidence === "unknown" ? f.assessmentLabel
         : `${f.confidence[0].toUpperCase()}${f.confidence.slice(1)} confidence${f.voters ? ` · ${f.agree}/${f.voters} agree` : ""}`;
     return tag(f.category, `Category: ${f.category}`)
+        + (f.criticality ? tag(`Criticality: ${CRITICALITY_LABELS[f.criticality]}`, f.criticalityNote, ` data-criticality="${esc(f.criticality)}"`) : "")
         + (f.estimate ? tag(f.estimate.label, f.estimate.detail, ` data-estimate`) : "")
         + (f.approval.state === "outdated" ? tag("Refresh required", f.approval.reason) : "")
         + (f.approval.state === "revalidate" ? tag(`Recheck · ${f.revision}`, f.approval.reason, ` data-outdated`) : "")
@@ -1969,26 +1938,34 @@ function agentRunHtml(d) {
     const rerunDisabled = !state.agentReviewAvailable || state.startingReview || Boolean(state.review?.agentReviews?.some(isActiveAgentRun));
     const rerunTitle = rerunDisabled
         ? "Another agentic review must finish before this review can be rerun."
-        : `Start a new review on ${d.currentRevisionId}; this ${d.run.revisionId} report will remain available.`;
-    const changed = d.revisionNote
-        ? `<div class="ar-run-changed"><strong>Code changed since review</strong>`
-            + `<span>${esc(d.revisionNote)}</span>`
-            + `<button data-action="agent-review" title="${esc(rerunTitle)}"${rerunDisabled ? " disabled" : ""}>Rerun</button></div>`
+        : `Optional: review the current code (${d.rerunRevisionId}). This ${d.run.revisionId} report and its approvals stay; each finding is rechecked against current code before it is applied.`;
+    const rerun = d.rerunRevisionId
+        ? `<button class="ar-rerun" data-action="agent-review" title="${esc(rerunTitle)}"${rerunDisabled ? " disabled" : ""}>Rerun on ${esc(d.rerunRevisionId)}</button>`
         : "";
-    return `<section class="ar-run ar-dense" data-run="${esc(d.run.runId)}"><div class="ar-run-toolbar">${picker}${changed}</div>`
-        + agentRunHeadHtml(d) + agentRunModelsHtml(d) + agentRunFindingsHtml(d) + agentRunSimplificationsHtml(d) + agentRunLogHtml(d)
+    return `<section class="ar-run ar-dense" data-run="${esc(d.run.runId)}"><div class="ar-run-toolbar">${picker}${rerun}</div>`
+        + agentRunHeadHtml(d) + agentRunModelsHtml(d, agentRunState.model, {
+        escape: esc,
+        formatDuration,
+        formatCredits,
+        modelActivity: (model) => modelActivity(d.run, model),
+        sessionRoleActivity: (role) => sessionRoleActivity(d.run, role),
+    }) + agentRunFindingsHtml(d) + agentRunSimplificationsHtml(d) + agentRunLogHtml(d)
         + `</section>`;
 }
 function agentRunHeadHtml(d) {
-    const { run, selectedRun: { cost, countLabel, countTitle, categoryLabel, durationMs } } = d;
+    const { run, selectedRun: { cost, countLabel, countTitle, durationMs } } = d;
     const stop = d.stopping
         ? `<button class="ar-stop" data-action="agent-review-stop" data-run="${esc(run.runId)}" title="Retry the stop request if the run remains stopping.">Retry stop request</button>`
         : d.active ? `<button class="ar-stop" data-action="agent-review-stop" data-run="${esc(run.runId)}" title="Stop this review and wait for its reviewers to finish before starting another.">Stop review</button>` : "";
     return `<section class="ar-dense-head" aria-label="Review summary">`
         + `<strong class="ar-run-state" data-state="${esc(d.status.state)}">${esc(d.status.label)}</strong>`
         + `<span class="ar-pill" title="${esc(countTitle)}">${esc(countLabel)}</span>`
-        + (categoryLabel ? `<span>${esc(categoryLabel)}</span>` : "")
         + d.severityCounts.map((s) => `<span class="ar-sevcount" data-severity="${esc(s.severity)}" title="Findings with this merge priority after consensus">${s.count} ${esc(s.label)}</span>`).join("")
+        + (d.criticalityCounts.length
+            ? `<span class="ar-critcounts" title="Consequence if left unfixed: the median reviewer rating. Separate from merge priority and confidence.">Criticality: `
+                + d.criticalityCounts.map((c) => `<span data-criticality="${esc(c.level ?? "unrated")}">${c.count} ${esc(c.level ? CRITICALITY_LABELS[c.level] : "not rated")}</span>`).join(" · ")
+                + `</span>`
+            : "")
         + (d.hasSimplification ? `<span title="${esc(d.reduction.detail)}">Simplification: ${esc(d.reduction.label)}</span>` : "")
         + `<span title="${esc(cost.detail)}">${esc(cost.label)}${cost.amount === null ? "" : `: ${esc(formatCredits(cost.amount))}`}</span>`
         + (durationMs === null ? "" : `<span title="Wall-clock time from the request until the run finished">Duration: ${esc(formatDuration(durationMs))}</span>`)
@@ -2016,66 +1993,6 @@ function agentNextStepHtml(d) {
     return `<section class="ar-next" data-kind="${step.kind}" aria-label="Next step"><strong>Next step · ${esc(countOf(step.open, "open finding"))}</strong>`
         + `<p>${esc(step.reason)}</p>${apply || always ? `<div class="ar-next-actions">${apply}${always}</div>` : ""}</section>`;
 }
-function agentRunModelsHtml(d) {
-    const { run } = d;
-    const maxMs = Math.max(0, ...d.models.map((m) => m.ms ?? 0));
-    const maxCredits = Math.max(0, ...d.models.map((m) => m.credits ?? 0));
-    const seg = (n, total, kind, label) => n > 0 && total > 0
-        ? `<i data-kind="${kind}" style="width:${(100 * n / total).toFixed(1)}%" title="${esc(`${n} ${label}`)}"></i>` : "";
-    const meter = (value, max) => value !== null && max > 0
-        ? `<span class="ar-meter" aria-hidden="true"><i style="width:${(100 * value / max).toFixed(1)}%"></i></span>` : "";
-    const time = (ms, title, max = 0) => ms === null ? "—" : `<span title="${esc(title)}">${esc(formatDuration(ms))}</span>${meter(ms, max)}`;
-    const money = (nano, partial, max = 0) => nano === null ? "—"
-        : `${esc(formatCredits(nano))}${partial ? " <small>partial</small>" : ""}${meter(nano, max)}`;
-    // Until a run completes, each row says what that model is doing or why it has no report.
-    const status = (activity) => activity
-        ? `<small class="ar-model-status" data-phase="${activity.phase}" title="${esc(activity.detail)}">${esc(activity.status)}</small>` : "";
-    const rows = d.models.map((m) => {
-        const total = m.proposals ?? m.published;
-        const filtered = agentRunState.model === m.model;
-        const split = m.reviewMs !== null
-            ? `Review ${formatDuration(m.reviewMs)} · discussion and voting ${formatDuration(m.laterMs ?? 0)}${d.active ? " so far" : ""}. Idle time is not counted.` : m.timeLabel;
-        const usefulTitle = !d.decided ? "Not rated yet: consensus has not decided which proposals to keep."
-            : `${m.useful} useful · ${m.notUseful} not useful · ${m.unrated} not rated`
-                + (m.rejected ? ` · ${m.rejected} not kept by consensus` : "")
-                + `, of ${total} ${m.proposals === null ? "published (proposals not recorded)" : "proposed"}. Uses fix/skip assessments until a human votes.`;
-        return `<tr class="${filtered ? "is-filtered" : ""}" data-model="${esc(m.model)}"><th scope="row">`
-            + `<button type="button" class="ar-model-btn" data-action="agent-run-model" data-value="${esc(filtered ? "" : m.model)}" aria-pressed="${filtered}" `
-            + `title="${esc(`${m.model}. Click to show only its findings.`)}" aria-label="${esc(`Filter findings by ${m.model}`)}"><span class="ar-chip" data-m="${m.index}">${esc(m.model)}</span></button>`
-            + status(d.complete ? null : modelActivity(run, m.model)) + `</th>`
-            + `<td title="${esc(usefulTitle)}">${d.decided ? `<strong>${m.useful}/${m.published}</strong>` : "—"}`
-            + (d.decided ? `<span class="ar-bar" aria-hidden="true">`
-                + seg(m.useful, total, "useful", "useful") + seg(m.notUseful, total, "not-useful", "not useful") + seg(m.unrated, total, "unrated", "not rated")
-                + seg(m.rejected ?? 0, total, "rejected", "not kept by consensus") + `</span>` : "") + `</td>`
-            + `<td>${d.decided ? m.opportunities : "—"}</td>`
-            + `<td>${time(m.ms, split, maxMs)}</td><td>${money(m.credits, m.partial, maxCredits)}</td></tr>`;
-    }).join("");
-    const funnel = d.groupTotal === null ? "No consensus record saved"
-        : `${d.proposalTotal === null ? "" : `${d.proposalTotal} proposals → `}${d.groupTotal} distinct → ${d.findings.length} kept`;
-    const join = (role, label, note, title) => {
-        const row = d.coordination.find((c) => c.role === role);
-        if (!row || (!row.present && !d.active))
-            return "";
-        return `<tr class="ar-join" data-role="${role}"><th scope="row" title="${esc(title)}">${esc(label)}</th>`
-            + `<td colspan="2" class="ar-note">${d.complete ? esc(note) : status(sessionRoleActivity(run, role))}</td>`
-            + `<td>${time(row.ms, "Working time, idle time not counted")}</td><td>${money(row.credits, row.partial)}</td></tr>`;
-    };
-    const cost = d.selectedRun.cost;
-    const total = `<tr class="ar-total"><th scope="row">Total</th>`
-        + `<td title="Distinct findings rated useful out of those published">${d.rated ? `<strong>${d.useful}/${d.findings.length}</strong>` : "—"}</td>`
-        + `<td>${d.decided ? d.opportunityCount : "—"}</td>`
-        + `<td title="Wall-clock time; reviewers ran in parallel, so rows do not add up to it.">${d.selectedRun.durationMs === null ? "—" : esc(formatDuration(d.selectedRun.durationMs))}</td>`
-        + `<td>${cost.amount === null ? "—" : esc(formatCredits(cost.amount))}</td></tr>`;
-    return `<section class="ar-dense-models" aria-label="Model comparison"><div class="ar-table-scroll"><table><thead><tr>`
-        + `<th>Model</th><th title="Useful kept findings / all kept findings, including unrated findings. The bar shows shares of proposals.">Useful</th>`
-        + `<th title="Agreed simplifications this model proposed">Simplifications</th>`
-        + `<th title="Working time per reviewer sub-session; they ran in parallel">Time</th><th title="Billing; tokens are not recorded">AI credits</th></tr></thead><tbody>`
-        + rows
-        + join("consensus", "Consensus", funnel, "Groups the proposals, runs the discussion and votes, decides fix, skip, or ask")
-        + join("root", "Root", "Starts the sub-sessions and records results", "Coordinates the reviewer and consensus sub-sessions")
-        + total + `</tbody></table></div>`
-        + `<p class="ar-subtle">Tokens are not recorded; AI credits are the billing unit. Reviewers ran in parallel, so their times do not add up to the duration.</p></section>`;
-}
 function agentRunFindingsHtml(d) {
     const s = agentRunState;
     if (!d.findings.length) {
@@ -2096,7 +2013,7 @@ function agentRunFindingsHtml(d) {
             + `<span class="ar-issue-top"><span class="ar-tags">${agentRunTagsHtml(f)}${f.contributors.map((m) => agentRunChip(d, m)).join("")}`
             + (hasDraftReply(f.id) ? `<span class="ar-tag">Unposted reply</span>` : "") + `</span>`
             + `<span class="ar-disposition" title="${esc(f.dispositionNote)}">${esc(f.disposition)}</span></span>`
-            + `<strong class="ar-issue-title">${esc(f.title)}</strong><span class="ar-path">${esc(f.location)}</span></button>`
+            + `<strong class="ar-issue-title">${inline(f.title, false)}</strong><span class="ar-path">${esc(f.location)}</span></button>`
             + (selected ? agentFindingDetailHtml(d, f) : "");
     };
     const groups = d.severityGroups.map((g) => `<section class="ar-sev-group" data-severity="${esc(g.severity)}"><h3 title="Merge priority: whether this needs to be addressed before merge">${esc(g.label)} · ${g.entries.length}</h3>`
@@ -2111,7 +2028,9 @@ function agentFindingDetailHtml(d, f) {
     const finding = t.agentReview;
     const triage = finding.triage;
     const discussion = t.messages.slice(1).filter((m) => m !== f.resolution);
-    const code = `<section class="ar-code"><h4>${esc(f.codeLabel)} <span>${esc(f.revision)}</span></h4>`
+    const jump = t.anchor?.path
+        ? ` · <button class="link" data-action="jump" data-thread="${esc(f.id)}" title="${esc(`Show ${f.location} in the diff`)}">Show in the diff</button>` : "";
+    const code = `<section class="ar-code"><h4>${esc(f.codeLabel)} <span>${esc(f.revision)}${jump}</span></h4>`
         + (f.code ? `<pre tabindex="0" aria-label="Code at reviewed revision"><code>${esc(f.code)}</code></pre>`
             + (f.codeTruncated ? `<p class="ar-subtle">First 24 saved lines shown.</p>` : "")
             : `<p class="ar-subtle">No code excerpt was saved for this finding.</p>`) + `</section>`;
@@ -2122,8 +2041,7 @@ function agentFindingDetailHtml(d, f) {
             : `<p>No implementation or recheck outcome is recorded.${triage?.decision === "fix" ? " Marked for fixing, not yet reported addressed." : ""}</p>`)
         + `</section>`;
     const evidence = `<details class="ar-audit" data-history-key="${esc(`ar-evidence:${f.id}`)}"><summary>Evidence & attribution</summary>`
-        + `<p><span class="ar-tag" data-criticality="${esc(f.criticality ?? "unrated")}" title="${esc(f.criticalityNote)}">`
-        + `Criticality: ${esc(f.criticality ? CRITICALITY_LABELS[f.criticality] : "Not rated")}</span></p>`
+        + (f.criticality ? "" : `<p><span class="ar-tag" data-criticality="unrated" title="${esc(f.criticalityNote)}">Criticality: Not rated</span></p>`)
         + `<p>Originally proposed by ${f.contributors.length ? f.contributors.map((m) => agentRunChip(d, m)).join(" ") : "an unrecorded reviewer"}.</p>`
         + (finding.evidence ? `<dl>${EVIDENCE_LABELS.map(([key, label]) => `<dt>${label}</dt><dd>${typeof finding.evidence?.[key] === "string" ? md(finding.evidence[key]) : "Not recorded"}</dd>`).join("")}</dl>` : "")
         + (finding.votes ?? []).map((vote) => `<details><summary>${esc(vote.model)} · ${esc(VOTE_LABELS[vote.decision] ?? vote.decision)}`
@@ -2131,13 +2049,9 @@ function agentFindingDetailHtml(d, f) {
             + (vote.criticality ? ` · criticality: ${esc(CRITICALITY_LABELS[vote.criticality])}` : vote.criticality === null ? " · criticality not rated" : "")
             + `</summary><p>${esc(vote.rationale)}</p>${vote.discussion ? `<p>${esc(vote.discussion)}</p>` : ""}</details>`).join("")
         + `</details>`;
-    const location = t.anchor?.path
-        ? `<button class="link" data-action="jump" data-thread="${esc(f.id)}" title="Show in the diff">${esc(f.location)}</button>` : esc(f.location);
+    // The row above already shows the tags, status, title and location, so the detail starts with the rest of the problem.
     return `<section class="ar-detail" data-thread-id="${esc(f.id)}" aria-label="Finding detail">`
-        + `<div class="ar-detail-top">${agentRunTagsHtml(f)}<span class="ar-disposition" title="${esc(f.dispositionNote)}">${esc(f.disposition)}</span>`
-        + `${threadStatusSelectHtml(t)}<button type="button" class="ar-close" data-action="agent-run-select" data-value="">Close</button></div>`
-        + `<h3>${esc(f.title)}</h3><p class="ar-path">${location} · ${esc(f.revision)}</p>`
-        + `<section><h4>Problem</h4>${md(f.body)}</section>${code}${fix}`
+        + (f.problem ? `<section><h4>Problem</h4>${md(f.problem)}</section>` : "") + code + fix
         + (triage ? `<p class="review-summary"><strong>Child discussion · ${triage.decision === "ask" ? "Needs your input" : triage.decision === "fix" ? "Recommend fixing" : "Skip"}</strong>: ${esc(triage.reason)}</p>` : "")
         + findingActionsHtml(t) + evidence
         + (discussion.length ? `<section class="ar-discussion"><h4>Discussion</h4>${discussion.map(messageHtml).join("")}</section>` : "")
@@ -2158,7 +2072,7 @@ function agentRunSimplificationsHtml(d) {
         const items = d.simplificationFindings;
         return `<section class="ar-dense-simplify" aria-label="Simplification"><h3>Simplification · ${items.length ? `${items.length} agreed` : "none agreed"}</h3>${reduction}`
             + (items.length ? `<ul class="ar-simplify-list">` + items.map((f) => `<li>`
-                + `<button type="button" class="link" data-action="agent-run-show" data-value="${esc(f.id)}" title="Show this finding">${esc(f.title)}</button>`
+                + `<button type="button" class="link" data-action="agent-run-show" data-value="${esc(f.id)}" title="Show this finding">${inline(f.title, false)}</button>`
                 + ` <span class="ar-tag" data-estimate title="${esc(f.estimate.detail)}">${esc(f.estimate.label)}</span>`
                 + f.contributors.map((m) => agentRunChip(d, m)).join("") + `</li>`).join("") + `</ul>`
                 : `<p class="ar-subtle">${esc(d.simplificationEmpty)}</p>`)
@@ -2210,11 +2124,13 @@ function agentRunLogHtml(d) {
     return `<details class="ar-log" data-history-key="${esc(`ar-log:${run.runId}`)}"><summary>Review log · coverage, unpublished findings, setup and definitions</summary>`
         + coverage + dropped + agentReviewSetupHtml(run) + definitions + `</details>`;
 }
-// Applies a page choice, re-renders, and keeps focus on the control that made it (or the finding it opened).
+// Applies a page choice, re-renders, and keeps focus on the control that made it (or, for Show, the finding it opened).
 function updateAgentRun(action, value) {
     const s = agentRunState;
-    const previousSelection = s.selected;
     const previousModel = s.model;
+    // Expanding or collapsing a finding keeps its row where it was clicked, even when another finding above it collapses.
+    const rowSelector = action === "select" ? `.ar-issue[data-value="${CSS.escape(value)}"]` : "";
+    const rowTop = rowSelector ? document.querySelector(rowSelector)?.getBoundingClientRect().top : undefined;
     if (action === "run") {
         s.runId = value;
         s.selected = s.model = "";
@@ -2237,15 +2153,18 @@ function updateAgentRun(action, value) {
         s.selected = value;
     }
     else if (action === "model") {
-        s.model = value;
-        s.filter = "all";
-        s.selected = "";
+        setAgentRunModel(s, value);
     }
     else {
         return;
     }
     renderMain();
-    const selector = action === "select" ? (s.selected ? ".ar-detail" : `.ar-issue[data-value="${CSS.escape(previousSelection)}"]`)
+    const main = $("#main");
+    const row = rowTop === undefined ? null : document.querySelector(rowSelector);
+    if (main && row && rowTop !== undefined)
+        main.scrollTop += row.getBoundingClientRect().top - rowTop;
+    // A clicked row keeps focus, so it stays visible and toggles again from the keyboard; Tab continues into its detail.
+    const selector = action === "select" ? rowSelector
         : action === "show" ? ".ar-detail"
             : action === "run" ? "[data-agent-run]"
                 : action === "model" ? `.ar-model-btn[aria-label="Filter findings by ${CSS.escape(value || previousModel)}"]`
@@ -2255,11 +2174,11 @@ function updateAgentRun(action, value) {
         if (!focus.matches("button, select"))
             focus.tabIndex = -1;
         focus.focus({ preventScroll: true });
-        if (action !== "run")
+        if (action !== "run" && !row)
             focus.scrollIntoView({ block: "nearest" });
     }
     if (action === "run")
-        $("#main")?.scrollTo({ top: 0 });
+        main?.scrollTo({ top: 0 });
 }
 // Open findings first, then the resolved and closed ones in a fold that remembers being opened.
 function agentRunCommentsHtml(comments, key) {
@@ -2881,6 +2800,9 @@ function renderMain() {
     const folds = new Map(Array.from(main.querySelectorAll("details[data-history-key]"), (d) => [d.dataset.historyKey, { open: d.open, defaultOpen: d.dataset.defaultOpen === "true" }]));
     const focused = document.activeElement?.closest("details[data-history-key]");
     const focusedKey = focused && main.contains(focused) ? focused.dataset.historyKey : undefined;
+    // An agent finding row keeps keyboard focus too; its key is the finding's stable value.
+    const focusedRow = document.activeElement?.closest(".ar-issue[data-value]");
+    const focusedRowValue = focusedRow && main.contains(focusedRow) ? focusedRow.dataset.value : undefined;
     main.innerHTML = state.view.type === "lessons" ? lessonsView() : state.view.type === "agent-comments" ? agentCommentsView()
         : state.view.type === "history" ? historyView() : overviewView();
     for (const details of Array.from(main.querySelectorAll("details[data-history-key]"))) {
@@ -2889,6 +2811,9 @@ function renderMain() {
             details.open = fold.open || (details.dataset.defaultOpen === "true" && !fold.defaultOpen);
         if (focusedKey && details.dataset.historyKey === focusedKey)
             details.querySelector("summary")?.focus();
+    }
+    if (focusedRowValue !== undefined) {
+        main.querySelector(`.ar-issue[data-value="${CSS.escape(focusedRowValue)}"]`)?.focus({ preventScroll: true });
     }
 }
 const pinnedComposers = new Map();
@@ -3375,7 +3300,7 @@ async function setFindingUsefulness(threadId, usefulness) {
         render();
     }
 }
-// One-click Resolve for an active thread or Reactivate for any other status; the header dropdown keeps the rest.
+// One-click Resolve for an active thread or Reactivate for any other status; the Discussions header dropdown keeps the rest.
 // An agent finding shows it beside Approve and Discuss; other threads show it below the reply composer.
 function threadStatusButtonHtml(t) {
     const pending = state.statusUpdates.get(t.threadId);
