@@ -40,6 +40,7 @@ test("deploy, verify and restore preserve data and record manifests", async (t) 
             res.writeHead(403).end();
             return;
         }
+        res.setHeader("connection", "close");
         res.end(JSON.stringify({ extensionVersion: { buildId: servedBuild } }));
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
