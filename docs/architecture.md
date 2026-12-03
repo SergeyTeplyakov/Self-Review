@@ -1,5 +1,68 @@
 # Architecture
 
+Self-Review helps a developer decide whether a change is ready and what to do
+next. Agents write, review, and fix code; the developer reads the evidence and
+decides what matters. Every screen and module serves that decision, following
+the principles below.
+
+## Design principles
+
+### What the canvas shows
+
+- **Decision first.** Order a screen by the developer's questions: what needs
+  attention, what the issue is, why to trust it, then how it was produced.
+  Session mechanics, IDs, and coverage belong in a collapsed log, such as the
+  Agent reviews **Review log**. [Agent reviews layout](review-designs.md) works
+  this through for one screen.
+- **Actionable.** Show a signal where it changes someone's next step, on the
+  item it applies to. "Code changed since review" was true after nearly every
+  run, including from the review's own fixes, so each finding carries the
+  signal instead: **Recheck · rN** and **Original code changed**.
+- **Once.** Each fact appears in one place on a screen. An expanded row adds
+  what the row lacks, starting with the problem. Each concept has one name and
+  one status: a fixed finding shows **Fixed**.
+- **Separate axes.** Category, criticality, confidence, and merge priority
+  answer different questions. Each gets its own label, and none stands in for
+  another.
+- **Evidence.** Show what the record establishes and who established it. A
+  human vote is labeled apart from an agent's assessment, and a reported fix is
+  a report, not verification. Missing evidence reads **Not recorded** or
+  **Not measured**, in place of a zero or an invented percentage.
+- **Stable place.** What a person acts on stays where it is. Re-renders keep
+  the scroll position and keyboard focus, and expanding a finding keeps its row
+  at the same height on screen.
+- **Plain controls.** Each label has one reading: its effect on the object
+  beside it. **Resolve** resolves the discussion; clicking an expanded row
+  collapses it.
+
+### How the code is shaped
+
+- **Findable.** An agent new to the code finds a task's owning module by name
+  and runs one focused check for it; [Find the owner](#find-the-owner) lists
+  them. A focused check runs only its own tests or scenario and writes tracked
+  files only when asked. New names and UI text use
+  [GLOSSARY.md](../GLOSSARY.md) terms.
+- **Deep modules.** Put many decisions behind a small interface. A screen's
+  view model is one call, such as `agentRunView(review, state, hasDraftReply)`,
+  that returns everything the screen shows. A module earns its place when
+  deleting it would spread its complexity across its callers; deepen an
+  existing module before adding a shallow helper beside it.
+- **Real seams.** Add a port when two adapters need it, such as the Copilot
+  host session and a test's scripted host. Code with one implementation, such
+  as the store and run files, stays a direct dependency, and tests give it a
+  temporary directory.
+- **Locality.** Keep a decision, its test, and its focused check together, so a
+  change touches one module and one test file.
+- **Interface tests.** Tests drive a module through its interface and assert
+  what it observably does. A behavior-preserving refactor keeps every
+  assertion, and import order, formatting, and private names stay free to
+  change.
+- **One source of truth.** Each fact has one owner: a type, a module, a
+  fixture, or a check. Docs point to the owner and explain why, leaving the
+  details to it.
+
+## Layers
+
 Self-Review keeps business logic and UX apart so either can change without the
 other. Every change belongs to one of four layers; name the layer before you
 edit.
