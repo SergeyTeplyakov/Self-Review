@@ -135,7 +135,7 @@ function openInDefaultBrowser(url) {
         });
     });
 }
-export async function startReviewServer({ instanceId, getReviewId, service, delivery, webRoot, extensionVersion, log = () => { }, settings, onReviewChange, agentReview, reviewSkills, findPullRequest = findBranchPullRequest, openCommentLink = openInDefaultBrowser, revealFile = revealInFileManager, }) {
+export async function startReviewServer({ instanceId, getReviewId, service, delivery, webRoot, extensionVersion, log = () => { }, settings, onReviewChange, agentReview, findingOutcome, reviewSkills, findPullRequest = findBranchPullRequest, openCommentLink = openInDefaultBrowser, revealFile = revealInFileManager, }) {
     const settingsHttp = new SettingsHttp(settings, log);
     const reviewWatcher = new ReviewWatcher(service, log);
     const token = randomBytes(24).toString("base64url");
@@ -457,7 +457,7 @@ export async function startReviewServer({ instanceId, getReviewId, service, deli
             }
         }
         if (parts[0] === "threads" && parts.length === 3 && parts[2] === "approve") {
-            if (!agentReview)
+            if (!agentReview || !findingOutcome)
                 throw new HttpError(501, "unsupported", "Agent review is not available. Reload the extension.");
             if (pageReview !== reviewId)
                 throw new HttpError(409, "conflict", "Refresh the canvas before approving a finding.");
@@ -468,7 +468,7 @@ export async function startReviewServer({ instanceId, getReviewId, service, deli
             if (body.revalidate !== undefined && typeof body.revalidate !== "boolean") {
                 throw new HttpError(400, "invalid_input", "revalidate must be a boolean.");
             }
-            const approved = await agentReview.approve(reviewId, parts[1], revisionId, false, body.revalidate === true);
+            const approved = await findingOutcome.approve(reviewId, parts[1], revisionId, false, body.revalidate === true);
             const result = await delivery.deliver(reviewId, approved.threadId, approved.messageId, instanceId);
             return send(res, 200, { ...approved, ...result });
         }
@@ -491,9 +491,9 @@ export async function startReviewServer({ instanceId, getReviewId, service, deli
             return send(res, 200, { threadId: thread.threadId, status: thread.status });
         }
         if (parts[0] === "threads" && parts.length === 3 && parts[2] === "usefulness") {
-            if (!agentReview)
+            if (!agentReview || !findingOutcome)
                 throw new HttpError(501, "unsupported", "Agent review is not available. Reload the extension.");
-            await agentReview.rateFinding(reviewId, parts[1], body.usefulness);
+            await findingOutcome.rateFinding(reviewId, parts[1], body.usefulness);
             return send(res, 200, { threadId: parts[1], usefulness: body.usefulness });
         }
         if (parts[0] === "follow-up" && parts.length === 1) {

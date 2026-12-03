@@ -12,6 +12,8 @@ import { ReviewService, ReviewError, archivedThreadIds, THREAD_KINDS, THREAD_STA
 import { SettingsService } from "./lib/settings.mjs";
 import { Delivery } from "./lib/delivery.mjs";
 import { AgentReview, REVIEW_FOCUSES, FINDING_ASSESSMENTS, FINDING_SEVERITIES, EVIDENCE_FIELDS } from "./lib/agent-review.mjs";
+import { createHostSession } from "./lib/host-session.mjs";
+import { FindingOutcome } from "./lib/finding-outcome.mjs";
 import { startReviewServer } from "./lib/server.mjs";
 import { settingsActions } from "./lib/settings-actions.mjs";
 import { completionHooks } from "./lib/completion-guidance.mjs";
@@ -61,37 +63,13 @@ const delivery = new Delivery({
     sessionId: () => session?.sessionId,
 });
 const reviewSkills = new ReviewSkills({ store });
-const agentReview = new AgentReview({
-    service, settings, reviewSkills, send, sessionId: () => session?.sessionId, log,
-    isSessionBusy: () => delivery.busy !== false,
-    subscribeUsage: handler => {
-        if (!session)
-            throw new Error("Self Review session is not ready.");
-        return session.on("assistant.usage", handler);
-    },
-    tasks: () => {
-        if (!session)
-            throw new Error("Self Review session is not ready.");
-        return session.rpc.tasks;
-    },
-    messageTools: () => {
-        if (!session?.rpc.tools?.execute)
-            throw new Error("This host does not support stop-aware reviewer message dispatch.");
-        return session.rpc.tools;
-    },
-    withdrawQueued: async (messageId) => {
-        if (!session)
-            throw new Error("Self Review session is not ready.");
-        const queue = session.rpc.queue;
-        const item = (await queue.pendingItems()).items.find(entry => entry.messageId === messageId);
-        return item ? (await queue.removeAt({ id: item.id })).removed : false;
-    },
-    wasKickoffConsumed: async (messageId) => {
-        if (!session)
-            throw new Error("Self Review session is not ready.");
-        return (await session.getEvents()).some(event => event.type === "user.message" && event.data.messageId === messageId);
-    },
+const host = createHostSession({
+    session: () => session ?? undefined,
+    isBusy: () => delivery.busy !== false,
+    log,
 });
+const agentReview = new AgentReview({ service, settings, reviewSkills, host });
+const findingOutcome = new FindingOutcome(service, () => host.id());
 const reviewIdsForLifecycle = () => new Set([...openReviewIds(), ...agentReview.pendingStopReviewIds]);
 // A sub-session run's root records the consensus decisions from another process; this conversation
 // then delivers the fixes its automatic policy approves, once per thread.
@@ -108,7 +86,7 @@ async function deliverAutomaticFixes(reviewId) {
                 continue;
             automaticFixAttempts.add(key);
             try {
-                const approved = await agentReview.approve(reviewId, fix.threadId, fix.revisionId, true);
+                const approved = await findingOutcome.approve(reviewId, fix.threadId, fix.revisionId, true);
                 await delivery.deliver(reviewId, fix.threadId, approved.messageId, fix.instanceId);
             }
             catch (error) {
@@ -189,6 +167,7 @@ async function ensureServer(instanceId, reviewId) {
             service,
             delivery,
             agentReview,
+            findingOutcome,
             extensionVersion,
             settings,
             reviewSkills,
@@ -366,7 +345,7 @@ const actions = [
             const outcomes = [];
             for (const threadId of fixes) {
                 try {
-                    const approved = await agentReview.approve(reviewId, threadId, revisionId, true);
+                    const approved = await findingOutcome.approve(reviewId, threadId, revisionId, true);
                     outcomes.push({ threadId, ...await delivery.deliver(reviewId, threadId, approved.messageId, ctx.instanceId) });
                 }
                 catch (error) {

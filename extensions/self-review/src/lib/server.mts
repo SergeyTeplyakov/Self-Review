@@ -17,6 +17,7 @@ import { findPullRequest as findBranchPullRequest } from "./pull-request.mjs";
 import { SettingsHttp, HttpError } from "./settings-http.mjs";
 import type { Log, PullRequestInfo, PullRequestStatus } from "../../types/contracts.js";
 import type { AgentReview } from "./agent-review.mjs";
+import type { FindingOutcome } from "./finding-outcome.mjs";
 import type { Delivery } from "./delivery.mjs";
 import type { Review, ReviewService } from "./review-service.mjs";
 import type { SettingsService } from "./settings.mjs";
@@ -114,6 +115,7 @@ interface StartReviewServerOptions {
     log?: Log;
     settings?: SettingsService;
     agentReview?: AgentReview;
+    findingOutcome?: FindingOutcome;
     reviewSkills?: ReviewSkills;
     onReviewChange?: (reviewId: string) => Promise<void> | void;
     findPullRequest?: typeof findBranchPullRequest;
@@ -181,6 +183,7 @@ export async function startReviewServer({
     settings,
     onReviewChange,
     agentReview,
+    findingOutcome,
     reviewSkills,
     findPullRequest = findBranchPullRequest,
     openCommentLink = openInDefaultBrowser,
@@ -496,7 +499,7 @@ export async function startReviewServer({
             }
         }
         if (parts[0] === "threads" && parts.length === 3 && parts[2] === "approve") {
-            if (!agentReview) throw new HttpError(501, "unsupported", "Agent review is not available. Reload the extension.");
+            if (!agentReview || !findingOutcome) throw new HttpError(501, "unsupported", "Agent review is not available. Reload the extension.");
             if (pageReview !== reviewId) throw new HttpError(409, "conflict", "Refresh the canvas before approving a finding.");
             const revisionId = body.revisionId;
             if (revisionId !== undefined && typeof revisionId !== "string") {
@@ -505,7 +508,7 @@ export async function startReviewServer({
             if (body.revalidate !== undefined && typeof body.revalidate !== "boolean") {
                 throw new HttpError(400, "invalid_input", "revalidate must be a boolean.");
             }
-            const approved = await agentReview.approve(reviewId, parts[1], revisionId, false, body.revalidate === true);
+            const approved = await findingOutcome.approve(reviewId, parts[1], revisionId, false, body.revalidate === true);
             const result = await delivery.deliver(reviewId, approved.threadId, approved.messageId, instanceId);
             return send(res, 200, { ...approved, ...result });
         }
@@ -526,8 +529,8 @@ export async function startReviewServer({
             return send(res, 200, { threadId: thread.threadId, status: thread.status });
         }
         if (parts[0] === "threads" && parts.length === 3 && parts[2] === "usefulness") {
-            if (!agentReview) throw new HttpError(501, "unsupported", "Agent review is not available. Reload the extension.");
-            await agentReview.rateFinding(reviewId, parts[1], body.usefulness);
+            if (!agentReview || !findingOutcome) throw new HttpError(501, "unsupported", "Agent review is not available. Reload the extension.");
+            await findingOutcome.rateFinding(reviewId, parts[1], body.usefulness);
             return send(res, 200, { threadId: parts[1], usefulness: body.usefulness });
         }
         if (parts[0] === "follow-up" && parts.length === 1) {

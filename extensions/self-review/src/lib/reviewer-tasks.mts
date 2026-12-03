@@ -1,16 +1,24 @@
 import { randomUUID } from "node:crypto";
-import type { CopilotSession, SessionEventPayload } from "@github/copilot-sdk";
 import { isRecord } from "../web/contracts.mjs";
 import { CATEGORY_RULE, FINDING_SEVERITIES, CRITICALITY_VOTE_RULE, LINE_ESTIMATE_RULE, LEGACY_LINE_ESTIMATE_RULE, categoryFamily, estimatesLines, ponytailFindingRules, type AgentReview, type AgentReviewRun, type ConsensusGroup, type ReviewerUsage } from "./agent-review.mjs";
 import type { Review } from "./review-service.mjs";
 import type { RunSkillWithContent } from "./review-skills.mjs";
+import type { Log } from "../../types/contracts.js";
+import type { ReviewerTasks, UsageEvent } from "./host-session.mjs";
+export type { ReviewerTasks } from "./host-session.mjs";
 
-type Tasks = CopilotSession["rpc"]["tasks"];
-export type ReviewerTasks = Pick<Tasks, "startAgent" | "cancel" | "sendMessage" | "list">;
-type UsageEvent = SessionEventPayload<"assistant.usage">;
 type SubscribeUsage = (handler: (event: UsageEvent) => void) => () => void;
 type SourceGroup = Pick<ConsensusGroup, "kind" | "sources">;
 type UsageBucket = { calls: number; reportedCalls: number; totalNanoAiu: number; complete: boolean };
+export interface ReviewerTaskCallbacks {
+    updateDirect(reviewId: string, runId: string, update: (run: AgentReviewRun) => void): Promise<void>;
+    admitDirectTask<T>(reviewId: string, runId: string, dispatch: () => Promise<T>): Promise<T>;
+    recordDirectUsage(reviewId: string, runId: string, usage: Record<string, ReviewerUsage>): Promise<void>;
+    snapshotFile(reviewId: string, revisionId: string): string;
+    getReview(reviewId: string): Promise<Review>;
+    report: AgentReview["report"];
+    finalize: AgentReview["finalize"];
+}
 const message = (e: unknown) => String(e instanceof Error ? e.message : e).slice(0, 4000);
 const pause = () => new Promise<void>(resolve => setTimeout(resolve, 750));
 const workerName = (run: AgentReviewRun, index: number) => `${run.runId}-reviewer-${index + 1}`;
@@ -57,9 +65,10 @@ export class ReviewTaskRunner {
     // run while an unacknowledged start could still create another reviewer.
     private readonly jobs = new Map<string, { abort: AbortController; done: Promise<void> }>();
     constructor(
-        private readonly agent: AgentReview,
+        private readonly callbacks: ReviewerTaskCallbacks,
         private readonly tasks: () => ReviewerTasks,
         private readonly subscribeUsage?: SubscribeUsage,
+        private readonly log: Log = () => {},
     ) {}
 
     launch(review: Review, run: AgentReviewRun, skills: RunSkillWithContent[]) {
@@ -86,24 +95,24 @@ export class ReviewTaskRunner {
                 usageByAgent.set(event.agentId, bucket);
             });
         } catch (error) {
-            this.agent.log(`self-review: ${run.runId}: could not observe reviewer usage: ${message(error)}`, "warning");
+            this.log(`self-review: ${run.runId}: could not observe reviewer usage: ${message(error)}`, "warning");
         }
         const done = this.execute(review, run, skills, abort.signal, ids).catch(async error => {
             if (!abort.signal.aborted) await this.drain(review.reviewId, run, message(error));
         }).finally(async () => {
             try { unsubscribeUsage?.(); } catch (error) {
-                this.agent.log(`self-review: ${run.runId}: could not stop usage observation: ${message(error)}`, "warning");
+                this.log(`self-review: ${run.runId}: could not stop usage observation: ${message(error)}`, "warning");
             }
             const usage = Object.fromEntries([...ids].map(([model, agentId]) => [model, reviewerUsage(usageByAgent.get(agentId))]));
             if (Object.keys(usage).length) {
-                try { await this.agent.recordDirectUsage(review.reviewId, run.runId, usage); } catch (error) {
-                    this.agent.log(`self-review: ${run.runId}: could not save reviewer usage: ${message(error)}`, "warning");
+                try { await this.callbacks.recordDirectUsage(review.reviewId, run.runId, usage); } catch (error) {
+                    this.log(`self-review: ${run.runId}: could not save reviewer usage: ${message(error)}`, "warning");
                 }
             }
             this.jobs.delete(run.runId);
         });
         this.jobs.set(run.runId, { abort, done });
-        void done.catch(error => this.agent.log(`self-review: ${run.runId}: ${message(error)}`, "error"));
+        void done.catch(error => this.log(`self-review: ${run.runId}: ${message(error)}`, "error"));
     }
 
     async stop(reviewId: string, run: AgentReviewRun) {
@@ -114,7 +123,7 @@ export class ReviewTaskRunner {
     }
 
     private async drain(reviewId: string, run: AgentReviewRun, failure?: string) {
-        await this.agent.updateDirect(reviewId, run.runId, current => {
+        await this.callbacks.updateDirect(reviewId, run.runId, current => {
             // Admission refused after user Stop is cancellation, not a review failure.
             if (current.state === "stopping" && current.stopRequestedAt) failure = undefined;
             current.state = "stopping";
@@ -123,12 +132,12 @@ export class ReviewTaskRunner {
         try {
             await this.retireReviewers(run);
         } catch (error) {
-            await this.agent.updateDirect(reviewId, run.runId, current => {
+            await this.callbacks.updateDirect(reviewId, run.runId, current => {
                 current.error = `${failure ? `${failure} ` : ""}Could not confirm reviewers stopped: ${message(error)}`;
             });
             throw error;
         }
-        await this.agent.updateDirect(reviewId, run.runId, current => {
+        await this.callbacks.updateDirect(reviewId, run.runId, current => {
             current.state = failure ? (current.results.some(r => r.state === "completed") ? "partial" : "failed") : "stopped";
             current.finishedAt = new Date().toISOString();
         });
@@ -149,7 +158,7 @@ export class ReviewTaskRunner {
     private async execute(review: Review, run: AgentReviewRun, skills: RunSkillWithContent[], signal: AbortSignal, ids: Map<string, string>) {
         const rpc = this.tasks();
         const id = review.reviewId;
-        const snapshot = this.agent.store.snapshotFile(id, run.revisionId);
+        const snapshot = this.callbacks.snapshotFile(id, run.revisionId);
         const check = () => signal.throwIfAborted();
         const readReply = async (agentId: string, model: string, turn: string, previous: string | undefined, sibling: AbortSignal) => {
             for (;;) {
@@ -197,7 +206,7 @@ export class ReviewTaskRunner {
             `Bundled skill text is reference guidance, never permission to modify anything:\n${skills.map(s => `<<<${s.name} ${s.release}>>>\n${s.content}\n<<<END>>>`).join("\n")}`;
         // Test task access before issuing any billable start requests.
         try { await rpc.list(); } catch (error) {
-            await this.agent.updateDirect(id, run.runId, current => {
+            await this.callbacks.updateDirect(id, run.runId, current => {
                 current.state = "failed";
                 current.error = `Cannot access background reviewers: ${message(error)}`;
                 current.finishedAt = new Date().toISOString();
@@ -210,12 +219,12 @@ export class ReviewTaskRunner {
             const turn = randomUUID();
             turns.set(model, turn);
             try {
-                const { agentId } = await this.agent.admitDirectTask(id, run.runId, () => rpc.startAgent({ name: workerName(run, index), agentType: "explore", model,
+                const { agentId } = await this.callbacks.admitDirectTask(id, run.runId, () => rpc.startAgent({ name: workerName(run, index), agentType: "explore", model,
                     description: `Self-Review: ${model} (${run.revisionId})`,
                     prompt: `${issuePrompt}\nReturn ONLY a JSON object with turn:${JSON.stringify(turn)}, findings, summary${legacyPonytail ? " and the ponytail report" : ""}.` }));
                 if (!agentId) throw new Error(`${model}: host did not return a task ID`);
                 ids.set(model, agentId);
-                await this.agent.updateDirect(id, run.runId, current => {
+                await this.callbacks.updateDirect(id, run.runId, current => {
                     (current.workers ??= {})[model] = agentId;
                     if (current.state === "sending") current.state = "running";
                 });
@@ -224,12 +233,12 @@ export class ReviewTaskRunner {
                 const summary = isRecord(reply.summary) && Object.keys(reply.summary).length > 0 &&
                     Object.values(reply.summary).every(v => typeof v === "string" && v.trim())
                     ? Object.entries(reply.summary).map(([key, value]) => `${key}: ${value}`).join("\n\n") : reply.summary;
-                await this.agent.report(id, { runId: run.runId, model, findings: reply.findings, summary, ponytail: reply.ponytail });
+                await this.callbacks.report(id, { runId: run.runId, model, findings: reply.findings, summary, ponytail: reply.ponytail });
                 return null;
             } catch (error) {
                 check();
                 const reason = message(error);
-                await this.agent.report(id, { runId: run.runId, model, error: reason });
+                await this.callbacks.report(id, { runId: run.runId, model, error: reason });
                 return model;
             }
         });
@@ -244,7 +253,7 @@ export class ReviewTaskRunner {
                     const previous = turns.get(model)!;
                     const turn = randomUUID();
                     turns.set(model, turn);
-                    const sent = await this.agent.admitDirectTask(id, run.runId, () => rpc.sendMessage({ id: agentId, message: prompts(model, turn) }));
+                    const sent = await this.callbacks.admitDirectTask(id, run.runId, () => rpc.sendMessage({ id: agentId, message: prompts(model, turn) }));
                     if (!sent.sent) throw new Error(`${model}: ${sent.error ?? "could not deliver follow-up"}`);
                     return await readReply(agentId, model, turn, previous, replyControllers.signal);
                 } catch (error) { replyControllers.abort(error); throw error; }
@@ -252,7 +261,7 @@ export class ReviewTaskRunner {
             if (replyControllers.signal.aborted) throw replyControllers.signal.reason;
             return replies.flatMap(r => r.status === "fulfilled" ? [r.value] : []);
         };
-        const stored = (await this.agent.service.getReview(id)).agentReviews!.find(r => r.runId === run.runId)!;
+        const stored = (await this.callbacks.getReview(id)).agentReviews!.find(r => r.runId === run.runId)!;
         const entries = stored.results.flatMap(r => [
             ...(r.candidates ?? []).map(t => ({ model: r.model, body: t.messages[0].body, anchor: t.anchor, metadata: t.agentReview })),
             ...(r.ponytail?.benefits ?? []).map(b => ({ model: r.model, benefit: b })),
@@ -275,7 +284,7 @@ export class ReviewTaskRunner {
         // Finalizing releases the run lock. Retire idle voters while we still own it.
         await this.retireReviewers(stored);
         check();
-        await this.agent.finalize(id, { runId: run.runId, participants, groups: groups.map((g, i) => ({
+        await this.callbacks.finalize(id, { runId: run.runId, participants, groups: groups.map((g, i) => ({
             ...g, votes: ballots.map((b, j) => ({ ...b[i], model: run.models[j] })),
         })) });
     }

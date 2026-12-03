@@ -45,8 +45,15 @@ const agentReview = new AgentReview({
     service,
     settings,
     reviewSkills,
-    sessionId: () => undefined,
-    send: async () => { throw new Error("The build watcher must not dispatch agent reviews."); },
+    host: {
+        id: () => undefined,
+        send: async () => { throw new Error("The build watcher must not dispatch agent reviews."); },
+        log: () => {},
+        isBusy: () => false,
+        sessionUsage: async () => ({ status: "unavailable" }),
+        sessionActivity: async () => undefined,
+        sessionStopped: async () => false,
+    },
 });
 const delivery = new Delivery({ service, send: async () => "watcher", log: () => {}, reviewIds: () => [] });
 delivery.busy = null;

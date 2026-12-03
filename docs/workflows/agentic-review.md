@@ -68,6 +68,13 @@ from outstanding work once pending requests are answered; a blocker does not.
 Changing code alone leaves this result intact and needs no action; the toolbar
 only offers an optional **Rerun on rN** for the current revision.
 
+Approving a finding is an explicit, idempotent request to implement it, not a
+claim that it has already been fixed. Approval requires an actionable confirmed
+finding, an available revision, and an active thread; changed finding context
+must be rechecked before approval. Usefulness feedback (`useful` or
+`not-useful`) is stored independently of the discussion status and does not
+change the review run's lifecycle.
+
 ## Default transport: review sub-sessions
 
 These are coordinated chat children, not cloned worktrees. Their names use the

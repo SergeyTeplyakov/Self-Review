@@ -1451,8 +1451,14 @@ try {
         let reviewId = seeded.reviewId;
         const settings = new SettingsService({ store: seeded.store });
         const reviewSkills = new ReviewSkills({ store: seeded.store });
-        const agentReview = new AgentReview({ service, settings, reviewSkills, sessionId: () => undefined, send: async () => {
-            throw new Error("The screenshot fixture cannot dispatch agent reviews.");
+        const agentReview = new AgentReview({ service, settings, reviewSkills, host: {
+            id: () => undefined,
+            send: async () => { throw new Error("The screenshot fixture cannot dispatch agent reviews."); },
+            log: () => {},
+            isBusy: () => false,
+            sessionUsage: async () => ({ status: "unavailable" }),
+            sessionActivity: async () => undefined,
+            sessionStopped: async () => false,
         } });
         // Every theme starts like a first run: the repository has no learning setting yet.
         const resetLearning = () => rm(seeded.store.settingsFile(), { force: true });
