@@ -7,24 +7,10 @@ import type { SendOptions } from "../src/lib/delivery.mjs";
 import type { Review } from "../src/lib/review-service.mjs";
 import type { Snapshot } from "../src/lib/git.mjs";
 import type { Log } from "../types/contracts.js";
-import type { ReviewMessageTools } from "../src/lib/host-session.mjs";
-import type { ReviewerTasks } from "../src/lib/reviewer-tasks.mjs";
-import type { SessionEventPayload } from "@github/copilot-sdk";
-import { scriptedHost } from "./host-session-fake.mjs";
+import { scriptedHost, type ScriptedHostOptions } from "./host-session-fake.mjs";
 
-export interface FixtureOptions {
-    tasks?: () => ReviewerTasks;
-    subscribeUsage?: (handler: (event: SessionEventPayload<"assistant.usage">) => void) => () => void;
-    withdrawQueued?: (messageId: string) => Promise<boolean>;
-    wasKickoffConsumed?: (messageId: string) => Promise<boolean>;
+export interface FixtureOptions extends Omit<ScriptedHostOptions, "id" | "log"> {
     isProcessAlive?: (pid: number) => boolean;
-    isSessionBusy?: () => boolean;
-    owner?: string;
-    send?: (options: SendOptions) => Promise<string>;
-    sessionUsage?: (sessionId: string) => Promise<{ status: "complete" | "partial" | "unavailable"; totalNanoAiu?: number }>;
-    sessionActivity?: (sessionId: string) => Promise<number[] | undefined>;
-    sessionStopped?: (sessionId: string) => Promise<boolean>;
-    messageTools?: () => ReviewMessageTools;
 }
 
 export async function fixture(t: TestContext, options: FixtureOptions = {}) {
