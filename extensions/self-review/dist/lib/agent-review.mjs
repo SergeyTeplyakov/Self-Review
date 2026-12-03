@@ -254,7 +254,8 @@ export function isActionableFinding(metadata) {
     return metadata.assessment === "confirmed" && actionable(metadata.severity) && severities.every(actionable) && hasEvidence(metadata.evidence)
         && !metadata.contributions?.some(c => (c.assessment !== undefined && c.assessment !== "confirmed") || !hasEvidence(c.evidence));
 }
-export function automaticApprovalStatus(review, run, finding, owner) {
+export function automaticApprovalStatus(review, finding, owner) {
+    const run = runIn(review, finding.runId);
     if (run.owner !== owner || run.triage?.state !== "completed" || !recommendedForAutoFix(run, finding))
         return "ineligible";
     if (!finding.approvalMessageId && run.runId !== review.agentReviews?.at(-1)?.runId)

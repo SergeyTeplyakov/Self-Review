@@ -4,12 +4,6 @@ import { automaticApprovalStatus, isActionableFinding } from "./agent-review.mjs
 const now = () => new Date().toISOString();
 const invalid = (message) => new ReviewError("invalid_input", message);
 const conflict = (message) => new ReviewError("conflict", message);
-function runIn(review, runId) {
-    const run = review.agentReviews?.find(candidate => candidate.runId === runId);
-    if (!run)
-        throw new ReviewError("not_found", `Agent review ${runId} not found.`);
-    return run;
-}
 export class FindingOutcome {
     service;
     owner;
@@ -28,8 +22,7 @@ export class FindingOutcome {
                 const owner = this.owner();
                 if (!owner)
                     throw conflict("No owning conversation is available.");
-                const run = runIn(review, thread.agentReview.runId);
-                const status = automaticApprovalStatus(review, run, thread.agentReview, owner);
+                const status = automaticApprovalStatus(review, thread.agentReview, owner);
                 if (status === "ineligible")
                     throw conflict("This finding has no automatic approval.");
                 if (status === "superseded") {

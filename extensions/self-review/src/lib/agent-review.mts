@@ -341,10 +341,10 @@ export function isActionableFinding(metadata: FindingMetadata): boolean {
 
 export function automaticApprovalStatus(
     review: Review,
-    run: AgentReviewRun,
     finding: FindingMetadata,
     owner: string,
 ): "eligible" | "ineligible" | "superseded" {
+    const run = runIn(review, finding.runId);
     if (run.owner !== owner || run.triage?.state !== "completed" || !recommendedForAutoFix(run, finding)) return "ineligible";
     if (!finding.approvalMessageId && run.runId !== review.agentReviews?.at(-1)?.runId) return "superseded";
     return "eligible";

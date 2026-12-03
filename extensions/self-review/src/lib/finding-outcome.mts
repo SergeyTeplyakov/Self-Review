@@ -1,18 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { ReviewError, assertNotArchived } from "./review-service.mjs";
-import type { ReviewService, Review, ReviewMessage } from "./review-service.mjs";
+import type { ReviewService, ReviewMessage } from "./review-service.mjs";
 import { automaticApprovalStatus, isActionableFinding } from "./agent-review.mjs";
-import type { AgentReviewRun } from "../../types/review.js";
 
 const now = () => new Date().toISOString();
 const invalid = (message: string) => new ReviewError("invalid_input", message);
 const conflict = (message: string) => new ReviewError("conflict", message);
-
-function runIn(review: Review, runId: unknown): AgentReviewRun {
-    const run = review.agentReviews?.find(candidate => candidate.runId === runId);
-    if (!run) throw new ReviewError("not_found", `Agent review ${runId} not found.`);
-    return run;
-}
 
 export class FindingOutcome {
     constructor(
@@ -29,8 +22,7 @@ export class FindingOutcome {
             if (automatic) {
                 const owner = this.owner();
                 if (!owner) throw conflict("No owning conversation is available.");
-                const run = runIn(review, thread.agentReview.runId);
-                const status = automaticApprovalStatus(review, run, thread.agentReview, owner);
+                const status = automaticApprovalStatus(review, thread.agentReview, owner);
                 if (status === "ineligible") throw conflict("This finding has no automatic approval.");
                 if (status === "superseded") {
                     throw conflict("A newer review supersedes this finding's automatic approval. Recheck and approve it explicitly if it is still needed.");
