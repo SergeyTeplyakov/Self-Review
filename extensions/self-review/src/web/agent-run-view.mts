@@ -30,8 +30,12 @@ export interface AgentRunState {
 
 export interface RunFinding {
     id: string;
+    /** The finding's first sentence or line as inline Markdown, with each link reduced to its label. */
     title: string;
-    /** The finding body after its first sentence or line, which the row already shows as the title; empty when nothing follows. */
+    /**
+     * The rest of the finding body, which the detail shows below the row's title; empty when nothing follows.
+     * The whole body when the title dropped a link, so the link stays clickable.
+     */
     problem: string;
     category: string;
     severity: string;
@@ -120,6 +124,9 @@ function estimateView(estimate: LineEstimate | undefined): NonNullable<RunFindin
         detail: `Replaces ${replaced} added lines with an estimated ${estimate.replacementLines}: the most conservative reviewer estimate. Not a measured saving.` };
 }
 
+// An inline Markdown link; a finding row is a button, so its title cannot hold a clickable link.
+const MARKDOWN_LINK = /(?<!!)\[([^\]]*)\]\([^)]*\)/g;
+
 function findingView(thread: ReviewThread, estimatesLines: boolean, currentRevisionId: string | null, outstanding: boolean): RunFinding {
     const finding = thread.agentReview!;
     const body = (thread.messages[0]?.body ?? "").trim();
@@ -133,8 +140,8 @@ function findingView(thread: ReviewThread, estimatesLines: boolean, currentRevis
     const contributors = [...new Set(finding.contributions?.length ? finding.contributions.map((c) => c.model) : [finding.model])].filter(Boolean);
     return {
         id: thread.threadId,
-        title: first.replace(/^#+\s*/, "").replace(/`/g, ""),
-        problem: body.slice(lead.length).trim(),
+        title: first.replace(/^#+\s*/, "").replace(MARKDOWN_LINK, "$1"),
+        problem: (lead.search(MARKDOWN_LINK) >= 0 ? body : body.slice(lead.length)).trim(),
         category: finding.category === "bug" ? "Bug" : finding.category === "simplification" ? "Simplification" : finding.category === "suggestion" ? "Suggestion" : "Issue",
         severity: Object.hasOwn(FINDING_SEVERITIES, finding.severity) ? finding.severity : "unknown",
         criticality: finding.criticality ?? null,

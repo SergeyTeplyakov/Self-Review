@@ -52,6 +52,8 @@ function estimateView(estimate) {
     return { label: `${saved > 0 ? "−" : saved < 0 ? "+" : "±"}${Math.abs(saved)} lines`,
         detail: `Replaces ${replaced} added lines with an estimated ${estimate.replacementLines}: the most conservative reviewer estimate. Not a measured saving.` };
 }
+// An inline Markdown link; a finding row is a button, so its title cannot hold a clickable link.
+const MARKDOWN_LINK = /(?<!!)\[([^\]]*)\]\([^)]*\)/g;
 function findingView(thread, estimatesLines, currentRevisionId, outstanding) {
     const finding = thread.agentReview;
     const body = (thread.messages[0]?.body ?? "").trim();
@@ -65,8 +67,8 @@ function findingView(thread, estimatesLines, currentRevisionId, outstanding) {
     const contributors = [...new Set(finding.contributions?.length ? finding.contributions.map((c) => c.model) : [finding.model])].filter(Boolean);
     return {
         id: thread.threadId,
-        title: first.replace(/^#+\s*/, "").replace(/`/g, ""),
-        problem: body.slice(lead.length).trim(),
+        title: first.replace(/^#+\s*/, "").replace(MARKDOWN_LINK, "$1"),
+        problem: (lead.search(MARKDOWN_LINK) >= 0 ? body : body.slice(lead.length)).trim(),
         category: finding.category === "bug" ? "Bug" : finding.category === "simplification" ? "Simplification" : finding.category === "suggestion" ? "Suggestion" : "Issue",
         severity: Object.hasOwn(FINDING_SEVERITIES, finding.severity) ? finding.severity : "unknown",
         criticality: finding.criticality ?? null,

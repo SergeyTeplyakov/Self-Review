@@ -1250,13 +1250,14 @@ async function checkAgentReviewsScenario(context: BrowserContext, url: string, t
         const row = document.querySelector(selector);
         const box = row?.getBoundingClientRect();
         if (row && box && reveal && (box.top < 0 || box.bottom > innerHeight)) row.scrollIntoView({ block: "center" });
-        return row?.getBoundingClientRect().top ?? null;
+        return { top: row?.getBoundingClientRect().top ?? null, focused: !!row && row === document.activeElement };
     }, { selector: rowSelector(value), reveal });
     const clickInPlace = async (value: string, what: string) => {
-        const before = await rowTop(value, true);
+        const { top: before } = await rowTop(value, true);
         await runs.locator(rowSelector(value)).click();
-        const after = await rowTop(value, false);
+        const { top: after, focused } = await rowTop(value, false);
         assert.ok(before !== null && after !== null && Math.abs(after - before) < 1, `${what} keeps the clicked row in place: ${before} -> ${after}`);
+        assert.ok(focused, `${what} keeps focus on the clicked row, which stays visible`);
     };
     await clickInPlace("demo-finding-timeout", "expanding a finding");
     await clickInPlace("demo-finding-lenient", "expanding a finding below an expanded one");

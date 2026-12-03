@@ -1837,6 +1837,18 @@ test("a completed run heads its summary with counts, severities, AI credits and 
         "the detail starts with the rest of the problem; the row above shows the tags, status, title and location");
     assert.doesNotMatch(detail, /class="ar-tags"|class="ar-disposition"|<h3|<select|>Close<|Timeouts are never retried/,
         "the detail repeats no row information and offers no second status or Close button");
+    const withBody = (body: string) => {
+        app.run(`state.review.threads.find((t) => t.threadId === "required-fixed").messages[0].body = ${JSON.stringify(body)}`);
+        return app.run<string>("agentCommentsView()");
+    };
+    assert.match(withBody("`AbortSignal.timeout` rejects with a `TimeoutError`, not a ` TypeError. Retry it."),
+        /<strong class="ar-issue-title"><code>AbortSignal\.timeout<\/code> rejects with a <code>TimeoutError<\/code>, not a ` TypeError\.<\/strong>/,
+        "the title, the only copy of the first sentence, keeps its code spans and an unmatched backtick");
+    const linked = withBody("Clamp past dates per [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110). Fall back to backoff.");
+    assert.match(linked, /<strong class="ar-issue-title">Clamp past dates per RFC 9110\.<\/strong>/, "a row button shows a link's label, not its Markdown");
+    assert.match(detailOf(linked), /<h4>Problem<\/h4><div class="md"><p>Clamp past dates per <a [^>]*href="https:\/\/www\.rfc-editor\.org\/rfc\/rfc9110"[^>]*>RFC 9110<\/a>\. Fall back to backoff\.<\/p>/,
+        "when the title drops a link, Problem keeps the whole body so the link stays clickable");
+    withBody("Timeouts are never retried. A TimeoutError is not a TypeError.");
     assert.doesNotMatch(auditOf(expanded), /data-criticality=/, "a rated finding's criticality is on its row, not repeated in evidence");
     app.run('delete state.review.threads.find((t) => t.threadId === "required-fixed").agentReview.criticality');
     const unrated = app.run<string>("agentCommentsView()");

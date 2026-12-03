@@ -2163,7 +2163,7 @@ function agentRunFindingsHtml(d: AgentRunDetail): string {
             + `<span class="ar-issue-top"><span class="ar-tags">${agentRunTagsHtml(f)}${f.contributors.map((m) => agentRunChip(d, m)).join("")}`
             + (hasDraftReply(f.id) ? `<span class="ar-tag">Unposted reply</span>` : "") + `</span>`
             + `<span class="ar-disposition" title="${esc(f.dispositionNote)}">${esc(f.disposition)}</span></span>`
-            + `<strong class="ar-issue-title">${esc(f.title)}</strong><span class="ar-path">${esc(f.location)}</span></button>`
+            + `<strong class="ar-issue-title">${inline(f.title, false)}</strong><span class="ar-path">${esc(f.location)}</span></button>`
             + (selected ? agentFindingDetailHtml(d, f) : "");
     };
     const groups = d.severityGroups.map((g) => `<section class="ar-sev-group" data-severity="${esc(g.severity)}"><h3 title="Merge priority: whether this needs to be addressed before merge">${esc(g.label)} · ${g.entries.length}</h3>`
@@ -2225,7 +2225,7 @@ function agentRunSimplificationsHtml(d: AgentRunDetail): string {
         const items = d.simplificationFindings;
         return `<section class="ar-dense-simplify" aria-label="Simplification"><h3>Simplification · ${items.length ? `${items.length} agreed` : "none agreed"}</h3>${reduction}`
             + (items.length ? `<ul class="ar-simplify-list">` + items.map((f) => `<li>`
-                + `<button type="button" class="link" data-action="agent-run-show" data-value="${esc(f.id)}" title="Show this finding">${esc(f.title)}</button>`
+                + `<button type="button" class="link" data-action="agent-run-show" data-value="${esc(f.id)}" title="Show this finding">${inline(f.title, false)}</button>`
                 + ` <span class="ar-tag" data-estimate title="${esc(f.estimate!.detail)}">${esc(f.estimate!.label)}</span>`
                 + f.contributors.map((m) => agentRunChip(d, m)).join("") + `</li>`).join("") + `</ul>`
                 : `<p class="ar-subtle">${esc(d.simplificationEmpty)}</p>`)
@@ -2279,10 +2279,9 @@ function agentRunLogHtml(d: AgentRunDetail): string {
         + coverage + dropped + agentReviewSetupHtml(run) + definitions + `</details>`;
 }
 
-// Applies a page choice, re-renders, and keeps focus on the control that made it (or the finding it opened).
+// Applies a page choice, re-renders, and keeps focus on the control that made it (or, for Show, the finding it opened).
 function updateAgentRun(action: string, value: string): void {
     const s = agentRunState;
-    const previousSelection = s.selected;
     const previousModel = s.model;
     // Expanding or collapsing a finding keeps its row where it was clicked, even when another finding above it collapses.
     const rowSelector = action === "select" ? `.ar-issue[data-value="${CSS.escape(value)}"]` : "";
@@ -2312,7 +2311,8 @@ function updateAgentRun(action: string, value: string): void {
     const main = $("#main");
     const row = rowTop === undefined ? null : document.querySelector(rowSelector);
     if (main && row && rowTop !== undefined) main.scrollTop += row.getBoundingClientRect().top - rowTop;
-    const selector = action === "select" ? (s.selected ? ".ar-detail" : `.ar-issue[data-value="${CSS.escape(previousSelection)}"]`)
+    // A clicked row keeps focus, so it stays visible and toggles again from the keyboard; Tab continues into its detail.
+    const selector = action === "select" ? rowSelector
         : action === "show" ? ".ar-detail"
         : action === "run" ? "[data-agent-run]"
         : action === "model" ? `.ar-model-btn[aria-label="Filter findings by ${CSS.escape(value || previousModel)}"]`
