@@ -1233,6 +1233,7 @@ async function checkAgentReviewsScenario(context: BrowserContext, url: string, t
         await route.fulfill({ response, json });
     });
     await runs.setViewportSize({ width: WIDTH, height: 900 });
+    await runs.clock.install();
     await runs.goto(url);
     await runs.locator("#side .nav-item").first().waitFor();
     await nav(runs, "agent-comments");
@@ -1279,6 +1280,10 @@ async function checkAgentReviewsScenario(context: BrowserContext, url: string, t
         await runs.screenshot({ path: target });
         console.log(`  ${path.relative(process.cwd(), target)}`);
     }
+    // The 30-second background render replaces the list; keyboard focus stays on the expanded finding.
+    await timeoutRow.focus();
+    await runs.clock.fastForward(30_000);
+    assert.ok((await rowTop("demo-finding-timeout", false)).focused, "a background render keeps focus on the focused finding row");
     const table = runs.locator(".ar-dense-models table");
     assert.deepEqual(await table.locator("thead th").allTextContents(), ["Model", "Useful", "Simplifications", "Time", "AI credits"]);
     for (const width of [WIDTH, 900, 600, 390]) {

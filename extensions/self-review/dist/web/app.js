@@ -2800,6 +2800,9 @@ function renderMain() {
     const folds = new Map(Array.from(main.querySelectorAll("details[data-history-key]"), (d) => [d.dataset.historyKey, { open: d.open, defaultOpen: d.dataset.defaultOpen === "true" }]));
     const focused = document.activeElement?.closest("details[data-history-key]");
     const focusedKey = focused && main.contains(focused) ? focused.dataset.historyKey : undefined;
+    // An agent finding row keeps keyboard focus too; its key is the finding's stable value.
+    const focusedRow = document.activeElement?.closest(".ar-issue[data-value]");
+    const focusedRowValue = focusedRow && main.contains(focusedRow) ? focusedRow.dataset.value : undefined;
     main.innerHTML = state.view.type === "lessons" ? lessonsView() : state.view.type === "agent-comments" ? agentCommentsView()
         : state.view.type === "history" ? historyView() : overviewView();
     for (const details of Array.from(main.querySelectorAll("details[data-history-key]"))) {
@@ -2808,6 +2811,9 @@ function renderMain() {
             details.open = fold.open || (details.dataset.defaultOpen === "true" && !fold.defaultOpen);
         if (focusedKey && details.dataset.historyKey === focusedKey)
             details.querySelector("summary")?.focus();
+    }
+    if (focusedRowValue !== undefined) {
+        main.querySelector(`.ar-issue[data-value="${CSS.escape(focusedRowValue)}"]`)?.focus({ preventScroll: true });
     }
 }
 const pinnedComposers = new Map();
