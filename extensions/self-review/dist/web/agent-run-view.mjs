@@ -304,16 +304,14 @@ function runDetail(review, all, selectedRun, state) {
         run, complete, active, decided, stopping: run.state === "stopping", selectedRun, findings, filtered, selected,
         severityGroups, severityCounts, criticalityCounts, coordination, proposalTotal, groupTotal,
         // The client accepts legacy runs recorded without a start time.
-        runs: all.runs.map(({ run: r, countLabel, codeChanged, findings: own }) => ({ id: r.runId,
-            label: [r.revisionId, statusOf(r, own, all.outstanding).label, codeChanged ? "code changed" : "", r.createdAt ? r.createdAt.slice(0, 16).replace("T", " ") : "", countLabel]
+        runs: all.runs.map(({ run: r, countLabel, findings: own }) => ({ id: r.runId,
+            label: [r.revisionId, statusOf(r, own, all.outstanding).label, r.createdAt ? r.createdAt.slice(0, 16).replace("T", " ") : "", countLabel]
                 .filter(Boolean).join(" · ") })),
         open, reported, reportWithChecks,
         decisions: decisionsOf(run, selectedRun.findings),
         status: statusOf(run, selectedRun.findings, all.outstanding),
-        revisionNote: selectedRun.codeChanged
-            ? `This review covers ${run.revisionId}; current code is ${review.currentRevisionId}. Existing approvals are preserved. Each finding is checked against relevant current code before editing; a full rerun is optional.`
-            : null,
-        currentRevisionId: review.currentRevisionId,
+        // Changed code alone needs no action (each finding is rechecked before it is applied), so it only offers a rerun.
+        rerunRevisionId: selectedRun.codeChanged ? review.currentRevisionId : null,
         nextStep: active ? null : nextStepOf(run, findings),
         resolved: findings.filter((f) => f.thread.status === "resolved").length,
         useful, rated, humanRated,

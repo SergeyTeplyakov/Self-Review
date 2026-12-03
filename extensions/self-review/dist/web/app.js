@@ -1971,13 +1971,11 @@ function agentRunHtml(d) {
     const rerunDisabled = !state.agentReviewAvailable || state.startingReview || Boolean(state.review?.agentReviews?.some(isActiveAgentRun));
     const rerunTitle = rerunDisabled
         ? "Another agentic review must finish before this review can be rerun."
-        : `Start a new review on ${d.currentRevisionId}; this ${d.run.revisionId} report will remain available.`;
-    const changed = d.revisionNote
-        ? `<div class="ar-run-changed"><strong>Code changed since review</strong>`
-            + `<span>${esc(d.revisionNote)}</span>`
-            + `<button data-action="agent-review" title="${esc(rerunTitle)}"${rerunDisabled ? " disabled" : ""}>Rerun</button></div>`
+        : `Optional: review the current code (${d.rerunRevisionId}). This ${d.run.revisionId} report and its approvals stay; each finding is rechecked against current code before it is applied.`;
+    const rerun = d.rerunRevisionId
+        ? `<button class="ar-rerun" data-action="agent-review" title="${esc(rerunTitle)}"${rerunDisabled ? " disabled" : ""}>Rerun on ${esc(d.rerunRevisionId)}</button>`
         : "";
-    return `<section class="ar-run ar-dense" data-run="${esc(d.run.runId)}"><div class="ar-run-toolbar">${picker}${changed}</div>`
+    return `<section class="ar-run ar-dense" data-run="${esc(d.run.runId)}"><div class="ar-run-toolbar">${picker}${rerun}</div>`
         + agentRunHeadHtml(d) + agentRunModelsHtml(d, agentRunState.model, {
         escape: esc,
         formatDuration,

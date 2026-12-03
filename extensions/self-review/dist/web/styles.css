@@ -238,7 +238,7 @@ button.agent-activity-close:hover { background: var(--mr-subtle); color: var(--m
 .ar-run-picker { display: flex; align-items: center; gap: 8px; color: var(--mr-muted); font-size: 12px; min-width: 0; max-width: 100%; }
 .ar-run-picker select { max-width: min(100%, 440px); min-width: 0; background: var(--mr-bg); color: var(--mr-fg); border: 1px solid var(--mr-border); border-radius: 6px; padding: 6px; }
 .ar-run-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
-.ar-run-changed { display: flex; flex: 1 1 480px; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px 12px; color: var(--mr-muted); font-size: 12px; }
+.ar-rerun { margin-left: auto; }
 .ar-run-state { font-weight: 600; color: var(--mr-fg); }
 .ar-run-state[data-state="completed"] { color: var(--mr-green); }
 .ar-run-state[data-state="fixing"], .ar-run-state[data-state="fixes-queued"], .ar-run-state[data-state="triaging"] { color: var(--mr-accent); }

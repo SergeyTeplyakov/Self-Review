@@ -1240,7 +1240,7 @@ async function checkAgentReviewsScenario(context: BrowserContext, url: string, t
     assert.equal(await runs.locator('.ar-run-state[data-state="fixing"]').innerText(), "Fixes in progress");
     assert.equal(await runs.locator(".ar-critcounts").innerText(), "Criticality: 1 High · 1 Medium · 4 Low");
     assert.equal(await runs.locator('.ar-issue[data-value="demo-finding-timeout"] .ar-tag[data-criticality="high"]').innerText(), "Criticality: High");
-    assert.match(await runs.locator(".ar-run-changed").innerText(), /Code changed since review/);
+    assert.match(await runs.locator(".ar-run-toolbar .ar-rerun").innerText(), /^Rerun on r\d+$/);
     assert.equal(await runs.locator('.ar-run-state[data-state="outdated"]').count(), 0);
     assert.match(await runs.locator(".ar-dense-head").innerText(), /Simplification: Estimated [\d.]+% fewer added lines/);
     const rowSelector = (value: string) => `.ar-issue[data-value="${value}"]`;

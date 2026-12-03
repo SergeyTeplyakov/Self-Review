@@ -116,7 +116,7 @@ These are the meanings the page relies on; a layout change must not alter them.
 Missing evidence gets a compact "Not recorded" or "Not measured", not a zero
 and not a fabricated percentage. Findings identify their reviewed revision;
 their code is not silently presented as the current checkout. A completed run
-keeps its result with a separate **Code changed since review** note. Applicability
+keeps its result after code changes, with only an optional **Rerun on rN**. Applicability
 is rechecked per finding against relevant code and contracts, not inferred
 from revision or anchor changes. **To address** and **Addressed** separate
 remaining work from reported outcomes without closing discussions.

@@ -1506,7 +1506,7 @@ test("failed and withdrawn history never looks pending, while an older live run 
     assert.match(top(), /Last review failed · r0/);
     assert.doesNotMatch(top(), /0 queued · 0 running/);
     assert.doesNotMatch(page(), /No review has run on/);
-    assert.match(page(), /<option value="direct" selected>r0 · Failed · code changed · 0\/0 discussions<\/option><option value="stopped">r0 · Stopped · code changed · 0\/0 discussions<\/option>/,
+    assert.match(page(), /<option value="direct" selected>r0 · Failed · 0\/0 discussions<\/option><option value="stopped">r0 · Stopped · 0\/0 discussions<\/option>/,
         "the newest run is shown first; older runs are picked from the list");
     assert.match(page(), /class="ar-run-state" data-state="failed">Failed<\/strong>/);
     app.run('agentRunState.runId = "stopped"');
@@ -1541,8 +1541,8 @@ test("a failed replacement keeps the last completed run's work in the picker and
     const option = () => page().match(/<option value="with-comments"[^>]*>([^<]*)<\/option>/)?.[1];
     const pill = () => page().match(/<span class="ar-pill"[^>]*>([^<]*)<\/span>/)?.[1];
     assert.doesNotMatch(page(), /No review has run on/);
-    assert.match(page(), /<option value="newer" selected>r23 · Failed · code changed · 0\/0 discussions<\/option>/, "the newest run is shown first without losing its actual result");
-    assert.equal(option(), "r23 · Needs attention · code changed · 2/3 discussions", "an older run with outstanding findings stands out in the picker");
+    assert.match(page(), /<option value="newer" selected>r23 · Failed · 0\/0 discussions<\/option>/, "the newest run is shown first without losing its actual result");
+    assert.equal(option(), "r23 · Needs attention · 2/3 discussions", "an older run with outstanding findings stands out in the picker");
     app.run('agentRunState.runId = "with-comments"');
     assert.equal(pill(), "2/3 discussions");
     assert.match(page(), /data-value="f1".*data-value="f2".*data-value="f3"[^>]*>.*?<span class="ar-disposition"[^>]*>Closed<\/span>/s, "closed findings follow open ones");
@@ -1551,12 +1551,12 @@ test("a failed replacement keeps the last completed run's work in the picker and
     app.run('agentRunState.filter = "all"');
     threads[0]!.status = "resolved";
     assert.equal(pill(), "1/3 discussions");
-    assert.equal(option(), "r23 · Needs attention · code changed · 1/3 discussions");
+    assert.equal(option(), "r23 · Needs attention · 1/3 discussions");
     threads[1]!.status = "closed";
     assert.equal(pill(), "0/3 discussions");
-    assert.equal(option(), "r23 · Completed · code changed · 0/3 discussions", "closing findings retains both the total and the code-change note");
+    assert.equal(option(), "r23 · Completed · 0/3 discussions", "closing findings retains the total");
     threads[0]!.status = "active";
-    assert.equal(option(), "r23 · Needs attention · code changed · 1/3 discussions", "a reopened finding marks its run again");
+    assert.equal(option(), "r23 · Needs attention · 1/3 discussions", "a reopened finding marks its run again");
     (threads[0]!.messages as unknown[]).push({ author: "agent", outcome: "changed", body: "Added the timeout.", verification: "Timeout regression passed." });
     const disposition = () => page().match(/data-value="f1".*?<span class="ar-disposition"[^>]*>([^<]*)<\/span>/s)?.[1];
     assert.equal(disposition(), "Fixed", "legacy open thread status does not add another completion step to a reported fix");
@@ -2349,10 +2349,10 @@ test("a finished review retains its report after edits and shows remaining fix w
     assert.doesNotMatch(html, /No review has run on|Status: Outdated|data-state="outdated"/);
     assert.match(html, /class="ar-run-picker">Review <select/);
     assert.match(html, /class="ar-run-state" data-state="needs-attention">Needs attention<\/strong>/);
-    assert.match(html, /Code changed since review/);
-    assert.match(html, /This review covers r1; current code is r2\. Existing approvals are preserved\./);
+    assert.doesNotMatch(html, /Code changed since review|This review covers r1/, "changed code alone is not presented as something to act on");
+    assert.doesNotMatch(html, /code changed ·/, "the picker does not repeat it either");
     assert.doesNotMatch(html, /Findings cannot be applied to changed code/);
-    assert.match(html, /data-action="agent-review"[^>]*>Rerun<\/button>/);
+    assert.match(html, /class="ar-rerun" data-action="agent-review"[^>]*>Rerun on r2<\/button>/);
     assert.match(html, /data-action="agent-apply-findings"[^>]*>Recheck &amp; apply 2 findings<\/button>/);
     assert.equal((html.match(/data-outdated/g) ?? []).length, 2, "each finding needing rechecking is tagged on its row");
     assert.match(html, /Recheck · r1/);
