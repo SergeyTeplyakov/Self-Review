@@ -25,6 +25,7 @@ const reviewCommands = await loadModule<typeof import("../src/web/review-command
 const agentReviewsViewModule = await loadModule<typeof import("../src/web/agent-reviews-view.mjs")>("../dist/web/agent-reviews-view.mjs");
 const agentRunViewModule = await loadModule<typeof import("../src/web/agent-run-view.mjs")>("../dist/web/agent-run-view.mjs");
 const agentRunModelsModule = await loadModule<typeof import("../src/web/agent-run-models.mjs")>("../dist/web/agent-run-models.mjs");
+const markdownInlineModule = await loadModule<typeof import("../src/web/markdown-inline.mjs")>("../dist/web/markdown-inline.mjs");
 const threadViewModule = await loadModule<typeof import("../src/web/thread-view.mjs")>("../dist/web/thread-view.mjs");
 const completionGuidance = await loadModule<typeof import("../src/lib/completion-guidance.mjs")>("../dist/lib/completion-guidance.mjs");
 const reviewWatcher = await loadModule<typeof import("../src/lib/review-watcher.mjs")>("../dist/lib/review-watcher.mjs");
@@ -56,6 +57,7 @@ export const { REVIEW_COMMANDS, reviewCommandSuggestions, parseReviewCommand } =
 export const { agentReviewsView, FINDING_SEVERITIES, findingApproval, isActiveAgentRun } = agentReviewsViewModule;
 export const { agentRunView, CRITICALITY_LABELS, FIX_POLICY_LABELS, isAgentRunFilter } = agentRunViewModule;
 export const { agentRunModelsHtml, setAgentRunModel } = agentRunModelsModule;
+export const { markdownLead } = markdownInlineModule;
 export const { discussionCountView, sidebarCounts, sumDiscussionCounts, threadView } = threadViewModule;
 
 // The renderer VM resolves each app.js import by its module specifier, so a wrong-module import fails here as in the browser.
@@ -66,6 +68,7 @@ export const rendererModuleExports: Readonly<Record<string, Readonly<Record<stri
     "./agent-reviews-view.mjs": agentReviewsViewModule,
     "./agent-run-view.mjs": agentRunViewModule,
     "./agent-run-models.mjs": agentRunModelsModule,
+    "./markdown-inline.mjs": markdownInlineModule,
     "./thread-view.mjs": threadViewModule,
 };
 export const { completionHooks, COMPLETION_REVIEW_GUIDANCE } = completionGuidance;

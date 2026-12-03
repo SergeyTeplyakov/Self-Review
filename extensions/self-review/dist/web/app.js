@@ -7,6 +7,7 @@ import { agentReviewsView, FINDING_SEVERITIES, findingApproval, isActiveAgentRun
 import { agentRunView, CRITICALITY_LABELS, FIX_POLICY_LABELS, isAgentRunFilter } from "./agent-run-view.mjs";
 import { agentRunModelsHtml, setAgentRunModel } from "./agent-run-models.mjs";
 import { discussionCountView, sidebarCounts, sumDiscussionCounts, threadView } from "./thread-view.mjs";
+import { closingCodeRun, closingInlineDelimiter, MD_RENDER_DESTINATION, MD_RENDER_TOKENS } from "./markdown-inline.mjs";
 function isRecord(value) {
     return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -724,40 +725,6 @@ function highlightFile(file) {
     }));
     highlightedFiles.set(file, rows);
     return rows;
-}
-const MD_RENDER_TOKENS = /\\[!-\/:-@[-`{-~]|`+|\*\*|!?\[/g;
-const MD_RENDER_DESTINATION = /\((?:<((?:\\[!-\/:-@[-`{-~]|[^\\<>\r\n])*)>|((?:\\[!-\/:-@[-`{-~]|[^\\<>()\s]|\((?:\\[!-\/:-@[-`{-~]|[^\\<>()\s])*\))*))(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)/y;
-function closingCodeRun(text, from, length) {
-    const runs = /`+|\n/g;
-    runs.lastIndex = from;
-    for (let run = runs.exec(text); run && run[0] !== "\n"; run = runs.exec(text)) {
-        if (run[0].length === length)
-            return run;
-    }
-    return null;
-}
-function closingInlineDelimiter(text, from, kind) {
-    const delimiters = /\\[!-\/:-@[-`{-~]|`+|\*\*|[\[\]\n]/g;
-    delimiters.lastIndex = from;
-    let depth = 1;
-    for (let match = delimiters.exec(text); match && match[0] !== "\n"; match = delimiters.exec(text)) {
-        const [token] = match;
-        if (token.startsWith("`")) {
-            const close = closingCodeRun(text, delimiters.lastIndex, token.length);
-            if (close)
-                delimiters.lastIndex = close.index + close[0].length;
-        }
-        else if (kind === "bold" && token === "**") {
-            return match.index;
-        }
-        else if (kind === "label") {
-            if (token === "[")
-                depth++;
-            if (token === "]" && --depth === 0)
-                return match.index;
-        }
-    }
-    return -1;
 }
 function externalMarkdownUrl(destination) {
     let decoder;

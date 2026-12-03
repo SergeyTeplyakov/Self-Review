@@ -1848,6 +1848,18 @@ test("a completed run heads its summary with counts, severities, AI credits and 
     assert.match(linked, /<strong class="ar-issue-title">Clamp past dates per RFC 9110\.<\/strong>/, "a row button shows a link's label, not its Markdown");
     assert.match(detailOf(linked), /<h4>Problem<\/h4><div class="md"><p>Clamp past dates per <a [^>]*href="https:\/\/www\.rfc-editor\.org\/rfc\/rfc9110"[^>]*>RFC 9110<\/a>\. Fall back to backoff\.<\/p>/,
         "when the title drops a link, Problem keeps the whole body so the link stays clickable");
+    const bracketed = withBody("Calls `handlers[key](input)` without a guard. Check membership first.");
+    assert.match(bracketed, /<strong class="ar-issue-title">Calls <code>handlers\[key\]\(input\)<\/code> without a guard\.<\/strong>/,
+        "a code span that looks like a link stays code");
+    assert.match(detailOf(bracketed), /<h4>Problem<\/h4><div class="md"><p>Check membership first\.<\/p>/);
+    assert.match(withBody("Use `a. b` here. Then more."), /<strong class="ar-issue-title">Use <code>a\. b<\/code> here\.<\/strong>/,
+        "a sentence ends outside code spans only");
+    const nested = withBody("Bounds-check [array[i]](https://example.test/arrays) before reading. Otherwise it throws.");
+    assert.match(nested, /<strong class="ar-issue-title">Bounds-check array\[i\] before reading\.<\/strong>/, "a label may hold brackets");
+    assert.match(detailOf(nested), /<h4>Problem<\/h4><div class="md"><p>Bounds-check <a [^>]*href="https:\/\/example\.test\/arrays"[^>]*>array\[i\]<\/a> before reading\. Otherwise it throws\.<\/p>/);
+    const dotted = withBody("See [e.g. retry policy](https://example.test/policy) before retrying. Rest.");
+    assert.match(dotted, /<strong class="ar-issue-title">See e\.g\. retry policy before retrying\.<\/strong>/, "a sentence ends outside link labels only");
+    assert.match(detailOf(dotted), /<h4>Problem<\/h4><div class="md"><p>See <a [^>]*href="https:\/\/example\.test\/policy"[^>]*>e\.g\. retry policy<\/a> before retrying\. Rest\.<\/p>/);
     withBody("Timeouts are never retried. A TimeoutError is not a TypeError.");
     assert.doesNotMatch(auditOf(expanded), /data-criticality=/, "a rated finding's criticality is on its row, not repeated in evidence");
     app.run('delete state.review.threads.find((t) => t.threadId === "required-fixed").agentReview.criticality');

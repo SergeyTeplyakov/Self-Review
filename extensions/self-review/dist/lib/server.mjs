@@ -29,6 +29,7 @@ const STATIC = {
     "/agent-reviews-view.mjs": ["agent-reviews-view.mjs", "text/javascript; charset=utf-8"],
     "/agent-run-view.mjs": ["agent-run-view.mjs", "text/javascript; charset=utf-8"],
     "/agent-run-models.mjs": ["agent-run-models.mjs", "text/javascript; charset=utf-8"],
+    "/markdown-inline.mjs": ["markdown-inline.mjs", "text/javascript; charset=utf-8"],
     "/thread-view.mjs": ["thread-view.mjs", "text/javascript; charset=utf-8"],
 };
 const ASSET_FILES = [...new Set(Object.values(STATIC).map(([file]) => file))];

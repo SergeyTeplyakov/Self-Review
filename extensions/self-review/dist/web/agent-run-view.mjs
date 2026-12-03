@@ -1,5 +1,6 @@
 import { agentReviewsView, FINDING_SEVERITIES, findingApproval, findingResolution, isActiveAgentRun } from "./agent-reviews-view.mjs";
 import { CRITICALITY_LEVELS, lineSavings, discussesFindings } from "./contracts.mjs";
+import { markdownLead } from "./markdown-inline.mjs";
 export const FIX_POLICY_LABELS = {
     auto: "Apply all eligible findings",
     required: "Apply Required and Critical findings only",
@@ -52,13 +53,11 @@ function estimateView(estimate) {
     return { label: `${saved > 0 ? "−" : saved < 0 ? "+" : "±"}${Math.abs(saved)} lines`,
         detail: `Replaces ${replaced} added lines with an estimated ${estimate.replacementLines}: the most conservative reviewer estimate. Not a measured saving.` };
 }
-// An inline Markdown link; a finding row is a button, so its title cannot hold a clickable link.
-const MARKDOWN_LINK = /(?<!!)\[([^\]]*)\]\([^)]*\)/g;
 function findingView(thread, estimatesLines, currentRevisionId, outstanding) {
     const finding = thread.agentReview;
     const body = (thread.messages[0]?.body ?? "").trim();
-    const lead = body.split(/\r?\n|(?<=[.!?])\s+/, 1)[0];
-    const first = lead || "Finding description not recorded";
+    // A finding row is a button, so its title cannot hold a clickable link.
+    const lead = markdownLead(body);
     const anchor = thread.anchor;
     const lines = anchor?.selectedLines?.length ? anchor.selectedLines : anchor?.hunkText?.split("\n") ?? [];
     const resolution = findingResolution(thread);
@@ -67,8 +66,8 @@ function findingView(thread, estimatesLines, currentRevisionId, outstanding) {
     const contributors = [...new Set(finding.contributions?.length ? finding.contributions.map((c) => c.model) : [finding.model])].filter(Boolean);
     return {
         id: thread.threadId,
-        title: first.replace(/^#+\s*/, "").replace(MARKDOWN_LINK, "$1"),
-        problem: (lead.search(MARKDOWN_LINK) >= 0 ? body : body.slice(lead.length)).trim(),
+        title: lead.title.replace(/^#+\s*/, "") || "Finding description not recorded",
+        problem: lead.droppedLink ? body : lead.rest,
         category: finding.category === "bug" ? "Bug" : finding.category === "simplification" ? "Simplification" : finding.category === "suggestion" ? "Suggestion" : "Issue",
         severity: Object.hasOwn(FINDING_SEVERITIES, finding.severity) ? finding.severity : "unknown",
         criticality: finding.criticality ?? null,

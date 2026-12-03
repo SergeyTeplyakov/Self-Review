@@ -93,6 +93,7 @@ test("the installation-shaped distribution contains executable modules and all b
         "dist/web/app.js",
         "dist/web/agent-reviews-view.mjs",
         "dist/web/agent-run-models.mjs",
+        "dist/web/markdown-inline.mjs",
         "dist/web/thread-view.mjs",
         "dist/web/contracts.mjs",
         "dist/web/index.html",
