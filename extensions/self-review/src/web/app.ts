@@ -6,9 +6,12 @@ import { REVIEW_COMMANDS, reviewCommandSuggestions } from "./review-commands.mjs
 import { agentReviewsView, FINDING_SEVERITIES, findingApproval, isActiveAgentRun } from "./agent-reviews-view.mjs";
 import { agentRunView, CRITICALITY_LABELS, FIX_POLICY_LABELS, isAgentRunFilter } from "./agent-run-view.mjs";
 import { agentRunModelsHtml, setAgentRunModel } from "./agent-run-models.mjs";
-import { discussionCountView, sidebarCounts, sumDiscussionCounts, threadView } from "./thread-view.mjs";
+import {
+    categoryLabel, discussionCountView, lessonStatus, lessonStatusTitle, lineLabel, locationLabel as locLabel,
+    sidebarCounts, sumDiscussionCounts, threadView,
+} from "./thread-view.mjs";
 import { closingCodeRun, closingInlineDelimiter, MD_RENDER_DESTINATION, MD_RENDER_TOKENS } from "./markdown-inline.mjs";
-import type { DiscussionCounts } from "./thread-view.mjs";
+import type { DeliveryNoticeView, DiscussionCounts, MessageView, ThreadView, ThreadViewContext } from "./thread-view.mjs";
 import type { AgentRunDetail, AgentRunState, RunFinding } from "./agent-run-view.mjs";
 import type { AgentCommentsView, AgentReviewsView, ModelProposal } from "./agent-reviews-view.mjs";
 import type { InstructionMapping, PullRequestInfo, PullRequestStatus, ReviewCompletion, ReviewScope, TriageMode } from "../../types/contracts.js";
@@ -577,14 +580,6 @@ function parseSkillCatalog(value: unknown): SkillCatalog {
 const TOKEN = new URLSearchParams(location.search).get("t") ?? "";
 // The Agent reviews page's selection: which run, filter, model and finding the user picked.
 const agentRunState: AgentRunState = { runId: "", filter: "all", model: "", selected: "" };
-const STATUSES: ThreadStatus[] = ["active", "resolved", "wontfix", "closed"];
-const STALE_QUEUE_MS = 120000;
-const FINDING_ASSESSMENTS: Record<string, string> = { confirmed: "Confirmed", "pre-existing": "Pre-existing", rejected: "Rejected", unverified: "Unverified" };
-// Singular and plural labels; "issue" is the category older runs used for bugs and suggestions alike.
-const FINDING_CATEGORIES: Record<string, [string, string]> = {
-    bug: ["bug", "bugs"], suggestion: ["suggestion", "suggestions"], simplification: ["simplification", "simplifications"], issue: ["issue", "issues"],
-};
-const categoryLabel = (category: string) => FINDING_CATEGORIES[category]?.[0] ?? category;
 
 const state: State = {
     review: null,
@@ -642,11 +637,6 @@ const DELIVERY: Record<DeliveryMode, { label: string; pill: string; hint: string
     batch: { label: "Batch into a review", pill: "Batch", hint: "Comments wait as drafts until you submit the review, then Copilot addresses them together in one pass." },
     ask: { label: "Ask for each review", pill: "Ask", hint: "The first time you comment on a review, choose whether to send each comment now or batch them." },
 };
-const LESSON_STATUSES: Record<"proposed" | "saved" | "declined", string> = {
-    proposed: "Proposed by Copilot and not saved yet.",
-    saved: "Saved as a guideline for future work.",
-    declined: "Declined; not saved.",
-};
 const scopeOf = (review: Review | null) => (review?.scope === "pending" ? "pending" : "all");
 const scopeLabel = (scope: ReviewScope) => (scope === "pending" ? "pending changes" : "all changes");
 const autoSaveLearnedRules = () => state.settings?.autoSaveLearnedRules === true;
@@ -665,10 +655,9 @@ function deliveryMode() {
 }
 const draftMessages = () => (state.review?.threads ?? []).flatMap((t) => t.messages).filter((m) => m.author === "user" && m.delivery?.state === "draft");
 // Lessons recorded before statuses existed were saved by definition.
-const lessonStatus = (lesson: Lesson): "proposed" | "saved" | "declined" => (lesson.status === "proposed" || lesson.status === "declined" || lesson.status === "saved" ? lesson.status : "saved");
 const lessonBadge = (lesson: Lesson) => {
     const status = lessonStatus(lesson);
-    return `<span class="badge lesson-${status}" title="${esc(LESSON_STATUSES[status])}">${status}</span>`;
+    return `<span class="badge lesson-${status}" title="${esc(lessonStatusTitle(status))}">${status}</span>`;
 };
 
 const $ = (sel: string, root: Document | Element = document): HTMLElement | null => root.querySelector<HTMLElement>(sel);
@@ -1289,7 +1278,7 @@ function setDraftImages(key: string, ids: string[]): void {
     if (ids.length) localStorage.setItem(draftImageKey(key), JSON.stringify(ids));
     else localStorage.removeItem(draftImageKey(key));
 }
-function imagesHtml(ids: string[], key?: string, disabled = false): string {
+function imagesHtml(ids: readonly string[], key?: string, disabled = false): string {
     if (!ids.length) return "";
     return `<div class="comment-images">${ids.map((id, i) => {
         const label = `Attached image ${i + 1}`;
@@ -1483,16 +1472,47 @@ function isPlaced(thread: ReviewThread): boolean {
     return placeThread(thread, fileOf(thread.location?.path)) !== null;
 }
 
-function lineLabel(loc: Partial<ReviewLocation> | null | undefined): string {
-    if (!loc || loc.startLine == null) return "";
-    return loc.startLine === loc.endLine ? `L${loc.startLine}` : `L${loc.startLine}–${loc.endLine}`;
-}
-
-function locLabel(thread: ReviewThread): string {
-    const loc: Partial<ReviewLocation> = thread.location ?? thread.anchor ?? {};
-    if (thread.kind === "overview") return "Overall";
-    if (thread.kind === "file") return loc.path ?? "";
-    return `${loc.path ?? ""} ${lineLabel(loc)}${loc.side === "old" ? " (old)" : ""}`;
+function threadViewContext(viewType: View["type"] = state.view.type): ThreadViewContext {
+    const review = state.review;
+    const threads = review?.threads ?? [];
+    const showLocationThreadIds = viewType === "agent-comments" ? threads.map((thread) => thread.threadId)
+        : viewType === "overview" ? threads.filter((thread) =>
+            thread.status !== "active" || (thread.kind !== "overview" && !isPlaced(thread)),
+        ).map((thread) => thread.threadId)
+        : [];
+    const replyComposers = Object.fromEntries(threads.map((thread) => {
+        const key = replyKey(thread.threadId);
+        const pending = state.pending.get(key);
+        return [thread.threadId, {
+            draft: getDraft(key),
+            imageIds: getDraftImages(key),
+            open: state.open.has(key),
+            batching: deliveryMode() !== "immediate",
+            pending: Boolean(pending),
+            sending: Boolean(pending?.sending),
+            uploading: imageUploads.has(key),
+            error: pending?.error,
+            revisionId: review?.currentRevisionId,
+        }];
+    }));
+    const approvals = Object.fromEntries(threads.flatMap((thread) => thread.agentReview
+        ? [[thread.threadId, findingApproval(thread, review?.currentRevisionId)]]
+        : []));
+    return {
+        placedThreadIds: threads.filter(isPlaced).map((thread) => thread.threadId),
+        showLocationThreadIds,
+        currentRevisionId: review?.currentRevisionId,
+        collapsedThreadIds: [...state.collapsedThreads],
+        expandedThreadIds: [...state.expanded],
+        pendingStatuses: Object.fromEntries(state.statusUpdates),
+        pendingUsefulnessThreadIds: [...state.usefulnessUpdates],
+        approvingThreadIds: [...state.approving],
+        approvals,
+        busy: state.busy,
+        now: Date.now(),
+        replyComposers,
+        lessons: review?.lessons ?? [],
+    };
 }
 
 const STATUS_LETTER: Record<DiffFile["status"], string> = { modified: "M", added: "A", deleted: "D", renamed: "R" };
@@ -2016,15 +2036,15 @@ const currentAgentReviews = (): AgentReviewsView | null => state.review ? agentR
 
 // One run at a time: a summary strip, a per-model table, findings grouped by merge priority with an inline detail,
 // simplifications, and a collapsed review log. agentRunView decides every figure; this only renders it.
-function agentCommentsView(): string {
+function agentCommentsView(context: ThreadViewContext = threadViewContext("agent-comments")): string {
     const review = state.review;
     if (!review) return "";
     const page = agentRunView(review, agentRunState, hasDraftReply);
     const orphans = page.reviews.orphans
         ? `<h3>Other agent comments</h3><p class="muted">Findings from runs that are no longer recorded.</p>`
-            + agentRunCommentsHtml(page.reviews.orphans, `agent-closed-orphans:${review.reviewId}`)
+            + agentRunCommentsHtml(page.reviews.orphans, `agent-closed-orphans:${review.reviewId}`, context)
         : "";
-    const body = page.detail ? agentRunHtml(page.detail)
+    const body = page.detail ? agentRunHtml(page.detail, context)
         : page.reviews.runs.length ? "" : `<p class="muted">No agentic review has run yet.</p>`;
     return `<h2>Agent reviews</h2>${body}${orphans}`;
 }
@@ -2049,7 +2069,7 @@ function agentRunTagsHtml(f: RunFinding): string {
         + tag(confidence, f.confidenceNote, f.confidence === "unknown" ? "" : ` data-level="${f.confidence}"`);
 }
 
-function agentRunHtml(d: AgentRunDetail): string {
+function agentRunHtml(d: AgentRunDetail, context: ThreadViewContext): string {
     const picker = `<label class="ar-run-picker">Review <select data-agent-run aria-label="Review run">`
         + d.runs.map((r) => `<option value="${esc(r.id)}"${r.id === d.run.runId ? " selected" : ""}>${esc(r.label)}</option>`).join("")
         + `</select></label>`;
@@ -2067,7 +2087,7 @@ function agentRunHtml(d: AgentRunDetail): string {
             formatCredits,
             modelActivity: (model) => modelActivity(d.run, model),
             sessionRoleActivity: (role) => sessionRoleActivity(d.run, role),
-        }) + agentRunFindingsHtml(d) + agentRunSimplificationsHtml(d) + agentRunLogHtml(d)
+        }) + agentRunFindingsHtml(d, context) + agentRunSimplificationsHtml(d, context) + agentRunLogHtml(d)
         + `</section>`;
 }
 
@@ -2113,7 +2133,7 @@ function agentNextStepHtml(d: AgentRunDetail): string {
         + `<p>${esc(step.reason)}</p>${apply || always ? `<div class="ar-next-actions">${apply}${always}</div>` : ""}</section>`;
 }
 
-function agentRunFindingsHtml(d: AgentRunDetail): string {
+function agentRunFindingsHtml(d: AgentRunDetail, context: ThreadViewContext): string {
     const s = agentRunState;
     if (!d.findings.length) {
         const text = d.complete ? "Consensus published no findings."
@@ -2134,7 +2154,7 @@ function agentRunFindingsHtml(d: AgentRunDetail): string {
             + (hasDraftReply(f.id) ? `<span class="ar-tag">Unposted reply</span>` : "") + `</span>`
             + `<span class="ar-disposition" title="${esc(f.dispositionNote)}">${esc(f.disposition)}</span></span>`
             + `<strong class="ar-issue-title">${inline(f.title, false)}</strong><span class="ar-path">${esc(f.location)}</span></button>`
-            + (selected ? agentFindingDetailHtml(d, f) : "");
+            + (selected ? agentFindingDetailHtml(d, f, context) : "");
     };
     const groups = d.severityGroups.map((g) => `<section class="ar-sev-group" data-severity="${esc(g.severity)}"><h3 title="Merge priority: whether this needs to be addressed before merge">${esc(g.label)} · ${g.entries.length}</h3>`
         + g.entries.map(row).join("") + `</section>`).join("");
@@ -2145,11 +2165,12 @@ function agentRunFindingsHtml(d: AgentRunDetail): string {
 
 const EVIDENCE_LABELS = [["source", "Source / requirement"], ["baseline", "Baseline comparison"], ["validation", "Validation / limits"]] as const;
 
-function agentFindingDetailHtml(d: AgentRunDetail, f: RunFinding): string {
+function agentFindingDetailHtml(d: AgentRunDetail, f: RunFinding, context: ThreadViewContext): string {
     const t = f.thread;
+    const view = threadView(t, context);
     const finding = t.agentReview!;
     const triage = finding.triage;
-    const discussion = t.messages.slice(1).filter((m) => m !== f.resolution);
+    const discussion = view.messages.slice(1).filter((message) => message.message !== f.resolution);
     const jump = t.anchor?.path
         ? ` · <button class="link" data-action="jump" data-thread="${esc(f.id)}" title="${esc(`Show ${f.location} in the diff`)}">Show in the diff</button>` : "";
     const code = `<section class="ar-code"><h4>${esc(f.codeLabel)} <span>${esc(f.revision)}${jump}</span></h4>`
@@ -2174,10 +2195,10 @@ function agentFindingDetailHtml(d: AgentRunDetail, f: RunFinding): string {
     // The row above already shows the tags, status, title and location, so the detail starts with the rest of the problem.
     return `<section class="ar-detail" data-thread-id="${esc(f.id)}" aria-label="Finding detail">`
         + (f.problem ? `<section><h4>Problem</h4>${md(f.problem)}</section>` : "") + code + fix
-        + (triage ? `<p class="review-summary"><strong>Child discussion · ${triage.decision === "ask" ? "Needs your input" : triage.decision === "fix" ? "Recommend fixing" : "Skip"}</strong>: ${esc(triage.reason)}</p>` : "")
-        + findingActionsHtml(t) + evidence
+        + (view.triage ? `<p class="review-summary"><strong>Child discussion · ${esc(view.triage.label)}</strong>: ${esc(view.triage.reason)}</p>` : "")
+        + findingActionsHtml(view) + evidence
         + (discussion.length ? `<section class="ar-discussion"><h4>Discussion</h4>${discussion.map(messageHtml).join("")}</section>` : "")
-        + composerHtml(replyKey(f.id), { placeholder: "Reply…" })
+        + composerHtml(replyKey(f.id), { placeholder: "Reply…" }, view.composer)
         + `</section>`;
 }
 
@@ -2188,7 +2209,7 @@ function agentRunProposalHtml(d: AgentRunDetail, p: ModelProposal, named: boolea
         + (p.evidence ? `<details><summary>Evidence</summary>${EVIDENCE_LABELS.map(([key, label]) => p.evidence?.[key] ? `<h4>${label}</h4>${md(p.evidence[key])}` : "").join("")}</details>` : "");
 }
 
-function agentRunSimplificationsHtml(d: AgentRunDetail): string {
+function agentRunSimplificationsHtml(d: AgentRunDetail, context: ThreadViewContext): string {
     if (!d.hasSimplification) return "";
     const reduction = `<p class="ar-subtle">${esc(d.reduction.label)}. ${esc(d.reduction.detail)}</p>`;
     if (d.run.unifiedSimplification) {
@@ -2216,7 +2237,10 @@ function agentRunSimplificationsHtml(d: AgentRunDetail): string {
         + (unvoted.length ? `<details class="ar-opportunity" data-history-key="${esc(`ar-pony:${d.run.runId}:unvoted`)}">`
             + `<summary>Reported, not voted · ${unvoted.length} proposal${unvoted.length === 1 ? "" : "s"}</summary>`
             + unvoted.map((p) => agentRunProposalHtml(d, p, true)).join("") + `</details>` : "")
-        + (report ? `<h4 class="ar-report-head">Simplification report</h4>${threadHtml(report)}` : "")
+        + (report ? `<h4 class="ar-report-head">Simplification report</h4>${threadHtml(report, {
+            ...context,
+            showLocationThreadIds: context.showLocationThreadIds.filter((id) => id !== report.threadId),
+        })}` : "")
         + `</section>`;
 }
 
@@ -2297,14 +2321,14 @@ function updateAgentRun(action: string, value: string): void {
 }
 
 // Open findings first, then the resolved and closed ones in a fold that remembers being opened.
-function agentRunCommentsHtml(comments: AgentCommentsView, key: string): string {
+function agentRunCommentsHtml(comments: AgentCommentsView, key: string, context: ThreadViewContext): string {
     const closed = comments.closed.length
         ? `<details class="agent-review-closed" data-history-key="${esc(key)}" data-default-open="${comments.closedExpanded}"${comments.closedExpanded ? " open" : ""}>`
             + `<summary>${countOf(comments.closed.length, "resolved or closed comment")}</summary>`
-            + comments.closed.map((thread) => threadHtml(thread, { showLocation: true })).join("")
+            + comments.closed.map((thread) => threadHtml(thread, context)).join("")
             + `</details>`
         : "";
-    return comments.open.map((thread) => threadHtml(thread, { showLocation: true })).join("") + closed;
+    return comments.open.map((thread) => threadHtml(thread, context)).join("") + closed;
 }
 
 function agentReviewButtonHtml(): string {
@@ -2915,14 +2939,14 @@ function renderMain(): void {
     if (state.view.type === "file") {
         const file = displayFile(state.view.path);
         if (file) {
-            main.innerHTML = fileView(file);
+            main.innerHTML = fileView(file, {}, threadViewContext("file"));
             return;
         }
         state.view = { type: "overview" };
     }
     if (state.view.type === "folder") {
         if (filesUnder(state.view.path).length) {
-            main.innerHTML = folderView(state.view.path);
+            main.innerHTML = folderView(state.view.path, threadViewContext("folder"));
             return;
         }
         state.view = { type: "overview" };
@@ -3047,20 +3071,23 @@ function pinComposers(): void {
 
 function composerHtml(key: string, {
     label, placeholder, kind, path, side, startLine, endLine, alwaysOpen, revisionId,
-}: ComposerOptions): string {
-    const draft = getDraft(key);
-    const images = getDraftImages(key);
-    const uploading = imageUploads.has(key);
+}: ComposerOptions, composerView?: ThreadView["composer"]): string {
+    const draft = composerView?.draft ?? getDraft(key);
+    const images = composerView?.imageIds ?? getDraftImages(key);
+    const uploading = composerView?.uploading ?? imageUploads.has(key);
     // The HTML parser strips the first newline immediately after a textarea's opening tag.
     const draftHtml = (draft.startsWith("\n") ? "\n" : "") + esc(draft);
-    const p = state.pending.get(key);
-    const open = alwaysOpen || state.open.has(key) || Boolean(draft) || Boolean(images.length) || Boolean(p) || uploading;
+    const p = composerView
+        ? composerView.pending ? { sending: composerView.sending, error: composerView.error } : undefined
+        : state.pending.get(key);
+    const open = composerView?.open ?? (alwaysOpen || state.open.has(key) || Boolean(draft) || Boolean(images.length) || Boolean(p) || uploading);
+    const composerRevisionId = revisionId ?? composerView?.revisionId ?? state.review?.currentRevisionId ?? undefined;
     if (open && (kind === "line" || kind === "change" || kind === "file") && !pinnedComposers.has(key)) {
-        composerContexts.set(key, { label, placeholder, kind, path, side, startLine, endLine, alwaysOpen: true, revisionId: revisionId ?? state.review?.currentRevisionId ?? undefined });
+        composerContexts.set(key, { label, placeholder, kind, path, side, startLine, endLine, alwaysOpen: true, revisionId: composerRevisionId });
     }
     const data = [
         `data-key="${esc(key)}"`,
-        `data-revision="${esc(revisionId ?? state.review?.currentRevisionId ?? "")}"`,
+        `data-revision="${esc(composerRevisionId ?? "")}"`,
         kind ? `data-kind="${kind}"` : "",
         path ? `data-path="${esc(path)}"` : "",
         side ? `data-side="${side}"` : "",
@@ -3068,7 +3095,7 @@ function composerHtml(key: string, {
         endLine ? `data-end="${endLine}"` : "",
     ].join(" ");
     const k = esc(key);
-    const batching = deliveryMode() !== "immediate";
+    const batching = composerView?.batching ?? (deliveryMode() !== "immediate");
     const disabled = p?.sending || uploading;
     const buttons = batching
         ? `<button data-action="submit" data-key="${k}" data-draft="0" title="Send this comment to Copilot right away"${disabled ? " disabled" : ""}>Send now</button>`
@@ -3087,32 +3114,13 @@ function composerHtml(key: string, {
         + `</div>`;
 }
 
-function deliveryHtml(m: ReviewMessage): string {
-    const d = m.delivery;
-    if (!d) return "";
-    const resend = (label: string) => `<button class="link" data-action="retry" data-message="${esc(m.messageId)}">${label}</button>`;
-    switch (d.state) {
-        case "draft":
-            return `<span class="delivery draft" title="Held until you submit the review">Draft · <button class="link" data-action="send-draft" data-message="${esc(m.messageId)}">Send now</button>`
-                + ` · <button class="link" data-action="discard-draft" data-message="${esc(m.messageId)}">Discard</button></span>`;
-        case "saving":
-            return `<span class="delivery saving">Sending to Copilot…</span>`;
-        case "queued": {
-            const stale = state.busy === false && d.queuedAt && Date.now() - Date.parse(d.queuedAt) > STALE_QUEUE_MS;
-            return `<span class="delivery queued">Queued for Copilot${stale ? ` · ${resend("Resend")}` : ""}</span>`;
-        }
-        case "processing":
-            if (d.parallel) return `<span class="delivery processing">${d.parallelPhase === "ready" ? "Waiting to apply" : d.parallelPhase === "applying" ? "Applying change…" : "Analyzing comment…"}</span>`;
-            return `<span class="delivery processing">Copilot is working…</span>`;
-        case "replied":
-            return `<span class="delivery replied">✓ Replied</span>`;
-        case "no-reply":
-            return `<span class="delivery no-reply" title="${esc(d.error ?? "Copilot finished without replying in this thread")}">${d.error ? "Processing failed" : "No reply"} · ${resend("Resend")}</span>`;
-        case "failed":
-            return `<span class="delivery failed" title="${esc(d.error ?? "")}">Delivery failed · ${resend("Retry")}</span>`;
-        default:
-            return "";
-    }
+function deliveryHtml(view: DeliveryNoticeView | null): string {
+    if (!view) return "";
+    const actions = view.actions.map((action) => {
+        const data = action.action === "retry" ? `data-action="retry"` : `data-action="${action.action}"`;
+        return `<button class="link" ${data} data-message="${esc(view.messageId)}">${esc(action.label)}</button>`;
+    }).join(" · ");
+    return `<span class="delivery ${view.className}"${view.title !== undefined ? ` title="${esc(view.title)}"` : ""}>${esc(view.text)}${actions ? ` · ${actions}` : ""}</span>`;
 }
 
 function mappingForPath(reviewedPath: string): InstructionMapping | undefined {
@@ -3303,8 +3311,8 @@ function lessonDestinationForm(lesson: Lesson, messageId: string): string {
         + `</details>`;
 }
 
-function saveLessonButton(l: Lesson, messageId: string): string {
-    if (l.status !== "proposed" || (l.scope !== "repo" && l.scope !== "personal")) return "";
+function saveLessonButton(l: Lesson, messageId: string, canSave: boolean): string {
+    if (!canSave) return "";
     if (l.scope === "repo") {
         const reviewedPath = reviewedPathForLesson(l);
         const signature = lessonDestinationSignature(l, reviewedPath);
@@ -3319,37 +3327,41 @@ function saveLessonButton(l: Lesson, messageId: string): string {
         + (l.saveError ? ` <span role="status">${esc(l.saveError)}</span>` : "");
 }
 
-function messageHtml(m: ReviewMessage): string {
-    const agent = m.author === "agent";
-    const automatic = m.reviewIntent === "auto-approve";
-    const lessons = (m.lessonIds ?? []).map((id) => state.review?.lessons.find((l) => l.lessonId === id)).filter((lesson): lesson is Lesson => Boolean(lesson));
-    const savedLesson = !agent && state.review?.lessons.some((l) => l.sourceMessageId === m.messageId && l.status === "saved" && l.savedTo);
-    return `<div class="msg" data-message-id="${esc(m.messageId)}">`
-        + `<div class="msg-head"><span class="avatar${agent || automatic ? " agent" : ""}">${agent || automatic ? "AI" : "Me"}</span>`
-        + `<span class="who">${automatic ? "Automatic fix policy" : agent ? "Copilot" : "You"}</span><span class="when" title="${esc(m.createdAt)}">${esc(ago(m.createdAt))}</span>`
-        + (agent && m.outcome ? `<span class="outcome ${esc(m.outcome)}">${esc(m.outcome)}</span>` : "")
-        + deliveryHtml(m)
-        + (savedLesson ? `<span class="badge lesson-saved">Lesson learned</span>` : "")
-        + `</div>${md(m.body)}${imagesHtml(m.imageIds ?? [])}`
-        + (m.verification ? `<div class="verification">Verification: ${inline(m.verification)}</div>` : "")
-        + (lessons.length ? `<div class="lessons">Guidelines:<ul>${lessons.map((l) => `<li><span class="badge">${esc(l.scope)}</span> ${lessonBadge(l)} ${inline(l.rule)}${l.savedTo ? ` <span class="muted mono">→ ${esc(l.savedTo)}</span>` : ""}${saveLessonButton(l, m.messageId)}</li>`).join("")}</ul></div>` : "")
-        + `</div>`;
+function messageLessonBadge(view: MessageView["lessons"][number]): string {
+    return `<span class="badge lesson-${view.status}" title="${esc(view.statusTitle)}">${view.status}</span>`;
 }
 
-function findingEvidenceHtml(finding: FindingMetadata | null | undefined): string {
-    if (!finding) return "";
+function messageHtml(view: MessageView): string {
+    const m = view.message;
+    return `<div class="msg" data-message-id="${esc(m.messageId)}">`
+        + `<div class="msg-head"><span class="avatar${view.avatarAgent ? " agent" : ""}">${view.avatar}</span>`
+        + `<span class="who">${view.speaker}</span><span class="when" title="${esc(m.createdAt)}">${esc(ago(m.createdAt))}</span>`
+        + (view.outcome ? `<span class="outcome ${esc(view.outcome)}">${esc(view.outcome)}</span>` : "")
+        + deliveryHtml(view.delivery)
+        + (view.savedLesson ? `<span class="badge lesson-saved">Lesson learned</span>` : "")
+        + `</div>${md(m.body)}${imagesHtml(m.imageIds ?? [])}`
+        + (view.verification ? `<div class="verification">Verification: ${inline(view.verification)}</div>` : "")
+        + (view.lessons.length ? `<div class="lessons">Guidelines:<ul>${view.lessons.map((lesson) => {
+            const l = lesson.lesson;
+            return `<li><span class="badge">${esc(l.scope)}</span> ${messageLessonBadge(lesson)} ${inline(l.rule)}`
+                + (l.savedTo ? ` <span class="muted mono">→ ${esc(l.savedTo)}</span>` : "")
+                + `${saveLessonButton(l, m.messageId, lesson.canSave)}</li>`;
+        }).join("")}</ul></div>` : "")
+        + `</div>${findingEvidenceHtml(view.findingEvidence)}`;
+}
+
+function findingEvidenceHtml(view: ThreadView["findingEvidence"]): string {
+    if (!view) return "";
     return `<details class="finding-evidence"><summary>Evidence and verification</summary><dl>`
-        + ([["source", "Source / requirement"], ["baseline", "Baseline comparison"], ["validation", "Validation / limits"]] as const).map(([key, label]) =>
-            `<dt>${label}</dt><dd>${typeof finding.evidence?.[key] === "string" ? md(finding.evidence[key]) : "Not recorded"}</dd>`).join("")
+        + view.sections.map((section) => `<dt>${section.label}</dt><dd>${section.text === null ? "Not recorded" : md(section.text)}</dd>`).join("")
         + `</dl>`
-        + (finding.contributions?.map((item) => `<section><strong>${esc(item.model)}</strong>`
+        + view.contributions.map((item) => `<section><strong>${esc(item.model)}</strong>`
             + (item.severity || item.assessment ? `<p>${esc(item.assessment ?? "Not recorded")} / ${esc(item.severity ?? "Not recorded")}</p>` : "")
-            + (item.anchor ? `<p>${esc(item.anchor.path)}${item.anchor.startLine != null ? ` · ${esc(item.anchor.side ?? "new")} ${esc(lineLabel(item.anchor))}` : ""}</p>` : "")
+            + (item.anchor ? `<p>${esc(item.anchor)}</p>` : "")
             + `${md(item.body)}<dl>`
-            + ([["source", "Source / requirement"], ["baseline", "Baseline comparison"], ["validation", "Validation / limits"]] as const).map(([key, label]) =>
-                `<dt>${label}</dt><dd>${typeof item.evidence[key] === "string" ? md(item.evidence[key]) : "Not recorded"}</dd>`).join("")
-            + `</dl></section>`).join("") ?? "")
-        + (finding.votes?.length ? `<h4>Reviewer discussion and votes</h4>${finding.votes.map((vote) =>
+            + item.evidence.map((section) => `<dt>${section.label}</dt><dd>${section.text === null ? "Not recorded" : md(section.text)}</dd>`).join("")
+            + `</dl></section>`).join("")
+        + (view.votes.length ? `<h4>Reviewer discussion and votes</h4>${view.votes.map((vote) =>
             `<p><strong>${esc(vote.model)}: ${esc(vote.decision)}${vote.severity ? ` · ${esc(vote.severity)}` : ""}</strong><br>${esc(vote.discussion)}<br>${esc(vote.rationale)}</p>`).join("")}` : "")
         + `</details>`;
 }
@@ -3357,9 +3369,9 @@ function findingEvidenceHtml(finding: FindingMetadata | null | undefined): strin
 const replyKey = (threadId: string) => `reply:${threadId}`;
 const hasDraftReply = (threadId: string) => Boolean(getDraft(replyKey(threadId)) || getDraftImages(replyKey(threadId)).length);
 const threadDefaultsCollapsed = (t: ReviewThread) =>
-    threadView(t, hasDraftReply(t.threadId)).defaultCollapsed;
-const threadCollapsed = (t: ReviewThread) =>
-    state.collapsedThreads.has(t.threadId) || (threadDefaultsCollapsed(t) && !state.expanded.has(t.threadId));
+    threadView(t, threadViewContext()).defaultCollapsed;
+const threadCollapsed = (t: ReviewThread, context: ThreadViewContext = threadViewContext()) =>
+    threadView(t, context).collapsed;
 
 function outsideDraftRepliesHtml(): string {
     const drafts = state.review?.threads.filter((t) => hasDraftReply(t.threadId));
@@ -3371,60 +3383,56 @@ function outsideDraftRepliesHtml(): string {
     return links.length ? `<div class="card"><strong>Unposted replies outside this view</strong>${links.join("")}</div>` : "";
 }
 
-function threadHtml(t: ReviewThread, { showLocation = false }: { showLocation?: boolean } = {}): string {
-    const loc: Partial<ReviewLocation> = t.location ?? {};
-    const { anchorChange } = threadView(t, hasDraftReply(t.threadId));
-    const outdated = anchorChange !== null;
-    const collapsed = threadCollapsed(t);
-    const pending = t.messages.filter((m) => m.delivery && m.delivery.state !== "replied");
-    const notInDiff = !outdated && !isPlaced(t);
-    const anchor = t.anchor;
-    const moved = anchor?.startLine != null && loc.startLine != null && (anchor.startLine !== loc.startLine || anchor.endLine !== loc.endLine);
+function threadHtml(t: ReviewThread, context: ThreadViewContext = threadViewContext()): string {
+    const view = threadView(t, context);
     const head = `<div class="thread-head">`
-        + `<span class="badge kind">${t.kind === "change" ? "change" : t.kind}</span>`
-        + (t.agentReview ? `<span class="badge" title="Reported reviewer models">${esc(t.agentReview.contributions?.map((item) => item.model).join(", ") || t.agentReview.model)} / ${esc(categoryLabel(t.agentReview.category))}</span>` : "")
-        + (t.agentReview ? `<span class="badge" title="Assessment reported by the coordinating agent">${esc(FINDING_ASSESSMENTS[t.agentReview.assessment] ?? "Unverified")}</span><span class="badge">${esc(FINDING_SEVERITIES[t.agentReview.severity] ?? "Severity not reported")}</span>` : "")
-        + `<span class="loc">${showLocation ? `<button class="link" data-action="jump" data-thread="${esc(t.threadId)}">${esc(locLabel(t))}</button>` : esc(locLabel(t))}`
-        + (moved && anchor ? ` <span class="muted" title="Line numbers changed since ${esc(anchor.revisionId)}">(originally ${esc(lineLabel(anchor))} in ${esc(anchor.revisionId)})</span>` : "")
+        + `<span class="badge kind">${esc(view.kindLabel)}</span>`
+        + view.findingBadges.map((badge) => `<span class="badge"${badge.title ? ` title="${esc(badge.title)}"` : ""}>${esc(badge.text)}</span>`).join("")
+        + `<span class="loc">${view.showLocation ? `<button class="link" data-action="jump" data-thread="${esc(view.threadId)}">${esc(view.location)}</button>` : esc(view.location)}`
+        + (view.movedLocation ? ` <span class="muted" title="${esc(view.movedLocation.title)}">${esc(view.movedLocation.text)}</span>` : "")
         + `</span>`
-        + (anchorChange ? `<span class="badge outdated" title="${esc(anchorChange.note)}">${esc(anchorChange.label)}</span>` : "")
-        + (notInDiff ? `<span class="badge outdated" title="This location is not part of the current diff">Not in diff</span>` : "")
-        + (t.status !== "active" ? `<span class="badge st-${t.status}">${t.status === "wontfix" ? "won't fix" : t.status}</span>` : "")
-        + threadStatusSelectHtml(t)
-        + (collapsed ? pending.map(deliveryHtml).join("") : "")
-        + (collapsed && hasDraftReply(t.threadId) ? `<span class="badge">Unposted reply</span>` : "")
-        + `<button class="link" data-action="toggle" data-thread="${esc(t.threadId)}" aria-expanded="${!collapsed}">${collapsed ? "Show" : "Hide"}</button>`
+        + (view.anchorChange ? `<span class="badge outdated" title="${esc(view.anchorChange.note)}">${esc(view.anchorChange.label)}</span>` : "")
+        + (view.applicability ? `<span class="badge outdated" title="${esc(view.applicability.title)}">${esc(view.applicability.label)}</span>` : "")
+        + (view.statusBadge ? `<span class="badge ${view.statusBadge.className}">${esc(view.statusBadge.label)}</span>` : "")
+        + threadStatusSelectHtml(view)
+        + (view.collapsed ? view.pendingDeliveries.map(deliveryHtml).join("") : "")
+        + (view.collapsed && view.hasDraftReply ? `<span class="badge">Unposted reply</span>` : "")
+        + `<button class="link" data-action="toggle" data-thread="${esc(view.threadId)}" aria-expanded="${!view.collapsed}">${view.collapsed ? "Show" : "Hide"}</button>`
         + `</div>`;
-    const original = outdated && t.anchor?.selectedLines?.length
-        ? `<div class="original muted">Originally commented code (${esc(t.anchor.revisionId)}, ${esc(lineLabel(t.anchor))}):<pre>${esc(t.anchor.selectedLines.join("\n"))}</pre></div>`
+    const original = view.originalCode
+        ? `<div class="original muted">Originally commented code (${esc(view.originalCode.revisionId)}, ${esc(view.originalCode.lines)}):<pre>${esc(view.originalCode.selectedLines.join("\n"))}</pre></div>`
         : "";
-    const reply = composerHtml(replyKey(t.threadId), { placeholder: "Reply…" });
-    const actions = findingActionsHtml(t);
-    const statusActions = t.agentReview ? "" : `<div class="thread-status-actions">${threadStatusButtonHtml(t)}</div>`;
-    const triage = t.agentReview?.triage;
-    const assessment = triage ? `<p class="review-summary"><strong>Child discussion · ${triage.decision === "ask" ? "Needs your input" : triage.decision === "fix" ? "Recommend fixing" : "Skip"}</strong>: ${esc(triage.reason)}</p>` : "";
-    return `<div class="thread${collapsed ? " collapsed" : ""}" data-thread-id="${esc(t.threadId)}">${head}<div class="thread-body">${original}${t.messages.map((m, i) => messageHtml(m) + (i === 0 ? findingEvidenceHtml(t.agentReview) : "")).join("")}${assessment}${actions}${reply}${statusActions}</div></div>`;
+    const reply = composerHtml(view.composer.key, {
+        placeholder: view.composer.placeholder,
+        revisionId: view.composer.revisionId ?? undefined,
+    }, view.composer);
+    const actions = findingActionsHtml(view);
+    const statusActions = view.statusAction
+        ? `<div class="thread-status-actions">${threadStatusButtonHtml(view.threadId, view.statusAction)}</div>` : "";
+    const triage = view.triage
+        ? `<p class="review-summary"><strong>Child discussion · ${esc(view.triage.label)}</strong>: ${esc(view.triage.reason)}</p>` : "";
+    return `<div class="thread${view.collapsed ? " collapsed" : ""}" data-thread-id="${esc(view.threadId)}">${head}<div class="thread-body">${original}${view.messages.map(messageHtml).join("")}${triage}${actions}${reply}${statusActions}</div></div>`;
 }
 
-function threadStatusSelectHtml(t: ReviewThread): string {
-    const options = STATUSES.map((s) => `<option value="${s}"${s === t.status ? " selected" : ""}>${s === "wontfix" ? "won't fix" : s}</option>`).join("");
-    return `<select data-action="status" data-thread="${esc(t.threadId)}" title="Thread status"${state.statusUpdates.has(t.threadId) ? " disabled" : ""}>${options}</select>`;
+function threadStatusSelectHtml(view: ThreadView): string {
+    const options = view.status.options.map((option) =>
+        `<option value="${option.value}"${option.value === view.status.value ? " selected" : ""}>${option.label}</option>`,
+    ).join("");
+    return `<select data-action="status" data-thread="${esc(view.threadId)}" title="Thread status"${view.status.pending ? " disabled" : ""}>${options}</select>`;
 }
 
 // Approve, Discuss, the usefulness rating and Resolve/Reactivate for an agent finding, wherever it is shown.
-function findingActionsHtml(t: ReviewThread): string {
-    const finding = t.agentReview;
-    if (!finding) return "";
-    const approval = findingApproval(t, state.review?.currentRevisionId);
-    const rating = state.usefulnessUpdates.has(t.threadId) ? ` disabled aria-busy="true"` : "";
-    const note = approval.state === "outdated" || approval.state === "blocked" || approval.state === "revalidate"
-        ? `<span class="finding-note" data-state="${approval.state}">${esc(approval.reason)}</span>` : "";
-    return `<div class="finding-actions"><button class="primary" data-action="approve-finding" data-thread="${esc(t.threadId)}"${approval.state === "revalidate" ? ` data-revalidate="true"` : ""} title="${esc(approval.reason)}"${(approval.state !== "ready" && approval.state !== "revalidate") || state.approving.has(t.threadId) ? " disabled" : ""}>${approval.state === "addressed" ? "Addressed" : approval.state === "approved" ? "Approved" : approval.state === "revalidate" ? "Recheck &amp; apply" : "Approve"}</button>`
-        + `<button data-action="discuss-finding" data-thread="${esc(t.threadId)}">Discuss</button>`
+function findingActionsHtml(view: ThreadView): string {
+    const actions = view.findingActions;
+    if (!actions) return "";
+    const approval = actions.approval;
+    const note = approval.note
+        ? `<span class="finding-note" data-state="${esc(approval.state)}">${esc(approval.note)}</span>` : "";
+    return `<div class="finding-actions"><button class="primary" data-action="approve-finding" data-thread="${esc(view.threadId)}"${approval.revalidate ? ` data-revalidate="true"` : ""} title="${esc(approval.title)}"${approval.enabled ? "" : " disabled"}>${esc(approval.label)}</button>`
+        + `<button data-action="discuss-finding" data-thread="${esc(view.threadId)}"${actions.discuss.enabled ? "" : " disabled"}>${esc(actions.discuss.label)}</button>`
         + `<span class="finding-usefulness" aria-label="Rate this finding's usefulness">`
-        + `<button data-action="rate-finding" data-thread="${esc(t.threadId)}" data-usefulness="useful" aria-pressed="${finding.usefulness === "useful"}"${rating}>Useful</button>`
-        + `<button data-action="rate-finding" data-thread="${esc(t.threadId)}" data-usefulness="not-useful" aria-pressed="${finding.usefulness === "not-useful"}"${rating}>Not useful</button>`
-        + `</span>${threadStatusButtonHtml(t)}${note}</div>`;
+        + actions.usefulness.map((action) => `<button data-action="rate-finding" data-thread="${esc(view.threadId)}" data-usefulness="${action.value}" aria-pressed="${action.pressed}"${action.pending ? " disabled aria-busy=\"true\"" : ""}>${esc(action.label)}</button>`).join("")
+        + `</span>${threadStatusButtonHtml(view.threadId, actions.status)}${note}</div>`;
 }
 
 async function setFindingUsefulness(threadId: string, usefulness: "useful" | "not-useful"): Promise<void> {
@@ -3446,14 +3454,9 @@ async function setFindingUsefulness(threadId: string, usefulness: "useful" | "no
 
 // One-click Resolve for an active thread or Reactivate for any other status; the Discussions header dropdown keeps the rest.
 // An agent finding shows it beside Approve and Discuss; other threads show it below the reply composer.
-function threadStatusButtonHtml(t: ReviewThread): string {
-    const pending = state.statusUpdates.get(t.threadId);
-    const resolve = t.status === "active";
-    const target: ThreadStatus = resolve ? "resolved" : "active";
-    const label = pending ? (pending === "active" ? "Reactivating…" : "Resolving…") : resolve ? "Resolve" : "Reactivate";
-    const title = resolve ? "Mark this thread resolved" : "Reopen this thread as active";
-    return `<button type="button" data-action="thread-status" data-thread="${esc(t.threadId)}" data-status="${target}" title="${title}"`
-        + `${pending ? ` disabled aria-busy="true"` : ""}>${label}</button>`;
+function threadStatusButtonHtml(threadId: string, view: NonNullable<ThreadView["statusAction"]> | NonNullable<ThreadView["findingActions"]>["status"]): string {
+    return `<button type="button" data-action="thread-status" data-thread="${esc(threadId)}" data-status="${view.target}" title="${esc(view.title)}"`
+        + `${view.pending ? " disabled aria-busy=\"true\"" : ""}>${esc(view.label)}</button>`;
 }
 
 // Saves a thread status through the same endpoint as the header dropdown. A failure is reported and the
@@ -3613,7 +3616,7 @@ function historyView(): string {
         + `</div>`;
 }
 
-function overviewView(): string {
+function overviewView(context: ThreadViewContext = threadViewContext("overview")): string {
     const r = state.review;
     if (!r) return "";
     // Older runs' simplification reports are shown with their run under Agent reviews.
@@ -3627,20 +3630,23 @@ function overviewView(): string {
     const listRow = (t: ReviewThread) => {
         const last = t.messages[t.messages.length - 1];
         const lastUser = [...t.messages].reverse().find((m) => m.author === "user");
+        const lastUserView = lastUser
+            ? threadView(t, context).messages.find((message) => message.message === lastUser)
+            : undefined;
         return `<div class="list-row"><span class="badge kind">${t.kind}</span>`
             + `<button class="link loc" data-action="jump" data-thread="${esc(t.threadId)}">${esc(locLabel(t))}</button>`
             + `<span class="snippet">${esc(last.author === "agent" ? "Copilot: " : "")}${esc(last.body.replace(/\s+/g, " ").slice(0, 160))}</span>`
-            + (lastUser ? deliveryHtml(lastUser) : "")
+            + (lastUserView ? deliveryHtml(lastUserView.delivery) : "")
             + `</div>`;
     };
     return emptyDiffHtml()
         + descriptionHtml()
         + `<h2>Overall discussion</h2>`
-        + (overall.length ? overall.map((t) => threadHtml(t)).join("") : `<div class="empty">No overall comments yet.</div>`)
+        + (overall.length ? overall.map((t) => threadHtml(t, context)).join("") : `<div class="empty">No overall comments yet.</div>`)
         + `<div class="thread">${composerHtml("overview:new", { kind: "overview", label: "Discuss the change or request description edits", placeholder: "Ask to revise the description, discuss the design, or request a change…", alwaysOpen: true })}</div>`
-        + (unplaced.length ? `<h2>Comments outside the current diff (${unplaced.length})</h2>${unplaced.map((t) => threadHtml(t, { showLocation: true })).join("")}` : "")
+        + (unplaced.length ? `<h2>Comments outside the current diff (${unplaced.length})</h2>${unplaced.map((t) => threadHtml(t, context)).join("")}` : "")
         + `<h2>Active threads (${active.length})</h2><div class="card">${active.length ? active.map(listRow).join("") : `<div class="empty">No active threads. Select lines in a file to comment.</div>`}</div>`
-        + (done.length ? `<h2>Closed threads (${done.length})</h2>${done.map((t) => threadHtml(t, { showLocation: true })).join("")}` : "");
+        + (done.length ? `<h2>Closed threads (${done.length})</h2>${done.map((t) => threadHtml(t, context)).join("")}` : "");
 }
 
 function lessonsEmptyHint(): string {
@@ -3838,7 +3844,11 @@ function imageDiffHtml(file: DiffFile): string {
     return `<div ${attrs}>${modes}<div class="image-compare ${mode}" style="${stage}">${layer("old", before)}${layer("new", after)}${swipe}</div>${onion}${legend}</div>`;
 }
 
-function fileView(file: DiffFile, { stacked = false, folded = false, counts }: { stacked?: boolean; folded?: boolean; counts?: DiscussionCounts } = {}): string {
+function fileView(
+    file: DiffFile,
+    { stacked = false, folded = false, counts }: { stacked?: boolean; folded?: boolean; counts?: DiscussionCounts } = {},
+    context: ThreadViewContext = threadViewContext("file"),
+): string {
     const threads = (state.review?.threads ?? []).filter((t) => t.kind !== "overview" && t.location?.path === file.path);
     const placed = new Map<string, ReviewThread[]>();
     const unplaced: ReviewThread[] = [];
@@ -3876,7 +3886,7 @@ function fileView(file: DiffFile, { stacked = false, folded = false, counts }: {
         html.push(`</section>`);
         return html.join("");
     }
-    html.push((placed.get("file") ?? []).map((t) => threadHtml(t)).join(""));
+    html.push((placed.get("file") ?? []).map((t) => threadHtml(t, context)).join(""));
     if (file.oldMode !== file.newMode && (file.oldMode || file.newMode)) {
         html.push(`<div class="card muted">File mode: ${esc(file.oldMode ?? "(absent)")} to ${esc(file.newMode ?? "(absent)")}${file.typeChanged ? " (file type changed)" : ""}</div>`);
     }
@@ -3914,7 +3924,7 @@ function fileView(file: DiffFile, { stacked = false, folded = false, counts }: {
         const hunkThreads = placed.get(`h${h}`) ?? [];
         const showChangeComposer = Boolean(range && changeKey && (state.open.has(changeKey) || getDraft(changeKey) || state.pending.has(changeKey)));
         if (hunkThreads.length || showChangeComposer) {
-            html.push(`<div class="hunk-threads">${hunkThreads.map((t) => threadHtml(t)).join("")}`
+            html.push(`<div class="hunk-threads">${hunkThreads.map((t) => threadHtml(t, context)).join("")}`
                 + (showChangeComposer && range && changeKey ? `<div class="thread">${composerHtml(changeKey, { kind: "change", path: file.path, side: range.side, startLine: range.startLine, endLine: range.endLine, label: `Discuss this change (${range.side === "old" ? "old " : ""}${lineLabel(range)})`, alwaysOpen: true })}</div>` : "")
                 + `</div>`);
         }
@@ -3934,7 +3944,7 @@ function fileView(file: DiffFile, { stacked = false, folded = false, counts }: {
             const composerHere = Boolean(sel && selRange && !state.dragging && sel.hunk === h && sel.to === i);
             if (rowThreads.length || (composerHere && selRange)) {
                 const lineKey = composerHere && selRange ? `line:${file.path}:${selRange.side}:${selRange.startLine}-${selRange.endLine}` : "";
-                html.push(`<tr class="inline"><td colspan="4">${rowThreads.map((t) => threadHtml(t)).join("")}`
+                html.push(`<tr class="inline"><td colspan="4">${rowThreads.map((t) => threadHtml(t, context)).join("")}`
                     + (composerHere && selRange ? `<div class="thread">${composerHtml(lineKey, { kind: "line", path: file.path, side: selRange.side, startLine: selRange.startLine, endLine: selRange.endLine, label: `Comment on ${selRange.side === "old" ? "old " : ""}${lineLabel(selRange)}`, alwaysOpen: true })}</div>` : "")
                     + `</td></tr>`);
             }
@@ -3943,7 +3953,7 @@ function fileView(file: DiffFile, { stacked = false, folded = false, counts }: {
     });
     html.push(`</div>`);
     if (unplaced.length) {
-        html.push(`<h2>Comments outside the current diff (${unplaced.length})</h2>${unplaced.map((t) => threadHtml(t)).join("")}`);
+        html.push(`<h2>Comments outside the current diff (${unplaced.length})</h2>${unplaced.map((t) => threadHtml(t, context)).join("")}`);
     }
     html.push(`</section>`);
     return html.join("");
@@ -3951,7 +3961,7 @@ function fileView(file: DiffFile, { stacked = false, folded = false, counts }: {
 
 // Folder selection shows every changed file under it, stacked, like ADO's Files tab.
 // Past a row budget, files start folded so huge folders stay responsive.
-function folderView(dir: string): string {
+function folderView(dir: string, context: ThreadViewContext = threadViewContext("folder")): string {
     const files = filesUnder(dir);
     const reviews = currentAgentReviews();
     const counts = state.review && reviews ? sidebarCounts(state.review.threads, reviews.outstanding, reviews.reportThreadIds, isPlaced).files : null;
@@ -3966,7 +3976,7 @@ function folderView(dir: string): string {
         const size = f.hunks.reduce((s, h) => s + h.rows.length, 0);
         const folded = state.fileFold.has(f.path) ? state.fileFold.get(f.path) : rows + size > FOLDER_VIEW_ROW_BUDGET && rows > 0;
         if (!folded) rows += size;
-        html.push(fileView(f, { stacked: true, folded, counts: counts?.get(f.path) }));
+        html.push(fileView(f, { stacked: true, folded, counts: counts?.get(f.path) }, context));
     }
     return html.join("");
 }

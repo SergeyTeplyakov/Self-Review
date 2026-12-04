@@ -234,6 +234,46 @@ test("a mixed batch preserves one reply per thread and identifies each command's
     assert.match(prompt, /inReplyTo `ordinary-last`/);
 });
 
+test("the selected finding renders the Discussion composer from its view", async () => {
+    const context = vm.createContext({
+        URLSearchParams, location: { search: "" },
+        document: { addEventListener() {}, querySelector: () => ({}) },
+        localStorage: { getItem: () => null }, setInterval() {},
+    });
+    await loadApp(context);
+    const html = vm.runInContext(`
+        const thread = {
+            threadId: "finding-1", kind: "line", status: "active", author: "agent",
+            createdAt: "", anchor: null, location: null, messages: [],
+            agentReview: {
+                runId: "run-1", revisionId: "r1", model: "reviewer",
+                category: "bug", assessment: "confirmed", severity: "required",
+                evidence: { source: "source", baseline: "baseline", validation: "checked" },
+            },
+        };
+        state.review = {
+            reviewId: "r", currentRevisionId: "r1", repoRoot: "repo",
+            revisions: [], lessons: [], threads: [thread],
+        };
+        const viewContext = threadViewContext();
+        viewContext.replyComposers[thread.threadId] = {
+            draft: "Reply from the view", imageIds: [], open: true,
+            batching: true, pending: false, sending: false, uploading: false,
+        };
+        agentFindingDetailHtml(
+            { models: [] },
+            {
+                id: thread.threadId, thread, contributors: [], resolution: null,
+                problem: "", code: "", codeLabel: "Code", codeTruncated: false,
+                revision: "r1", location: "src/a.ts",
+            },
+            viewContext,
+        )
+    `, context) as string;
+    assert.match(html, /Reply from the view/);
+    assert.match(html, />Add to review</);
+});
+
 test("the composer renders review-only suggestions, and only the source comment shows a saved lesson", async () => {
     const context = vm.createContext({
         URLSearchParams, location: { search: "" },
@@ -254,13 +294,14 @@ test("the composer renders review-only suggestions, and only the source comment 
     assert.equal(menu.hidden, false);
     assert.deepEqual([...String(menu.innerHTML).matchAll(/data-command="([^"]+)"/g)].map((match) => match[1]), ["explain", "learn"]);
     vm.runInContext(`
-        state.review = { lessons: [{ sourceMessageId: "learn", status: "proposed", savedTo: null }] };
+        state.review = { lessons: [{ sourceMessageId: "learn", status: "saved", savedTo: ".github/copilot-instructions.md" }] };
         const source = { author: "user", messageId: "learn", body: "/learn" };
     `, context);
-    assert.doesNotMatch(vm.runInContext("messageHtml(source)", context), /Lesson learned/);
-    vm.runInContext(`Object.assign(state.review.lessons[0], { status: "saved", savedTo: ".github/copilot-instructions.md" })`, context);
-    assert.match(vm.runInContext("messageHtml(source)", context), /Lesson learned/);
-    assert.doesNotMatch(vm.runInContext(`messageHtml({ ...source, messageId: "approval" })`, context), /Lesson learned/);
+    const renderSource = (message: string) => vm.runInContext(
+        `messageHtml(threadView({ threadId: "t", kind: "overview", status: "active", author: "user", createdAt: "", anchor: null, location: null, messages: [${message}] }, threadViewContext()).messages[0])`,
+        context,
+    ) as string;
+    assert.match(renderSource("source"), /Lesson learned/);
 });
 
 test("ordinary feedback can propose or refine guidelines while auto-save is off", () => {

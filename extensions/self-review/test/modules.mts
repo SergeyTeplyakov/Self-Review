@@ -62,7 +62,10 @@ export const { agentReviewsView, FINDING_SEVERITIES, findingApproval, isActiveAg
 export const { agentRunView, CRITICALITY_LABELS, FIX_POLICY_LABELS, isAgentRunFilter } = agentRunViewModule;
 export const { agentRunModelsHtml, setAgentRunModel } = agentRunModelsModule;
 export const { markdownLead } = markdownInlineModule;
-export const { discussionCountView, sidebarCounts, sumDiscussionCounts, threadView } = threadViewModule;
+export const {
+    categoryLabel, discussionCountView, lessonStatus, lessonStatusTitle, lineLabel, locationLabel,
+    sidebarCounts, sumDiscussionCounts, threadView,
+} = threadViewModule;
 
 // The renderer VM resolves each app.js import by its module specifier, so a wrong-module import fails here as in the browser.
 export const rendererModuleExports: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {

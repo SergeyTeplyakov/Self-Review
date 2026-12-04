@@ -10,6 +10,8 @@
 
 **Discussion**: The conversation about one finding, question, or request, including its replies and decisions. A person can start a discussion without an agent finding. Replies and additional reviewers do not create extra discussions.
 
+**Thread**: The code and stored-data name for a Discussion (`ReviewThread`, `threadId`), not a separate user-facing concept.
+
 **Active discussion**: A discussion with work still requiring action in the current review. Completed, ignored, and stale historical work does not count as active; an accepted unfinished request stays active across code changes.
 
 **Finding applicability**: Whether a finding's claim and proposed remedy still hold in the current relevant code and requirements. A different revision, line movement, or unrelated edit does not by itself make a finding inapplicable.
