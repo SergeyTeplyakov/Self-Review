@@ -421,6 +421,45 @@ test("unnamed events always refresh and directory replacement does not discard a
     assert.deepEqual(f.logs, []);
 });
 
+test("rooted event names are root-level events, and a deleted watch root stops watching", async (t) => {
+    const f = await fixture(t);
+    const sources = new Map<string, { change: (file: string | null, event?: "rename" | "change") => void; closed: boolean }>();
+    let calls = 0;
+    const watcher = new ReviewWatcher({
+        getReview: (id) => f.service.getReview(id),
+        refresh: async () => { calls++; return { revisionId: "r1", created: false, moved: 0 }; },
+    }, (text) => f.logs.push(text), 10, (root, change) => {
+        const source = { change, closed: false };
+        sources.set(root, source);
+        return { close: () => { source.closed = true; } };
+    });
+    t.after(() => watcher.close());
+    await watcher.setReview(f.id);
+    const checkout = sources.get(f.repo)?.change;
+    const metadata = [...sources].find(([root]) => root !== f.repo)?.[1].change;
+    assert.ok(checkout);
+    assert.ok(metadata);
+    // Windows reports the deleted watch root by its absolute, long-path-prefixed name.
+    const rooted = ["\\\\?\\C:\\Users\\dev\\copilot-worktrees\\removed", "C:\\removed", "/", f.repo];
+    for (const source of [checkout, metadata]) {
+        for (const name of rooted) {
+            const before = calls;
+            source(name, "rename");
+            await until(() => calls > before);
+        }
+    }
+    assert.deepEqual(f.logs, []);
+
+    await rm(f.repo, { recursive: true, force: true });
+    const before = calls;
+    for (let i = 0; i < 1000; i++) checkout(`\\\\?\\${f.repo}`, "rename");
+    assert.ok([...sources.values()].every((source) => source.closed), "every watcher for the deleted checkout is released");
+    assert.equal(f.logs.length, 1);
+    assert.match(f.logs[0], /automatic refresh unavailable: .* no longer exists/);
+    await delay(100);
+    assert.equal(calls, before, "a deleted root does not schedule refreshes");
+});
+
 test("deletion refreshes when a captured untracked file was never inventoried", async (t) => {
     const f = await fixture(t);
     let checkout: ((file: string | null) => void) | undefined;
