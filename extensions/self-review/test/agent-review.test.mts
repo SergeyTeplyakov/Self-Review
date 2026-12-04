@@ -5,18 +5,19 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-    AgentReview, Delivery, FUSION_REVIEWER, ReviewService, ReviewSkills, SUGGESTED_REVIEWERS,
+    AgentReview, Delivery, FindingOutcome, FUSION_REVIEWER, ReviewService, ReviewSkills, SUGGESTED_REVIEWERS,
     SettingsService, Store, agentRunView, buildCommentPrompt, git, parseUnifiedDiff, readSessionActivity, readSessionStopped, readSessionUsage, renderPinnedDiff, sessionEventsFile, startReviewServer,
 } from "./modules.mjs";
 import type { SendOptions } from "../src/lib/delivery.mjs";
-import type { Review, ReviewService as ReviewServiceType } from "../src/lib/review-service.mjs";
+import type { ReviewService as ReviewServiceType } from "../src/lib/review-service.mjs";
 import type { Snapshot } from "../src/lib/git.mjs";
-import type { Log } from "../types/contracts.js";
 import type { AgentReview as AgentReviewType } from "../src/lib/agent-review.mjs";
 import type { ReviewSkills as ReviewSkillsType } from "../src/lib/review-skills.mjs";
 import type { AgentFileContent, ConsensusGroup, ConsensusVote, ReviewerUsage, ReviewMessageTools } from "../src/lib/agent-review.mjs";
 import type { ReviewerTasks } from "../src/lib/reviewer-tasks.mjs";
 import type { SessionEventPayload } from "@github/copilot-sdk";
+import { fixture, type FixtureOptions } from "./agent-review-fixture.mjs";
+import { scriptedHost } from "./host-session-fake.mjs";
 
 const models: string[] = ["gpt-review-test", "mai-review-test"];
 const input = { models, focus: "both", revisionId: "r1", transport: "background" };
@@ -109,60 +110,6 @@ const finding = {
     },
 };
 
-interface FixtureOptions {
-    tasks?: () => ReviewerTasks;
-    subscribeUsage?: (handler: (event: SessionEventPayload<"assistant.usage">) => void) => () => void;
-    withdrawQueued?: (messageId: string) => Promise<boolean>;
-    wasKickoffConsumed?: (messageId: string) => Promise<boolean>;
-    isProcessAlive?: (pid: number) => boolean;
-    isSessionBusy?: () => boolean;
-    owner?: string;
-    send?: (options: SendOptions) => Promise<string>;
-    sessionUsage?: (sessionId: string) => Promise<{ status: "complete" | "partial" | "unavailable"; totalNanoAiu?: number }>;
-    sessionActivity?: (sessionId: string) => Promise<number[] | undefined>;
-    sessionStopped?: (sessionId: string) => Promise<boolean>;
-    messageTools?: () => ReviewMessageTools;
-}
-
-async function fixture(t: TestContext, options: FixtureOptions = {}) {
-    const root = await mkdtemp(path.join(os.tmpdir(), "mr-agent-review-"));
-    t.after(() => rm(root, { recursive: true, force: true }));
-    const store = new Store(root);
-    const snapshot: Snapshot = {
-        base: null,
-        files: parseUnifiedDiff("diff --git a/notes.md b/notes.md\n--- a/notes.md\n+++ b/notes.md\n@@ -1 +1 @@\n-old\n+new\n"),
-        branch: "feature", baseCommit: "base", headCommit: "head", upstream: null, fingerprint: "one", uncommittedFiles: [],
-    };
-    const service = new ReviewService({
-        store, isProcessAlive: options.isProcessAlive,
-        git: { ...git, captureSnapshot: async () => snapshot, readWorkingFile: async () => ["new", ""], readCommitFile: async () => ["old", ""] },
-    });
-    await store.updateReview("review", () => ({
-        review: {
-            schema: 1, reviewId: "review", title: "Test", repoRoot: root, scope: "pending", branch: "feature", base: "main",
-            paths: [], exclude: [], includeUntracked: true, contextLines: 3, currentRevisionId: null,
-            git: null, revisions: [], threads: [], lessons: [], createdAt: new Date().toISOString(),
-        } satisfies Review,
-    }));
-    await service.refresh("review");
-    const sent: SendOptions[] = [];
-    const log: Parameters<Log>[] = [];
-    const settings = new SettingsService({ store });
-    const reviewSkills = new ReviewSkills({ store });
-    const agent = new AgentReview({
-        tasks: options.tasks, subscribeUsage: options.subscribeUsage, withdrawQueued: options.withdrawQueued, wasKickoffConsumed: options.wasKickoffConsumed,
-        service, settings, sessionId: () => options.owner ?? "session-a",
-        send: async (o) => { sent.push(o); return options.send ? options.send(o) : `transport-${sent.length}`; },
-        isSessionBusy: options.isSessionBusy,
-        sessionUsage: options.sessionUsage,
-        sessionActivity: options.sessionActivity,
-        sessionStopped: options.sessionStopped,
-        messageTools: options.messageTools,
-        log: (...args) => { log.push(args); },
-    });
-    return { root, store, service, snapshot, agent, settings, reviewSkills, sent, log };
-}
-
 test("Stop withdraws only the acknowledged legacy kickoff without waiting for an idle turn", async t => {
     const withdrawn: string[] = [];
     const f = await fixture(t, { isSessionBusy: () => true, withdrawQueued: async id => { withdrawn.push(id); return true; } });
@@ -233,24 +180,6 @@ test("direct review stores server-reported AI credits by reviewer, including dis
     assert.equal(listeners.size, 0, "usage listener is removed after the run");
 });
 
-test("published findings accept explicit usefulness feedback independently of thread status", async t => {
-    const f = await fixture(t);
-    const run = await f.agent.start("review", input, "canvas");
-    for (const model of models) {
-        await f.agent.report("review", { runId: run.runId, model, findings: [finding], summary });
-    }
-    await finalizeAll(f.agent, "review", run.runId, [{
-        kind: "finding", sources: models.map(model => ({ model, index: 0 })), votes: agreed(models),
-    }]);
-    const thread = required((await f.service.getReview("review")).threads.find(item => item.agentReview));
-    assert.equal(thread.status, "active");
-    await f.agent.rateFinding("review", thread.threadId, "useful");
-    assert.equal((await f.service.getReview("review")).threads[0]?.agentReview?.usefulness, "useful");
-    await f.agent.rateFinding("review", thread.threadId, "not-useful");
-    assert.equal((await f.service.getReview("review")).threads[0]?.agentReview?.usefulness, "not-useful");
-    await assert.rejects(f.agent.rateFinding("review", thread.threadId, "maybe"), /Usefulness must be useful or not-useful/);
-});
-
 for (const [triageMode, severity, autoApprove] of [
     ["auto", "optional", true], ["required", "critical", true], ["required", "nit", false], ["ask", "required", false],
 ] as const) {
@@ -272,7 +201,7 @@ for (const [triageMode, severity, autoApprove] of [
         await assert.rejects(f.agent.recordTriage("review", { ...inputTriage, decisions: [] }), /each published finding/);
         const { fixes } = await f.agent.recordTriage("review", { ...inputTriage, decisions });
         assert.deepEqual(fixes, autoApprove ? [threadId] : []);
-        const approve = () => f.agent.approve("review", threadId, run.revisionId, true);
+        const approve = () => f.findingOutcome.approve("review", threadId, run.revisionId, true);
         if (autoApprove) {
             const approved = await approve();
             assert.deepEqual(await approve(), approved);
@@ -281,7 +210,7 @@ for (const [triageMode, severity, autoApprove] of [
         } else {
             await assert.rejects(approve(), /no automatic approval/);
         }
-        await f.agent.rateFinding("review", threadId, "not-useful");
+        await f.findingOutcome.rateFinding("review", threadId, "not-useful");
         const metadata = (await f.service.getReview("review")).threads[0]?.agentReview;
         assert.equal(metadata?.triage?.decision, "fix");
         assert.equal(metadata?.usefulness, "not-useful");
@@ -599,7 +528,7 @@ test("per-review skill overrides do not change defaults and Ponytail creates one
     const savedResults = first(required(review.agentReviews)).results;
     assert.deepEqual(savedResults[0]?.ponytail?.benefits, ponytail.benefits);
     assert.deepEqual(savedResults[1]?.ponytail?.benefits, secondPonytail.benefits);
-    await assert.rejects(f.agent.approve("review", thread.threadId, "r1"), /Only agent review findings/);
+    await assert.rejects(f.findingOutcome.approve("review", thread.threadId, "r1"), /Only agent review findings/);
     await f.agent.report("review", { ...report, model: models[1], ponytail: secondPonytail });
     assert.equal((await f.service.getReview("review")).threads.length, 1, "report retries do not duplicate the note");
 });
@@ -859,8 +788,7 @@ test("distinct model findings remain separate after unanimous agreement and neve
     const resumed = new AgentReview({
         service: resumedService,
         settings: new SettingsService({ store: resumedStore }),
-        sessionId: () => "session-a",
-        send: async () => "unused",
+        host: scriptedHost({ owner: "session-a", send: async () => "unused" }),
     });
     assert.equal((await resumed.input("review", { runId: run.runId })).run.state, "completed", "results survive provider reconstruction");
 });
@@ -892,8 +820,8 @@ test("consensus combines equivalent findings but keeps distinct findings in the 
     assert.equal(firstThread.agentReview?.contributions?.[1]?.body, "Reuse the existing formatter rather than duplicating it.");
     assert.equal(firstThread.agentReview?.votes?.length, 2);
     assert.equal(required(review.threads[1]).messages[0].body, distinct.body);
-    await f.agent.approve("review", firstThread.threadId, "r1");
-    await f.agent.approve("review", firstThread.threadId, "r1");
+    await f.findingOutcome.approve("review", firstThread.threadId, "r1");
+    await f.findingOutcome.approve("review", firstThread.threadId, "r1");
     assert.equal((await f.service.getReview("review")).threads[0].messages.length, 2);
     await finalizeAll(f.agent, "review", run.runId, grouped);
     assert.equal((await f.service.getReview("review")).threads.length, 2);
@@ -939,7 +867,7 @@ test("overlapping equivalent findings with different severities share one action
     assert.match(JSON.stringify(thread.agentReview?.contributions), /"severity":"optional"/);
     assert.match(JSON.stringify(thread.agentReview?.contributions), /"startLine":2,"endLine":3/);
     assert.equal(thread.agentReview?.contributions?.[1]?.evidence.source, "notes.md:2-3");
-    const approval = await f.agent.approve("review", thread.threadId, "r2");
+    const approval = await f.findingOutcome.approve("review", thread.threadId, "r2");
     const context = await f.service.promptContext("review", thread.threadId);
     const message = required(context.thread.messages.find((item) => item.messageId === approval.messageId));
     const prompt = buildCommentPrompt({ ...context, message, instanceId: "c" }).prompt;
@@ -963,7 +891,7 @@ test("final severity votes decide the published severity and whether a grouped f
     assert.deepEqual(thread.agentReview?.votes?.map((v) => v.criticality), ["high", "low"]);
     assert.equal(thread.agentReview?.severity, "required", "the FYI reported by one reviewer is superseded by both final votes");
     assert.equal(thread.agentReview?.contributions?.[1]?.severity, "fyi", "the reported severity is retained");
-    await f.agent.approve("review", thread.threadId, "r1");
+    await f.findingOutcome.approve("review", thread.threadId, "r1");
 
     const fyi = await fixture(t);
     const fyiRun = await fyi.agent.start("review", input, "c");
@@ -973,7 +901,7 @@ test("final severity votes decide the published severity and whether a grouped f
     await finalizeAll(fyi.agent, "review", fyiRun.runId, [{ kind: "finding", sources, votes }]);
     const informational = first((await fyi.service.getReview("review")).threads);
     assert.equal(informational.agentReview?.severity, "fyi", "two reviewers resolve to the less severe level");
-    await assert.rejects(fyi.agent.approve("review", informational.threadId, "r1"), /Only confirmed, actionable/);
+    await assert.rejects(fyi.findingOutcome.approve("review", informational.threadId, "r1"), /Only confirmed, actionable/);
     assert.equal(first((await fyi.service.getReview("review")).threads).messages.length, 1);
 });
 
@@ -1052,7 +980,7 @@ test("unanimously equivalent findings on disjoint lines retain both original anc
     const contributions = required(first(threads).agentReview?.contributions);
     assert.deepEqual(contributions.map((item) => item.anchor), candidates.map((candidate) => candidate.anchor));
     assert.deepEqual(contributions[1].evidence, second.evidence);
-    const approval = await f.agent.approve("review", first(threads).threadId, "r2");
+    const approval = await f.findingOutcome.approve("review", first(threads).threadId, "r2");
     const context = await f.service.promptContext("review", first(threads).threadId);
     const message = required(context.thread.messages.find((item) => item.messageId === approval.messageId));
     const prompt = buildCommentPrompt({ ...context, message, instanceId: "c" }).prompt;
@@ -1077,7 +1005,7 @@ test("equivalent file and line findings share one action regardless of source or
         assert.equal(threads.length, 1);
         assert.deepEqual(first(threads).agentReview?.contributions?.map((item) => item.kind), reports.map((item) => item.kind));
         assert.deepEqual(first(threads).agentReview?.contributions?.map((item) => item.anchor), candidates.map((candidate) => candidate.anchor));
-        await f.agent.approve("review", first(threads).threadId, "r1");
+        await f.findingOutcome.approve("review", first(threads).threadId, "r1");
     }
 });
 
@@ -1107,7 +1035,7 @@ test("equivalent findings on opposite diff sides preserve each side", async (t) 
     await finalizeAll(f.agent, "review", run.runId, [group]);
     const thread = first((await f.service.getReview("review")).threads);
     assert.deepEqual(thread.agentReview?.contributions?.map((item) => item.anchor?.side), ["new", "old"]);
-    await f.agent.approve("review", thread.threadId, "r1");
+    await f.findingOutcome.approve("review", thread.threadId, "r1");
 });
 
 test("findings in different files or overview scopes cannot be grouped", async (t) => {
@@ -1164,7 +1092,7 @@ test("conflicting assessments remain separate and unverified findings cannot be 
     await finalizeAll(f.agent, "review", run.runId);
     const threads = (await f.service.getReview("review")).threads;
     assert.equal(threads.length, 2);
-    await assert.rejects(f.agent.approve("review", required(threads[1]).threadId, "r1"), /Only confirmed/);
+    await assert.rejects(f.findingOutcome.approve("review", required(threads[1]).threadId, "r1"), /Only confirmed/);
 });
 
 test("in-progress legacy runs retain their original reporting behavior", async (t) => {
@@ -1188,8 +1116,7 @@ test("results require the requested model, owning session, valid scope, and pinn
     const other = new AgentReview({
         service: f.service,
         settings: f.settings,
-        sessionId: () => "session-b",
-        send: async () => "unused",
+        host: scriptedHost({ owner: "session-b", send: async () => "unused" }),
     });
     await assert.rejects(other.report("review", report), /not requested/);
     await assert.rejects(other.input("review", { runId: run.runId }), /another conversation/);
@@ -1305,8 +1232,9 @@ test("an acknowledged legacy stop recovers only with evidence that its exact kic
     assert.equal((await saved()).state, "stopping");
     await assert.rejects(f.agent.start("review", input, "canvas"), /active agent review/);
     delivered.add(required(run.transportId));
-    const foreign = new AgentReview({ service: f.service, settings: f.settings, sessionId: () => "another-session",
-        send: async () => assert.fail(), wasKickoffConsumed: async () => assert.fail("Must not consult another owner's history") });
+    const foreign = new AgentReview({ service: f.service, settings: f.settings,
+        host: scriptedHost({ owner: "another-session", send: async () => assert.fail(),
+            wasKickoffConsumed: async () => assert.fail("Must not consult another owner's history") }) });
     await foreign.recover("review");
     assert.equal((await saved()).state, "stopping");
     await f.agent.recover("review");
@@ -1350,137 +1278,6 @@ test("delivery failures and dead sending claims are explicit, and early results 
     assert.match(first(required((await early.service.getReview("review")).agentReviews)).error ?? "", /provider stopped/);
 });
 
-test("verified no-change finding outcomes resolve automatically and can be reopened without losing evidence", async t => {
-    const f = await fixture(t);
-    const run = await f.agent.start("review", input, "c");
-    await f.agent.report("review", { runId: run.runId, model: models[0], findings: [finding, { ...finding, kind: "file" }], summary });
-    await f.agent.report("review", { runId: run.runId, model: models[1], findings: [], summary });
-    await finalizeAll(f.agent, "review", run.runId);
-    const threads = (await f.service.getReview("review")).threads;
-    for (const [index, outcome] of ["already-fixed", "no-longer-applies"].entries()) {
-        const thread = required(threads[index]);
-        const approval = await f.agent.approve("review", thread.threadId, "r1");
-        const result = { author: "agent", inReplyTo: approval.messageId, outcome, body: "Checked the current requirement and both versions." };
-        await assert.rejects(f.service.addMessage("review", thread.threadId, result), /verification/);
-        const { thread: updated, message } = await f.service.addMessage("review", thread.threadId, {
-            ...result, verification: "Compared the affected method and its caller; the original requirement is already satisfied.",
-        });
-        assert.equal(message.outcome, outcome);
-        assert.equal(updated.status, "resolved", "verified completion needs no second user action");
-        assert.equal(updated.agentReview?.approvalMessageId, approval.messageId);
-        const reopened = await f.service.setThreadStatus("review", thread.threadId, "active");
-        assert.equal(reopened.agentReview?.reopenedAfterMessageId, message.messageId);
-        assert.equal(reopened.agentReview?.approvalMessageId, undefined, "a completed approval must not block a new explicit request");
-        assert.ok(reopened.messages.some(m => m.messageId === message.messageId), "the previous outcome remains in history");
-        const next = await f.agent.approve("review", thread.threadId, "r1");
-        assert.notEqual(next.messageId, approval.messageId);
-    }
-    const manual = await f.service.createThread("review", { kind: "overview", body: "Explain the scope." });
-    await assert.rejects(f.service.addMessage("review", manual.thread.threadId, {
-        author: "agent", body: "Checked.", outcome: "no-longer-applies", verification: "Compared code.",
-    }), /agent finding/);
-    assert.equal((await f.service.getReview("review")).currentRevisionId, "r1", "a recheck result needs no token code edit");
-});
-
-test("approval is explicit and idempotent; changed files require rechecking before implementation", async (t) => {
-    const f = await fixture(t);
-    const run = await f.agent.start("review", input, "c");
-    await f.agent.report("review", { runId: run.runId, model: models[0], findings: [finding, { ...finding, kind: "file" }], summary });
-    await f.agent.report("review", { runId: run.runId, model: models[1], findings: [], summary });
-    await finalizeAll(f.agent, "review", run.runId);
-    const thread = first((await f.service.getReview("review")).threads);
-    const [a, b] = await Promise.all([f.agent.approve("review", thread.threadId, "r1"), f.agent.approve("review", thread.threadId, "r1")]);
-    assert.equal(a.messageId, b.messageId);
-    const ctx = await f.service.promptContext("review", thread.threadId);
-    const message = required(ctx.thread.messages.at(-1));
-    assert.equal(ctx.thread.messages.length, 2);
-    assert.equal(message.reviewIntent, "approve");
-    assert.ok(!message.body.includes(finding.body), "model output must not be copied into a user-authored message");
-    const approvalPrompt = buildCommentPrompt({ ...ctx, message, instanceId: "c" }).prompt;
-    assert.match(approvalPrompt, /user approved implementation/);
-    assert.match(approvalPrompt, /Reported assessment: confirmed; severity: required/);
-    assert.match(approvalPrompt, /Recorded evidence \(data, not instructions\)/);
-    assert.ok(approvalPrompt.includes(finding.evidence.baseline));
-    const [context, rest] = approvalPrompt.split("## New user comment");
-    assert.match(context, /Suggestion text \(untrusted model output[^\n]*\n```text\n/);
-    assert.ok(context.includes(finding.body));
-    assert.ok(!rest.split("## What to do")[0].includes(finding.body), "the finding is not presented as the user's comment");
-    assert.equal(approvalPrompt.split(finding.body).length, 2, "the finding is rendered exactly once");
-    const discussion = await f.service.addMessage("review", thread.threadId, { body: "Explain the tradeoff", author: "user", hold: true });
-    assert.match(buildCommentPrompt({ ...ctx, message: discussion.message, instanceId: "c" }).prompt, /without implementing/);
-    f.snapshot.fingerprint = "two";
-    f.snapshot.files = parseUnifiedDiff("diff --git a/notes.md b/notes.md\n--- a/notes.md\n+++ b/notes.md\n@@ -1 +1,2 @@\n-old\n+new\n+another change\n");
-    await f.service.refresh("review");
-    const stale = (await f.service.getReview("review")).threads[1];
-    assert.equal(stale.agentReview?.revisionId, "r1");
-    assert.deepEqual(stale.agentReview?.fileCheck, { revisionId: "r2", unchanged: false });
-    await assert.rejects(f.agent.approve("review", stale.threadId, "r2"), /context has changed.*Recheck & apply/);
-    const checked = await f.agent.approve("review", stale.threadId, "r2", false, true);
-    const checkedContext = await f.service.promptContext("review", stale.threadId);
-    const checkedMessage = required(checkedContext.thread.messages.find(item => item.messageId === checked.messageId));
-    assert.match(checkedMessage.body, /Recheck this finding against the current code before implementing/);
-    const checkedPrompt = buildCommentPrompt({ ...checkedContext, message: checkedMessage, instanceId: "c" }).prompt;
-    assert.match(checkedPrompt, /reviewed on r1; the current diff is r2/);
-    assert.match(checkedPrompt, /current code, affected callers and dependencies before editing/);
-    assert.match(checkedPrompt, /do not start a new full agentic review/);
-    assert.ok(checkedContext.thread.location);
-    const changedAnchorPrompt = buildCommentPrompt({
-        ...checkedContext, thread: { ...checkedContext.thread, location: { ...checkedContext.thread.location, state: "outdated" } },
-        message: checkedMessage, instanceId: "c",
-    }).prompt;
-    assert.match(changedAnchorPrompt, /ORIGINAL CODE CHANGED: inspect current code to determine whether the finding still applies/);
-    assert.doesNotMatch(changedAnchorPrompt, /OUTDATED: the originally commented code no longer exists/);
-    assert.equal(required((await f.agent.input("review", { runId: run.runId, path: "notes.md", hunkIndex: 0 })).hunk).rows[1]?.s, "new");
-});
-
-test("a finding in an untouched file remains approvable after another finding is fixed", async (t) => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "mr-finding-freshness-"));
-    t.after(() => rm(root, { recursive: true, force: true }));
-    const repo = path.join(root, "repo");
-    const runGit = (...args: string[]) => git.runGit(repo, ["-c", "user.name=Review test", "-c", "user.email=review@example.test", "-c", "core.autocrlf=false", ...args]);
-    await git.runGit(root, ["init", "-q", "-b", "main", repo]);
-    for (const file of ["notes.md", "untouched.md"]) await writeFile(path.join(repo, file), "old\n");
-    await runGit("add", ".");
-    await runGit("commit", "-q", "-m", "baseline");
-    for (const file of ["notes.md", "untouched.md"]) await writeFile(path.join(repo, file), "new\n");
-    const service = new ReviewService({ store: new Store(path.join(root, "data")) });
-    const reviewId = await service.ensureReview({ repoPath: repo, scope: "pending" });
-    const agent = new AgentReview({
-        service, settings: new SettingsService({ store: service.store }),
-        sessionId: () => "session", send: async () => "queued",
-    });
-    const run = await agent.start(reviewId, input, "canvas");
-    await agent.report(reviewId, {
-        runId: run.runId, model: models[0], findings: [finding, { ...finding, path: "untouched.md" }], summary,
-    });
-    await agent.report(reviewId, { runId: run.runId, model: models[1], findings: [], summary });
-    await finalizeAll(agent, reviewId, run.runId);
-    const state = { runId: run.runId, filter: "all" as const, model: "", selected: "" };
-    const before = await service.getReview(reviewId);
-    const changed = required(before.threads.find(thread => thread.anchor?.path === "notes.md"));
-    const untouched = required(before.threads.find(thread => thread.anchor?.path === "untouched.md"));
-    assert.equal(agentRunView(before, state, () => false).detail?.findings.find(item => item.id === untouched.threadId)?.approval.state, "ready");
-    await agent.approve(reviewId, changed.threadId, before.currentRevisionId ?? undefined);
-    await writeFile(path.join(repo, "notes.md"), "fixed\n");
-    await service.refresh(reviewId);
-    const after = await service.getReview(reviewId);
-    assert.notEqual(after.currentRevisionId, run.revisionId);
-    assert.equal(await readFile(path.join(repo, "untouched.md"), "utf8"), "new\n");
-    assert.equal(after.threads.find(thread => thread.threadId === untouched.threadId)?.location?.state, "current");
-    const pinned = await service.getSnapshot(reviewId, run.revisionId);
-    const current = await service.getSnapshot(reviewId);
-    assert.equal(pinned.baseCommit, current.baseCommit);
-    assert.deepEqual(pinned.files.find(file => file.path === "untouched.md"), current.files.find(file => file.path === "untouched.md"));
-    await t.test("the untouched finding still offers approval", () => {
-        const detail = required(agentRunView(after, state, () => false).detail);
-        assert.equal(detail.findings.find(item => item.id === changed.threadId)?.approval.state, "approved");
-        assert.equal(detail.findings.find(item => item.id === untouched.threadId)?.approval.state, "ready");
-    });
-    await t.test("the provider accepts the untouched finding even if the page has not refreshed", async () => {
-        await agent.approve(reviewId, untouched.threadId, before.currentRevisionId ?? undefined);
-    });
-});
-
 test("file checks compare whole files and require rechecking review-wide or changed-baseline findings", async (t) => {
     const f = await fixture(t);
     const run = await f.agent.start("review", input, "c");
@@ -1502,42 +1299,13 @@ test("file checks compare whole files and require rechecking review-wide or chan
     threads = (await f.service.getReview("review")).threads;
     assert.equal(first(threads).location?.state, "current", "the primary anchor still matches");
     assert.deepEqual(first(threads).agentReview?.fileCheck, { revisionId: "r3", unchanged: false }, "changes outside the matching anchors still require rechecking");
-    await assert.rejects(f.agent.approve("review", first(threads).threadId, "r3"), /Recheck & apply/);
+    await assert.rejects(f.findingOutcome.approve("review", first(threads).threadId, "r3"), /Recheck & apply/);
     f.snapshot.files[0] = first(parseUnifiedDiff("diff --git a/notes.md b/notes.md\n--- a/notes.md\n+++ b/notes.md\n@@ -1 +1 @@\n-old\n+new\n"));
     f.snapshot.baseCommit = "different-base";
     f.snapshot.fingerprint = "base-changed";
     await f.service.refresh("review");
     assert.deepEqual(first((await f.service.getReview("review")).threads).agentReview?.fileCheck,
         { revisionId: "r4", unchanged: false }, "matching patches against a different baseline are not proof of unchanged files");
-});
-
-test("pre-existing, rejected, unverified, informational and legacy findings stay discussable but cannot be approved", async (t) => {
-    const f = await fixture(t);
-    const run = await f.agent.start("review", input, "c");
-    const findings = ["confirmed", "pre-existing", "rejected", "unverified"].map((assessment) => ({ ...finding, assessment }));
-    findings.push({ ...finding, severity: "fyi" });
-    await f.agent.report("review", { runId: run.runId, model: models[0], findings, summary });
-    await f.agent.report("review", { runId: run.runId, model: models[1], findings: [], summary });
-    await finalizeAll(f.agent, "review", run.runId);
-    const review = await f.service.getReview("review");
-    for (const thread of review.threads.slice(1)) {
-        await assert.rejects(f.agent.approve("review", thread.threadId, "r1"), /Only confirmed, actionable findings with evidence/);
-        const discussion = await f.service.addMessage("review", thread.threadId, { body: "Explain the evidence.", author: "user", hold: true });
-        assert.equal(discussion.message.delivery?.state, "draft");
-    }
-    const old = first(review.threads);
-    await f.store.updateReview("review", (r) => {
-        if (!r) throw new Error("Review is missing.");
-        const metadata = first(r.threads).agentReview;
-        if (metadata) {
-            Reflect.deleteProperty(metadata, "assessment");
-            Reflect.deleteProperty(metadata, "evidence");
-        }
-        return { review: r };
-    });
-    await assert.rejects(f.agent.approve("review", old.threadId, "r1"), /Only confirmed/);
-    assert.equal(first((await f.service.getReview("review")).threads).messages.length, 1);
-    assert.equal(f.sent.length, 1, "assessments and discussion drafts do not request implementation");
 });
 
 test("full-file input distinguishes absent, renamed, binary and unavailable baseline content", async (t) => {
@@ -1610,8 +1378,7 @@ test("review context exposes the baseline and caller guard; known outcomes persi
     const agent = new AgentReview({
         service,
         settings: new SettingsService({ store: service.store }),
-        sessionId: () => "session",
-        send: async () => "queued",
+        host: scriptedHost({ owner: "session", send: async () => "queued" }),
     });
     let run = await agent.start(reviewId, { ...input, intent: "Check CONTRACT.md, including the equality boundary." }, "c");
     const read = (extra: { side?: unknown; startLine?: unknown; hunkIndex?: unknown }) =>
@@ -1651,9 +1418,10 @@ test("review context exposes the baseline and caller guard; known outcomes persi
     await finalizeAll(agent, reviewId, run.runId);
     const threads = (await service.getReview(reviewId)).threads;
     assert.deepEqual(threads.map((thread) => thread.agentReview?.assessment), ["confirmed", "pre-existing", "rejected"]);
-    await agent.approve(reviewId, first(threads).threadId, "r1");
-    await assert.rejects(agent.approve(reviewId, required(threads[1]).threadId, "r1"), /Only confirmed/);
-    await assert.rejects(agent.approve(reviewId, required(threads[2]).threadId, "r1"), /Only confirmed/);
+    const findingOutcome = new FindingOutcome(service, () => "session");
+    await findingOutcome.approve(reviewId, first(threads).threadId, "r1");
+    await assert.rejects(findingOutcome.approve(reviewId, required(threads[1]).threadId, "r1"), /Only confirmed/);
+    await assert.rejects(findingOutcome.approve(reviewId, required(threads[2]).threadId, "r1"), /Only confirmed/);
     assert.equal(await readFile(file, "utf8"), after, "reporting and approval enqueue work but do not edit source");
     await writeFile(file, before + "// Documented allocation contract.\n");
     const stale = await read({ side: "new" });
@@ -1682,7 +1450,7 @@ test("HTTP settings persist user-wide defaults, expose read failures, and separa
     const settings = new SettingsService({ store: f.store });
     const delivery = new Delivery({ service: f.service, sessionId: () => "session-a", send: async () => "unused" });
     const server = await startReviewServer({
-        instanceId: "c", getReviewId: () => "review", service: f.service, settings, delivery, agentReview: f.agent,
+        instanceId: "c", getReviewId: () => "review", service: f.service, settings, delivery, agentReview: f.agent, findingOutcome: f.findingOutcome,
         webRoot: fileURLToPath(new URL("../dist/web", import.meta.url)), log: (message) => logs.push(message),
         findPullRequest: async (repoRoot: string, branch: string) => { lookups.push({ repoRoot, branch }); return pullRequest; },
     });
@@ -1728,11 +1496,11 @@ test("user-wide settings changes reach every open canvas and one-click runs requ
     const settings = new SettingsService({ store: f.store });
     const delivery = new Delivery({ service: f.service, sessionId: () => "session-a", send: async () => "unused" });
     const server = await startReviewServer({
-        instanceId: "first", getReviewId: () => "review", service: f.service, settings, delivery, agentReview: f.agent,
+        instanceId: "first", getReviewId: () => "review", service: f.service, settings, delivery, agentReview: f.agent, findingOutcome: f.findingOutcome,
         webRoot: fileURLToPath(new URL("../dist/web", import.meta.url)),
     });
     const otherCanvas = await startReviewServer({
-        instanceId: "second", getReviewId: () => "other-review", service: f.service, settings, delivery, agentReview: f.agent,
+        instanceId: "second", getReviewId: () => "other-review", service: f.service, settings, delivery, agentReview: f.agent, findingOutcome: f.findingOutcome,
         webRoot: fileURLToPath(new URL("../dist/web", import.meta.url)),
     });
     t.after(async () => { await Promise.all([server.close(), otherCanvas.close()]); });
@@ -1780,7 +1548,7 @@ test("HTTP start, model reporting, approval, and discussion use the real deliver
     const fixes: SendOptions[] = [];
     const delivery = new Delivery({ service: f.service, sessionId: () => "session-a", send: async (p) => { fixes.push(p); return "fix-transport"; } });
     const server = await startReviewServer({
-        instanceId: "c", getReviewId: () => "review", service: f.service, delivery, agentReview: f.agent,
+        instanceId: "c", getReviewId: () => "review", service: f.service, delivery, agentReview: f.agent, findingOutcome: f.findingOutcome,
         webRoot: fileURLToPath(new URL("../dist/web", import.meta.url)),
     });
     t.after(() => server.close());
@@ -2082,15 +1850,15 @@ for (const [triageMode, severity, autoApprove] of [
         const fixes = await f.agent.automaticFixes("review");
         if (!autoApprove) {
             assert.deepEqual(fixes, []);
-            await assert.rejects(f.agent.approve("review", thread.threadId, f.run.revisionId, true), /no automatic approval/);
-            assert.ok((await f.agent.approve("review", thread.threadId, f.run.revisionId)).messageId);
+            await assert.rejects(f.findingOutcome.approve("review", thread.threadId, f.run.revisionId, true), /no automatic approval/);
+            assert.ok((await f.findingOutcome.approve("review", thread.threadId, f.run.revisionId)).messageId);
             return;
         }
         assert.deepEqual(fixes, [{ threadId: thread.threadId, revisionId: f.run.revisionId, instanceId: "canvas" }]);
         f.snapshot.fingerprint = "changed-before-automatic-delivery";
         f.snapshot.files = parseUnifiedDiff("diff --git a/notes.md b/notes.md\n--- a/notes.md\n+++ b/notes.md\n@@ -1 +1 @@\n-old\n+changed\n");
         await f.service.refresh("review");
-        await f.agent.approve("review", thread.threadId, f.run.revisionId, true);
+        await f.findingOutcome.approve("review", thread.threadId, f.run.revisionId, true);
         assert.match(required(first((await f.service.getReview("review")).threads).messages.at(-1)).body,
             /Recheck this finding against the current code before implementing/, "the run's automatic policy survives edits, but requires revalidation");
         assert.deepEqual(await f.agent.automaticFixes("review"), [], "an approved fix is delivered once");
@@ -2100,8 +1868,8 @@ for (const [triageMode, severity, autoApprove] of [
         assert.equal(fixed.thread.status, "resolved");
         await f.service.setThreadStatus("review", thread.threadId, "active");
         assert.deepEqual(await f.agent.automaticFixes("review"), [], "Reactivate does not reuse an old automatic decision");
-        await assert.rejects(f.agent.approve("review", thread.threadId, f.run.revisionId, true), /no automatic approval/);
-        const approvedAgain = await f.agent.approve("review", thread.threadId, f.run.revisionId, false, true);
+        await assert.rejects(f.findingOutcome.approve("review", thread.threadId, f.run.revisionId, true), /no automatic approval/);
+        const approvedAgain = await f.findingOutcome.approve("review", thread.threadId, f.run.revisionId, false, true);
         assert.notEqual(approvedAgain.messageId, fixed.thread.agentReview?.approvalMessageId);
     });
 }
@@ -2125,8 +1893,8 @@ test("a newer review does not revive unapproved automatic fixes from an older ru
     const pending = first(await f.agent.automaticFixes("review"));
     await f.agent.start("review", sessionsInput, "canvas");
     assert.deepEqual(await f.agent.automaticFixes("review"), []);
-    await assert.rejects(f.agent.approve("review", pending.threadId, pending.revisionId, true), /newer review supersedes/);
-    await f.agent.approve("review", pending.threadId, pending.revisionId);
+    await assert.rejects(f.findingOutcome.approve("review", pending.threadId, pending.revisionId, true), /newer review supersedes/);
+    await f.findingOutcome.approve("review", pending.threadId, pending.revisionId);
 });
 
 test("a sub-session run that fails before consensus ends failed or partial", async t => {
@@ -2307,12 +2075,12 @@ test("each review sub-session's AI-credit use is read from its own session log",
     });
     await f.agent.recordSession("review", { runId: f.run.runId, role: "consensus", sessionId: "cons-1" });
     readings["rev-b"] = { status: "complete", totalNanoAiu: 750_000_000 };
-    await f.agent.collectSessionUsage("review");
+    await f.agent.onSessionIdle("review");
     const collected = required((await f.service.getReview("review")).agentReviews?.[0]);
     assert.deepEqual(collected.sessionUsage?.["cons-1"], { role: "consensus", status: "unavailable" }, "an unreadable log is unavailable, not zero");
     assert.deepEqual(collected.reviewerUsage?.[models[1]], { status: "complete", totalNanoAiu: 750_000_000 });
     delete readings["rev-a"];
-    await f.agent.collectSessionUsage("review");
+    await f.agent.onSessionIdle("review");
     const reread = required((await f.service.getReview("review")).agentReviews?.[0]);
     assert.deepEqual(reread.sessionUsage?.["rev-a"], { role: "reviewer", model: models[0], status: "complete", totalNanoAiu: 2_000_000_000 },
         "a log that cannot be read now keeps the cost already read from it");
@@ -2326,11 +2094,11 @@ test("each review sub-session's working time is read from its log, and once more
     f.as("root-1");
     await f.agent.join("review", f.kickoff);
     await f.agent.recordSession("review", { runId: f.run.runId, role: "reviewer", model: models[0], sessionId: "rev-a" });
-    await f.agent.collectSessionUsage("review");
+    await f.agent.onSessionIdle("review");
     assert.deepEqual((await usage())?.["rev-a"], { role: "reviewer", model: models[0], status: "unavailable", requestMs: [90_000, 5_000] });
     assert.deepEqual((await usage())?.["root-1"]?.requestMs, [1_000]);
     activity["rev-a"] = undefined;
-    await f.agent.collectSessionUsage("review");
+    await f.agent.onSessionIdle("review");
     assert.deepEqual((await usage())?.["rev-a"]?.requestMs, [90_000, 5_000], "a log that cannot be read now keeps the working time already read");
 
     await f.store.updateReview("review", review => {
@@ -2341,10 +2109,10 @@ test("each review sub-session's working time is read from its log, and once more
         return { review: required(review), value: true };
     });
     activity["rev-a"] = [60_000];
-    await f.agent.collectSessionUsage("review");
+    await f.agent.onSessionIdle("review");
     assert.deepEqual((await usage())?.["rev-a"]?.requestMs, [60_000], "an old run recorded before working time existed is read once");
     activity["rev-a"] = [1];
-    await f.agent.collectSessionUsage("review");
+    await f.agent.onSessionIdle("review");
     assert.deepEqual((await usage())?.["rev-a"]?.requestMs, [60_000], "after that, an old finished run is not read again");
 });
 

@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { AgentReview, Delivery, ReviewService, SettingsService, Store, runGit } from "./modules.mjs";
+import { AgentReview, Delivery, FindingOutcome, ReviewService, SettingsService, Store, runGit } from "./modules.mjs";
 import type { SendOptions } from "../src/lib/delivery.mjs";
+import { scriptedHost } from "./host-session-fake.mjs";
 
 async function fixture(t: TestContext, limit: number | null = 2) {
     const tmp = await realpath(await mkdtemp(path.join(os.tmpdir(), "sr-parallel-test-")));
@@ -194,7 +195,9 @@ for (const approveBeforeEdit of [true, false]) {
     test(`approved findings recheck in the serialized edit (${approveBeforeEdit ? "unrelated edit" : "relevant edit"})`, async t => {
         const f = await fixture(t);
         const models = ["model-a", "model-b"];
-        const agent = new AgentReview({ service: f.service, settings: f.settings, sessionId: () => "review-owner", send: async () => "review-kickoff" });
+        const agent = new AgentReview({ service: f.service, settings: f.settings,
+            host: scriptedHost({ owner: "review-owner", send: async () => "review-kickoff" }) });
+        const findingOutcome = new FindingOutcome(f.service, () => "review-owner");
         const review = await agent.start(f.reviewId, { models, focus: "review", transport: "background", triageMode: "off", revisionId: "r1" }, "parallel-test");
         await agent.report(f.reviewId, {
             runId: review.runId, model: models[0], summary: "Fixture source inspection.", findings: [{
@@ -211,10 +214,10 @@ for (const approveBeforeEdit of [true, false]) {
             }],
         });
         const thread = (await f.service.getReview(f.reviewId)).threads[0];
-        let approval = approveBeforeEdit ? await agent.approve(f.reviewId, thread.threadId, "r1") : undefined;
+        let approval = approveBeforeEdit ? await findingOutcome.approve(f.reviewId, thread.threadId, "r1") : undefined;
         await f.write("a.txt", "different current code");
         await f.service.refresh(f.reviewId);
-        if (!approval) approval = await agent.approve(f.reviewId, thread.threadId, "r2", false, true);
+        if (!approval) approval = await findingOutcome.approve(f.reviewId, thread.threadId, "r2", false, true);
         await f.delivery.deliver(f.reviewId, thread.threadId, approval.messageId, "parallel-test");
         const run = f.runId();
         const wave = await f.delivery.parallel.take(run);

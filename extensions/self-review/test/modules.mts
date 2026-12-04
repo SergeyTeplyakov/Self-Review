@@ -4,6 +4,8 @@ async function loadModule<T>(path: string): Promise<T> {
 
 const anchors = await loadModule<typeof import("../src/lib/anchors.mjs")>("../dist/lib/anchors.mjs");
 const agentReview = await loadModule<typeof import("../src/lib/agent-review.mjs")>("../dist/lib/agent-review.mjs");
+const findingOutcome = await loadModule<typeof import("../src/lib/finding-outcome.mjs")>("../dist/lib/finding-outcome.mjs");
+const hostSession = await loadModule<typeof import("../src/lib/host-session.mjs")>("../dist/lib/host-session.mjs");
 const delivery = await loadModule<typeof import("../src/lib/delivery.mjs")>("../dist/lib/delivery.mjs");
 const diff = await loadModule<typeof import("../src/lib/diff.mjs")>("../dist/lib/diff.mjs");
 const gitModule = await loadModule<typeof import("../src/lib/git.mjs")>("../dist/lib/git.mjs");
@@ -34,6 +36,8 @@ const sessionUsageModule = await loadModule<typeof import("../src/lib/session-us
 
 export const relocate = anchors.relocate;
 export const { AgentReview, FUSION_REVIEWER, SUGGESTED_REVIEWERS, renderPinnedDiff } = agentReview;
+export const { FindingOutcome } = findingOutcome;
+export const { createHostSession } = hostSession;
 export const { readSessionActivity, readSessionStopped, readSessionUsage, sessionEventsFile } = sessionUsageModule;
 export const { Delivery } = delivery;
 export const { parseUnifiedDiff, synthesizeAddedFile, hunkAnchorRange, selectedLines, hunkExcerpt } = diff;

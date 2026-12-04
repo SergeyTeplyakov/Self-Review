@@ -76,9 +76,9 @@ with several proposing models. Consensus agreement alone is not usefulness.
 
 | Trigger | Owner and guard | Result |
 |---|---|---|
-| Approve | `AgentReview.approve`; confirmed, actionable, evidenced, active finding. | Persists a user approval message and `approvalMessageId`; the ordinary delivery path sends it. Repeated approval returns the same request. |
-| Recheck & apply | Same owner, with explicit revalidation of changed context. | Approves checking the claim against current code before applying a still-valid remedy. |
-| Automatic fix | Owning conversation's provider; recorded run policy and triage must allow it. | Uses the same approval/delivery path, not a second implementation mechanism. |
+| Approve | `FindingOutcome.approve`; confirmed, actionable, evidenced, active finding. Ordinary approval is blocked if the finding's context changed. | Persists a user approval message and `approvalMessageId`; the ordinary delivery path sends it. Repeated approval returns the same request. |
+| Recheck & apply | `FindingOutcome.approve` with explicit revalidation. | Records approval now. The agent must recheck the finding against current code before applying a still-valid fix. |
+| Automatic fix | Owning conversation's provider; recorded run policy and triage must allow it. | Uses the same approval and delivery path. If context changed, the approval also requires a recheck before editing. |
 | Discuss | User reply/composer. | Conversation, not permission to implement the proposal. |
 | Checkout refresh | `ReviewService.refresh` and relocation. | New revision and locations; original evidence and approved work remain. |
 

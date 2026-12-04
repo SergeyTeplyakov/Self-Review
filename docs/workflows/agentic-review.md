@@ -68,6 +68,9 @@ from outstanding work once pending requests are answered; a blocker does not.
 Changing code alone leaves this result intact and needs no action; the toolbar
 only offers an optional **Rerun on rN** for the current revision.
 
+For approval, rechecking changed code, and usefulness feedback, see the
+[finding workflow](agentic-findings.md#approval-delivery-and-relevance).
+
 ## Default transport: review sub-sessions
 
 These are coordinated chat children, not cloned worktrees. Their names use the

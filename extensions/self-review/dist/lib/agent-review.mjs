@@ -3,9 +3,9 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { ReviewError, assertNotArchived, isRetiredCommitReview, retiredCommitError } from "./review-service.mjs";
+import { ReviewError, isRetiredCommitReview, retiredCommitError } from "./review-service.mjs";
 import { rowPrefix, selectedLines } from "./diff.mjs";
-import { SESSION_ID, readSessionActivity, readSessionStopped, readSessionUsage, sessionEventsFile } from "./session-usage.mjs";
+import { SESSION_ID } from "./session-usage.mjs";
 import { reviewOptions, FUSION_REVIEWER, ACTIVE_RUN_STATES, isRecord, CRITICALITY_LEVELS, isCriticality, isLineEstimate, lineSavings, discussesFindings } from "../web/contracts.mjs";
 export { reviewOptions, REVIEW_FOCUSES, FUSION_REVIEWER, SUGGESTED_REVIEWERS, ACTIVE_RUN_STATES } from "../web/contracts.mjs";
 import { ReviewTaskRunner } from "./reviewer-tasks.mjs";
@@ -245,7 +245,7 @@ function recommendedForAutoFix(run, finding) {
     return !finding.reopenedAfterMessageId && finding.triage?.decision === "fix" && finding.usefulness !== "not-useful" && isActionableFinding(finding)
         && (run.triageMode === "auto" || (run.triageMode === "required" && (finding.severity === "critical" || finding.severity === "required")));
 }
-function isActionableFinding(metadata) {
+export function isActionableFinding(metadata) {
     // Final severity votes supersede initial severities; any FYI keeps the finding discussable only.
     const final = metadata.votes?.flatMap(v => v.severity ?? []) ?? [];
     const severities = final.length ? final : metadata.contributions?.flatMap(c => c.severity ?? []) ?? [];
@@ -253,6 +253,14 @@ function isActionableFinding(metadata) {
     const hasEvidence = (e) => EVIDENCE_FIELDS.every(k => typeof e?.[k] === "string" && e[k].trim());
     return metadata.assessment === "confirmed" && actionable(metadata.severity) && severities.every(actionable) && hasEvidence(metadata.evidence)
         && !metadata.contributions?.some(c => (c.assessment !== undefined && c.assessment !== "confirmed") || !hasEvidence(c.evidence));
+}
+export function automaticApprovalStatus(review, finding, owner) {
+    const run = runIn(review, finding.runId);
+    if (run.owner !== owner || run.triage?.state !== "completed" || !recommendedForAutoFix(run, finding))
+        return "ineligible";
+    if (!finding.approvalMessageId && run.runId !== review.agentReviews?.at(-1)?.runId)
+        return "superseded";
+    return "eligible";
 }
 export function runDirectory(store, reviewId, runId) {
     return path.join(store.reviewDir(reviewId), "runs", runId);
@@ -493,38 +501,30 @@ export function buildConsensusBrief(run, diffFile) {
 export class AgentReview {
     service;
     store;
-    send;
-    sessionId;
     settings;
     reviewSkills;
-    log;
-    isSessionBusy;
+    host;
     pendingStopReviewIds = new Set();
     consumedTransportIds = new Set();
     runner;
-    withdrawQueued;
-    wasKickoffConsumed;
-    sessionUsage;
-    sessionActivity;
-    sessionStopped;
-    messageTools;
-    constructor({ service, send, sessionId, settings, reviewSkills, log = () => { }, isSessionBusy, tasks, subscribeUsage, withdrawQueued, wasKickoffConsumed, sessionUsage, sessionActivity, sessionStopped, messageTools }) {
+    constructor({ service, settings, reviewSkills, host }) {
         this.service = service;
         this.store = service.store;
-        this.send = send;
-        this.sessionId = sessionId;
-        this.log = log;
         this.settings = settings;
         this.reviewSkills = reviewSkills;
-        this.isSessionBusy = isSessionBusy ?? (() => false);
-        if (tasks)
-            this.runner = new ReviewTaskRunner(this, tasks, subscribeUsage);
-        this.withdrawQueued = withdrawQueued;
-        this.wasKickoffConsumed = wasKickoffConsumed;
-        this.sessionUsage = sessionUsage ?? ((id) => readSessionUsage(sessionEventsFile(id)));
-        this.sessionActivity = sessionActivity ?? ((id) => readSessionActivity(sessionEventsFile(id)));
-        this.sessionStopped = sessionStopped ?? ((id) => readSessionStopped(sessionEventsFile(id)));
-        this.messageTools = messageTools;
+        this.host = host;
+        if (host.tasks) {
+            const callbacks = {
+                updateDirect: (reviewId, runId, update) => this.updateDirect(reviewId, runId, update),
+                admitDirectTask: (reviewId, runId, dispatch) => this.admitDirectTask(reviewId, runId, dispatch),
+                recordDirectUsage: (reviewId, runId, usage) => this.recordDirectUsage(reviewId, runId, usage),
+                snapshotFile: (reviewId, revisionId) => this.store.snapshotFile(reviewId, revisionId),
+                getReview: reviewId => this.service.getReview(reviewId),
+                report: (reviewId, report) => this.report(reviewId, report),
+                finalize: (reviewId, input) => this.finalize(reviewId, input),
+            };
+            this.runner = new ReviewTaskRunner(callbacks, host.tasks, host.subscribeUsage, host.log);
+        }
     }
     // The owning conversation, or for a sub-session run the root that joined it.
     authorized(run, caller) {
@@ -575,7 +575,7 @@ export class AgentReview {
         this.service.changed(reviewId, "agent-review");
     }
     owner() {
-        const owner = this.sessionId();
+        const owner = this.host.id();
         if (!owner)
             throw conflict("No owning conversation is available.");
         return owner;
@@ -735,7 +735,7 @@ export class AgentReview {
     async sendConsensusMessage(reviewId, { runId, model, message }) {
         const caller = this.owner();
         const text = requiredText(message, "message", 200_000);
-        const tools = this.messageTools?.();
+        const tools = this.host.messageTools?.();
         if (!tools)
             throw conflict("This host does not support stop-aware reviewer message dispatch.");
         const toolCallId = `ar-message-${randomUUID()}`;
@@ -775,7 +775,7 @@ export class AgentReview {
                     pending.error = errorMessage(error);
                     return { review };
                 });
-                this.log(`self-review: reviewer message ${toolCallId} has unconfirmed delivery: ${errorMessage(error)}`, "warning");
+                this.host.log(`self-review: reviewer message ${toolCallId} has unconfirmed delivery: ${errorMessage(error)}`, "warning");
             }
             throw error;
         }
@@ -808,8 +808,8 @@ export class AgentReview {
             ];
             const usage = await Promise.all(roles.map(async ([id, entry]) => {
                 const [cost, requestMs] = await Promise.all([
-                    this.sessionUsage(id).catch(() => ({ status: "unavailable" })),
-                    this.sessionActivity(id).catch(() => undefined),
+                    this.host.sessionUsage(id).catch(() => ({ status: "unavailable" })),
+                    this.host.sessionActivity(id).catch(() => undefined),
                 ]);
                 return [id, { ...entry, ...cost, ...(requestMs ? { requestMs } : {}) }];
             }));
@@ -848,7 +848,7 @@ export class AgentReview {
             await this.collectSessionUsage(reviewId);
         }
         catch (error) {
-            this.log(`self-review: could not read review sub-session usage: ${errorMessage(error)}`, "warning");
+            this.host.log(`self-review: could not read review sub-session usage: ${errorMessage(error)}`, "warning");
         }
     }
     async start(reviewId, input, instanceId) {
@@ -925,7 +925,7 @@ export class AgentReview {
             const review = await this.service.getReview(reviewId);
             if (sessions)
                 await this.writeReviewerBrief(review, run, skillContent);
-            const transportId = await this.send(sessions
+            const transportId = await this.host.send(sessions
                 ? buildSessionsKickoffPrompt(review, run, instanceId, grant)
                 : buildAgentReviewPrompt(review, run, instanceId, skillContent));
             if (typeof transportId !== "string" || !transportId)
@@ -955,7 +955,7 @@ export class AgentReview {
                 return { review };
             });
             await this.finishStopIfIdle(reviewId);
-            this.log(`self-review: could not send agent review ${run.runId}: ${errorMessage(err)}`, "warning");
+            this.host.log(`self-review: could not send agent review ${run.runId}: ${errorMessage(err)}`, "warning");
             throw err;
         }
         finally {
@@ -984,13 +984,13 @@ export class AgentReview {
         });
         if (run.state !== "stopping")
             return run;
-        if (queuedOnly && run.transportId && this.withdrawQueued) {
+        if (queuedOnly && run.transportId && this.host.withdrawQueued) {
             let removed = false;
             try {
-                removed = await this.withdrawQueued(run.transportId);
+                removed = await this.host.withdrawQueued(run.transportId);
             }
             catch (error) {
-                this.log(`self-review: could not withdraw queued review: ${errorMessage(error)}`, "warning");
+                this.host.log(`self-review: could not withdraw queued review: ${errorMessage(error)}`, "warning");
             }
             if (removed) {
                 const stopped = await this.store.updateReview(reviewId, review => {
@@ -1015,10 +1015,10 @@ export class AgentReview {
             this.pendingStopReviewIds.add(reviewId);
         this.service.changed(reviewId, "agent-review");
         try {
-            await this.send(isSessionsRun(run) ? buildSessionsStopPrompt(reviewId, run, repeated) : buildAgentReviewStopPrompt(reviewId, runId));
+            await this.host.send(isSessionsRun(run) ? buildSessionsStopPrompt(reviewId, run, repeated) : buildAgentReviewStopPrompt(reviewId, runId));
         }
         catch (err) {
-            this.log(`self-review: could not send stop request for agent review ${runId}: ${errorMessage(err)}`, "warning");
+            this.host.log(`self-review: could not send stop request for agent review ${runId}: ${errorMessage(err)}`, "warning");
             throw err;
         }
         finally {
@@ -1037,11 +1037,11 @@ export class AgentReview {
                 ...(recorded?.consensus ? [recorded.consensus] : [])];
             await Promise.all(ids.map(async (id) => {
                 try {
-                    if (await this.sessionStopped(id))
+                    if (await this.host.sessionStopped(id))
                         stopped.add(id);
                 }
                 catch (error) {
-                    this.log(`self-review: could not read session ${id}: ${errorMessage(error)}`, "warning");
+                    this.host.log(`self-review: could not read session ${id}: ${errorMessage(error)}`, "warning");
                 }
             }));
         }
@@ -1103,7 +1103,7 @@ export class AgentReview {
         if (this.consumedTransportIds.size > 200)
             this.consumedTransportIds.delete(this.consumedTransportIds.values().next().value);
         await this.store.updateReview(reviewId, (review) => {
-            const run = review?.agentReviews?.find((item) => item.owner === this.sessionId() && item.transportId === messageId);
+            const run = review?.agentReviews?.find((item) => item.owner === this.host.id() && item.transportId === messageId);
             if (!run || run.transportState === "consumed")
                 return { write: false };
             run.transportState = "consumed";
@@ -1115,25 +1115,25 @@ export class AgentReview {
         await this.collectUsageQuietly(reviewId);
     }
     async finishStopIfIdle(reviewId) {
-        if (this.isSessionBusy())
+        if (this.host.isBusy())
             return;
-        const owner = this.sessionId();
+        const owner = this.host.id();
         if (!owner)
             return;
         // A provider upgrade can miss the original user.message event. Check the exact
         // kickoff in its owner's history: neither an empty queue nor an idle turn proves delivery.
         const consumed = new Set();
-        if (this.wasKickoffConsumed && this.pendingStopReviewIds.has(reviewId)) {
+        if (this.host.wasKickoffConsumed && this.pendingStopReviewIds.has(reviewId)) {
             const review = await this.service.getReview(reviewId);
             for (const run of review.agentReviews ?? []) {
                 if (run.owner === owner && !run.workers && run.state === "stopping" && run.stopAcknowledgedAt && run.transportId
-                    && (!run.transportState || run.transportState === "queued") && await this.wasKickoffConsumed(run.transportId)) {
+                    && (!run.transportState || run.transportState === "queued") && await this.host.wasKickoffConsumed(run.transportId)) {
                     consumed.add(run.transportId);
                 }
             }
         }
         const changed = await this.store.updateReview(reviewId, (review) => {
-            if (this.isSessionBusy())
+            if (this.host.isBusy())
                 return { write: false, value: false };
             let modified = false;
             for (const run of review?.agentReviews ?? []) {
@@ -1229,12 +1229,12 @@ export class AgentReview {
     }
     async requestFailureStop(reviewId, run, repeated, caller) {
         try {
-            if (!await this.send(buildSessionsStopPrompt(reviewId, run, repeated, caller))) {
+            if (!await this.host.send(buildSessionsStopPrompt(reviewId, run, repeated, caller))) {
                 throw new Error("The host did not acknowledge the stop request.");
             }
         }
         catch (error) {
-            this.log(`self-review: could not request shutdown after agent review ${run.runId} failed: ${errorMessage(error)}`, "warning");
+            this.host.log(`self-review: could not request shutdown after agent review ${run.runId} failed: ${errorMessage(error)}`, "warning");
             throw error;
         }
         return runIn(await this.service.getReview(reviewId), run.runId);
@@ -1652,13 +1652,13 @@ export class AgentReview {
         }
         if (handoff) {
             try {
-                if (!await this.send(handoff))
+                if (!await this.host.send(handoff))
                     throw new Error("The host did not acknowledge the child discussion request.");
             }
             catch (err) {
                 const detail = `Could not request child discussion: ${errorMessage(err)}`;
                 await this.recordTriage(reviewId, { runId, error: detail });
-                this.log(`self-review: ${detail}`, "warning");
+                this.host.log(`self-review: ${detail}`, "warning");
             }
         }
         return result;
@@ -1725,7 +1725,7 @@ export class AgentReview {
             let changed = false;
             for (const run of review?.agentReviews ?? []) {
                 if (run.workers) {
-                    if (run.owner === this.sessionId() && ACTIVE_RUN_STATES.includes(run.state) && !this.service.isProcessAlive(run.claimPid)) {
+                    if (run.owner === this.host.id() && ACTIVE_RUN_STATES.includes(run.state) && !this.service.isProcessAlive(run.claimPid)) {
                         run.state = "stopping";
                         run.error = "The provider stopped during background review. Checking for surviving reviewers.";
                         abandoned.push(run);
@@ -1733,7 +1733,7 @@ export class AgentReview {
                     }
                     continue;
                 }
-                if (run.owner === this.sessionId() && run.state === "stopping" && !isSessionsRun(run))
+                if (run.owner === this.host.id() && run.state === "stopping" && !isSessionsRun(run))
                     this.pendingStopReviewIds.add(reviewId);
                 if (run.state === "sending" && !this.service.isProcessAlive(run.claimPid)) {
                     run.state = "failed";
@@ -1752,7 +1752,7 @@ export class AgentReview {
     }
     // Undelivered fixes from the latest main-owned sub-session run; a newer review supersedes older unapproved work.
     async automaticFixes(reviewId) {
-        const owner = this.sessionId();
+        const owner = this.host.id();
         if (!owner)
             return [];
         const review = await this.service.getReview(reviewId);
@@ -1767,69 +1767,5 @@ export class AgentReview {
                 return [];
             return [{ threadId: thread.threadId, revisionId: run.revisionId, instanceId: run.instanceId }];
         });
-    }
-    async approve(reviewId, threadId, revisionId, automatic = false, revalidate = false) {
-        await this.service.refresh(reviewId);
-        const result = await this.store.updateReview(reviewId, (review) => {
-            const thread = review?.threads.find((t) => t.threadId === threadId);
-            if (!review || !thread?.agentReview)
-                throw invalid("Only agent review findings can be approved.");
-            assertNotArchived(review, threadId);
-            if (automatic) {
-                const run = runIn(review, thread.agentReview.runId);
-                if (run.owner !== this.owner() || run.triage?.state !== "completed" || !recommendedForAutoFix(run, thread.agentReview)) {
-                    throw conflict("This finding has no automatic approval.");
-                }
-                if (!thread.agentReview.approvalMessageId && run.runId !== review.agentReviews?.at(-1)?.runId) {
-                    throw conflict("A newer review supersedes this finding's automatic approval. Recheck and approve it explicitly if it is still needed.");
-                }
-            }
-            if (thread.agentReview.approvalMessageId) {
-                return { write: false, value: { threadId, messageId: thread.agentReview.approvalMessageId } };
-            }
-            const metadata = thread.agentReview;
-            if (!isActionableFinding(metadata)) {
-                throw conflict("Only confirmed, actionable findings with evidence can be approved. Discuss this assessment or run a fresh review.");
-            }
-            if (!review.currentRevisionId || !review.revisions.some(revision => revision.revisionId === revisionId)) {
-                throw conflict("The requested revision is unavailable. Refresh before approving this finding.");
-            }
-            const needsRecheck = metadata.revisionId !== review.currentRevisionId
-                && !(metadata.fileCheck?.revisionId === review.currentRevisionId && metadata.fileCheck.unchanged === true);
-            if (needsRecheck && !automatic && !revalidate) {
-                throw conflict("This finding's context has changed. Use Recheck & apply to validate it against the current code before implementing.");
-            }
-            if (thread.status !== "active")
-                throw conflict("Reopen the thread before approving it.");
-            // Only trusted text is attributed to the user; the prompt renders the finding separately as untrusted model output.
-            const message = {
-                messageId: `m-${randomUUID()}`, author: "user", createdAt: now(), reviewIntent: automatic ? "auto-approve" : "approve",
-                body: `${automatic ? "Automatically approved by the run's fix policy." : "Approved."} `
-                    + (needsRecheck ? "Recheck this finding against the current code before implementing it. " : "")
-                    + "Implement this model suggestion, preserving intended behavior. Verify it and reply in this thread. If the suggestion is unsafe or no longer applies, explain rather than forcing it.",
-                delivery: { state: "saving", attempts: 0, claimPid: this.service.pid },
-            };
-            thread.messages.push(message);
-            thread.agentReview.approvalMessageId = message.messageId;
-            return { review, value: { threadId, messageId: message.messageId } };
-        });
-        this.service.changed(reviewId, "message");
-        return result;
-    }
-    async rateFinding(reviewId, threadId, usefulness) {
-        if (usefulness !== "useful" && usefulness !== "not-useful") {
-            throw invalid("Usefulness must be useful or not-useful.");
-        }
-        await this.store.updateReview(reviewId, review => {
-            const thread = review?.threads.find(t => t.threadId === threadId);
-            if (!review || !thread?.agentReview)
-                throw invalid("Only agent review findings can be rated.");
-            assertNotArchived(review, threadId);
-            if (thread.agentReview.usefulness === usefulness)
-                return { write: false };
-            thread.agentReview.usefulness = usefulness;
-            return { review };
-        });
-        this.service.changed(reviewId, "agent-review");
     }
 }

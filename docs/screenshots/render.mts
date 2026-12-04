@@ -24,7 +24,7 @@ import assert from "node:assert/strict";
 import type { ReviewService as ReviewServiceContract } from "../../extensions/self-review/src/lib/review-service.mjs";
 import type { ReviewRevision } from "../../extensions/self-review/types/review.js";
 import {
-    AgentReview, Delivery, ReviewService, ReviewSkills, SettingsService, Store, runGit, startReviewServer,
+    AgentReview, Delivery, FindingOutcome, ReviewService, ReviewSkills, SettingsService, Store, runGit, startReviewServer,
 } from "../../extensions/self-review/test/modules.mjs";
 import { parseExtensionVersion } from "../../extensions/self-review/src/lib/extension-version.mjs";
 
@@ -1435,6 +1435,24 @@ async function checkFindingLayout(browser: Browser, url: string, service: Review
             await page.close();
         }
     }
+    // Leave the finding untouched for people trying the interactive demo.
+    if (!KEEP) {
+        const token = new URL(url).searchParams.get("t");
+        assert.ok(token, "Expected the demo server token");
+        const headers = { "content-type": "application/json", "x-mr-token": token, "x-mr-review": reviewId };
+        const post = async (action: string, body: object) => {
+            const response = await fetch(new URL(`/api/threads/${threadId}/${action}`, url), {
+                method: "POST", headers, body: JSON.stringify(body),
+            });
+            assert.equal(response.status, 200, `${action}: ${await response.text()}`);
+        };
+        await post("usefulness", { usefulness: "useful" });
+        await post("status", { status: "active" });
+        await post("approve", { revisionId: (await service.getReview(reviewId)).currentRevisionId });
+        const finding = (await service.getReview(reviewId)).threads.find(t => t.threadId === threadId)?.agentReview;
+        assert.equal(finding?.usefulness, "useful");
+        assert.ok(finding.approvalMessageId);
+    }
 }
 
 const tmp = await mkdtemp(path.join(os.tmpdir(), "mr-shots-"));
@@ -1451,8 +1469,15 @@ try {
         let reviewId = seeded.reviewId;
         const settings = new SettingsService({ store: seeded.store });
         const reviewSkills = new ReviewSkills({ store: seeded.store });
-        const agentReview = new AgentReview({ service, settings, reviewSkills, sessionId: () => undefined, send: async () => {
-            throw new Error("The screenshot fixture cannot dispatch agent reviews.");
+        const sessionId = () => undefined;
+        const agentReview = new AgentReview({ service, settings, reviewSkills, host: {
+            id: sessionId,
+            send: async () => { throw new Error("The screenshot fixture cannot dispatch agent reviews."); },
+            log: () => {},
+            isBusy: () => false,
+            sessionUsage: async () => ({ status: "unavailable" }),
+            sessionActivity: async () => undefined,
+            sessionStopped: async () => false,
         } });
         // Every theme starts like a first run: the repository has no learning setting yet.
         const resetLearning = () => rm(seeded.store.settingsFile(), { force: true });
@@ -1467,6 +1492,7 @@ try {
             extensionVersion,
             settings,
             agentReview,
+            findingOutcome: new FindingOutcome(service, sessionId),
             reviewSkills,
             webRoot: WEB_ROOT,
             // The demo repository has no GitHub remote; without this the header would depend on the local gh setup.
