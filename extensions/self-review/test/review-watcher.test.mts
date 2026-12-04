@@ -509,9 +509,10 @@ test("rooted event names exclude drive and long-path names outside Windows", { s
     await delay(100);
     assert.equal(calls, before, "an ignored file under C: does not refresh");
     assert.deepEqual(f.logs, []);
-    // Normalized, this relative name walks its parents up to "/", where the walk must stop.
+    // Outside Windows this is a relative name: handling it must return rather than walk its parents forever.
+    const checked = checks.length;
     checkout("\\\\?\\C:\\removed", "rename");
-    await until(() => checks.includes("//?/C:/removed\0"));
+    await until(() => checks.length > checked);
 });
 
 test("deletion refreshes when a captured untracked file was never inventoried", async (t) => {
