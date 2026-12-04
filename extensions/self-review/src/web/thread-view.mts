@@ -305,15 +305,16 @@ function deliveryView(message: ReviewMessage, context: ThreadViewContext): Deliv
 }
 
 function messageLessonView(message: ReviewMessage, lessons: readonly Lesson[]): MessageLessonView[] {
-    const ids = new Set(message.lessonIds ?? []);
-    return lessons.filter((lesson) => ids.has(lesson.lessonId)).map((lesson) => {
+    return (message.lessonIds ?? []).flatMap((id) => {
+        const lesson = lessons.find((item) => item.lessonId === id);
+        if (!lesson) return [];
         const status = lessonStatus(lesson);
-        return {
+        return [{
             lesson,
             status,
             statusTitle: lessonStatusTitle(status),
             canSave: status === "proposed" && (lesson.scope === "repo" || lesson.scope === "personal"),
-        };
+        }];
     });
 }
 

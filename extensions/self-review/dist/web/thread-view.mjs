@@ -148,15 +148,17 @@ function deliveryView(message, context) {
     }
 }
 function messageLessonView(message, lessons) {
-    const ids = new Set(message.lessonIds ?? []);
-    return lessons.filter((lesson) => ids.has(lesson.lessonId)).map((lesson) => {
+    return (message.lessonIds ?? []).flatMap((id) => {
+        const lesson = lessons.find((item) => item.lessonId === id);
+        if (!lesson)
+            return [];
         const status = lessonStatus(lesson);
-        return {
-            lesson,
-            status,
-            statusTitle: lessonStatusTitle(status),
-            canSave: status === "proposed" && (lesson.scope === "repo" || lesson.scope === "personal"),
-        };
+        return [{
+                lesson,
+                status,
+                statusTitle: lessonStatusTitle(status),
+                canSave: status === "proposed" && (lesson.scope === "repo" || lesson.scope === "personal"),
+            }];
     });
 }
 function messageView(message, context) {

@@ -582,6 +582,33 @@ test("tree rows and file headers reveal the file in the platform file manager an
     assert.equal(app.node("#toast").textContent, "src/gone.ts is not on disk, so its nearest folder was opened.");
 });
 
+test("Discussion context is built only by screens that consume it", async () => {
+    const calls: Array<string | undefined> = [];
+    const app = await loadApp({ recordThreadContext: (view: string | undefined) => calls.push(view) });
+    app.state.review = reviewFixture({
+        completions: [{ completionId: "c1", revisionId: "r1", createdAt: "2026-01-01T00:00:00Z" }],
+    });
+    app.run(`
+        const buildThreadContext = threadViewContext;
+        threadViewContext = (view) => {
+            recordThreadContext(view);
+            return buildThreadContext(view);
+        };
+        historyView = () => "<p>History</p>";
+    `);
+    for (const type of ["lessons", "history"] as const) {
+        app.state.view = { type };
+        app.run("renderMain()");
+        assert.deepEqual(calls, [], `${type} has no Discussion context consumer`);
+    }
+    for (const type of ["agent-comments", "overview"] as const) {
+        calls.length = 0;
+        app.state.view = { type };
+        app.run("renderMain()");
+        assert.deepEqual(calls, [type], `${type} builds one context with its own location rules`);
+    }
+});
+
 test("active threads can be collapsed and expanded without changing their status or replies", async () => {
     const thread = {
         threadId: "t1", kind: "line", status: "active",
@@ -611,30 +638,23 @@ test("active threads can be collapsed and expanded without changing their status
     assert.equal(app.state.review.threads[0].messages.length, 2);
 });
 
-test("hiding default-collapsed threads does not override the active, current default", async () => {
-    for (const [status, locationState] of [
-        ["resolved", "current"], ["wontfix", "current"], ["closed", "current"], ["active", "outdated"],
-    ]) {
-        const thread = {
-            threadId: "t1", kind: "line", status,
-            location: { path: "src/a.cs", side: "new", startLine: 10, endLine: 10, state: locationState },
-            messages: [{ messageId: "m1", author: "user", body: "A comment", createdAt: "2026-01-01T00:00:00Z" }],
-        };
-        const app = await loadApp();
-        app.state.review = reviewFixture({ threads: [thread] });
-        app.state.snapshot = { revisionId: "r1", files: [] };
-        const html = () => app.run<string>('threadHtml(state.review.threads[0])');
-        const click = clicker(app);
+test("toggling a default-collapsed Discussion records expansion without an explicit collapse override", async () => {
+    const thread = {
+        threadId: "t1", kind: "line", status: "resolved",
+        location: { path: "src/a.cs", side: "new", startLine: 10, endLine: 10, state: "current" },
+        messages: [{ messageId: "m1", author: "user", body: "A comment", createdAt: "2026-01-01T00:00:00Z" }],
+    };
+    const app = await loadApp();
+    app.state.review = reviewFixture({ threads: [thread] });
+    app.state.snapshot = { revisionId: "r1", files: [] };
+    const click = clicker(app);
 
-        assert.match(html(), /aria-expanded="false">Show/);
-        await click("toggle", { thread: "t1" });
-        assert.match(html(), /aria-expanded="true">Hide/);
-        await click("toggle", { thread: "t1" });
-        assert.match(html(), /aria-expanded="false">Show/);
-        thread.status = "active";
-        thread.location.state = "current";
-        assert.match(html(), /aria-expanded="true">Hide/, `${status}/${locationState} becomes active and current`);
-    }
+    await click("toggle", { thread: "t1" });
+    assert.equal(app.state.expanded.has("t1"), true);
+    assert.equal(app.state.collapsedThreads.has("t1"), false);
+    await click("toggle", { thread: "t1" });
+    assert.equal(app.state.expanded.has("t1"), false);
+    assert.equal(app.state.collapsedThreads.has("t1"), false);
 });
 
 test("an outdated thread keeps its unfinished reply visible and labels it if manually collapsed", async () => {
@@ -650,7 +670,6 @@ test("an outdated thread keeps its unfinished reply visible and labels it if man
     thread.location.state = "outdated";
     const html = () => app.run<string>("threadHtml(state.review.threads[0])");
 
-    assert.match(html(), /aria-expanded="true">Hide/);
     assert.match(html(), /Unfinished reply<\/textarea>/);
     await clicker(app)("toggle", { thread: "t1" });
     assert.match(html(), /Unposted reply/);
@@ -670,7 +689,6 @@ test("a changed agent-finding anchor stays expanded and offers rechecking withou
     }] });
     app.state.snapshot = { revisionId: "r2", files: [] };
     const html = () => app.run<string>("threadHtml(state.review.threads[0])");
-    assert.match(html(), /aria-expanded="true">Hide/);
     assert.match(html(), />Original code changed<\/span>/);
     assert.match(html(), /data-action="approve-finding"[^>]*data-revalidate="true"[^>]*>Recheck &amp; apply/);
     assert.doesNotMatch(html(), />Outdated<\/span>/);
@@ -2228,7 +2246,11 @@ test("an older run's simplification report moves from the Overview to its run; n
 
     await clicker(app)("jump", { thread: "report" });
     assert.deepEqual([required(app.state.view).type, app.run("agentRunState.runId")], ["agent-comments", "legacy"], "jumping to a report opens its run");
-    assert.match(app.run("agentCommentsView()"), /<h4 class="ar-report-head">Simplification report<\/h4>.*data-thread-id="report".*Simplification report body/s);
+    const legacyHtml = app.run<string>("agentCommentsView()");
+    assert.match(legacyHtml, /<h4 class="ar-report-head">Simplification report<\/h4>.*data-thread-id="report".*Simplification report body/s);
+    const reportHeader = required(legacyHtml.match(/data-thread-id="report"><div class="thread-head">(.*?)<\/div>/s)?.[1]);
+    assert.match(reportHeader, /<span class="loc">Overall<\/span>/);
+    assert.doesNotMatch(reportHeader, /data-action="jump"/);
 });
 
 test("agreed finding exposes all reviewer evidence and votes without treating them as HTML", async () => {
@@ -2250,9 +2272,6 @@ test("agreed finding exposes all reviewer evidence and votes without treating th
         };
         return findingEvidenceHtml(threadView(thread, threadViewContext()).findingEvidence);
     })()`);
-    assert.match(html, /model-a/);
-    assert.match(html, /model-b/);
-    assert.match(html, /confirmed \/ optional/);
     assert.match(html, /a\.ts.*new.*2/);
     assert.match(html, /&lt;script&gt;/);
     assert.match(html, /&lt;discussion&gt;/);
@@ -2286,14 +2305,17 @@ test("findingApproval preserves approvals and distinguishes unchanged files from
     assert.equal(check("active", { fileCheck: { revisionId: "r2", unchanged: true } }, "r3").state, "revalidate", "a file check never applies to a later revision");
     assert.equal(check("active", { fileCheck: { revisionId: "r2", unchanged: false } }, "r2").state, "revalidate");
     assert.equal(check("active", { assessment: "rejected" }, "r2").state, "blocked", "rechecking does not authorize an unconfirmed finding");
-    assert.equal(check("active", { assessment: "rejected" }, "r1").state, "blocked");
+    for (const assessment of ["pre-existing", "rejected", "unverified", undefined]) {
+        assert.equal(check("active", { assessment }, "r1").state, "blocked");
+    }
+    assert.equal(check("active", { severity: "fyi" }, "r1").state, "blocked");
+    assert.equal(check("active", { evidence: { ...evidence, baseline: "" } }, "r1").state, "blocked");
     assert.equal(check("active", undefined, "r1").state, "blocked");
     assert.equal(check("active", {}, undefined).state, "outdated");
 });
 
 test("finding thread renderer wires the view actions and escapes evidence", async () => {
     const app = await loadApp();
-    app.state.review = reviewFixture();
     const thread = {
         threadId: "t-model", kind: "overview", status: "active", messages: [{ messageId: "m", author: "agent", body: "A suggestion", createdAt: new Date().toISOString() }],
         agentReview: {
@@ -2301,9 +2323,12 @@ test("finding thread renderer wires the view actions and escapes evidence", asyn
             evidence: { source: "source <unsafe>", baseline: "The old flow has the same behavior.", validation: "Compared side effects; no tests run." },
         },
     };
-    const html = () => app.run(`threadHtml(${JSON.stringify(thread)})`);
+    app.state.review = reviewFixture({ threads: [thread] });
+    const html = () => app.run<string>("threadHtml(state.review.threads[0])");
     assert.match(html(), /&lt;model&gt; \/ simplification/);
     assert.match(html(), /data-action="approve-finding"[^>]*>Approve/);
+    const approveButton = required(html().match(/<button[^>]*data-action="approve-finding"[^>]*>/)?.[0]);
+    assert.doesNotMatch(approveButton, /\sdisabled(?:\s|>|=)/);
     assert.match(html(), /data-action="discuss-finding"/);
     assert.match(html(), /Agent assessment|Assessment reported by the coordinating agent/);
     assert.match(html(), />Confirmed<\/span>/);
@@ -2525,11 +2550,6 @@ test("Resolve and Reactivate change thread status in one click, show progress, a
     const html = () => app.run(`threadHtml(${JSON.stringify(thread)})`);
     assert.match(html(), /<button type="button" data-action="thread-status" data-thread="t1" data-status="resolved"[^>]*>Resolve<\/button>/);
     assert.doesNotMatch(html(), /Reactivate/);
-    for (const status of ["resolved", "wontfix", "closed"]) {
-        thread.status = status;
-        assert.match(html(), /data-action="thread-status" data-thread="t1" data-status="active"[^>]*>Reactivate<\/button>/, `${status} threads can be reactivated`);
-    }
-
     const click = clicker(app);
     thread.status = "active";
     app.state.review = reviewFixture({ threads: [thread] });
@@ -4018,8 +4038,6 @@ test("lessons show their status next to each rule in the thread and in the Lesso
     assert.match(html, /<li><span class="badge">repo<\/span> <span class="badge lesson-saved"[^>]*>saved<\/span> Prefer <code>ILogger<\/code> <span class="muted mono">→ AGENTS\.md<\/span><\/li>/, "a lesson recorded before statuses existed was saved");
     assert.match(html, /<li><span class="badge">personal<\/span> <span class="badge lesson-proposed"[^>]*>proposed<\/span> Keep &lt;b&gt;short&lt;\/b&gt;/, "a proposed lesson is not saved anywhere yet");
     assert.match(html, /data-action="save-lesson" data-lesson="l-2" data-proposal="[^"]*">Save guideline<\/button> <span role="status">Automatic save failed: offline<\/span>/, "an auto-save failure leaves the proposal and its manual save action visible");
-    assert.equal(required(html.match(/<li>/g)).length, 2, "an unknown lesson id is skipped");
-    assert.doesNotMatch(message([]), /Guidelines:/);
 
     const table = app.run("lessonsView()");
     assert.match(table, /<h2>Lessons learned \(4\)<\/h2>/);

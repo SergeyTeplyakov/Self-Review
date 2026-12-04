@@ -2198,7 +2198,7 @@ function agentFindingDetailHtml(d: AgentRunDetail, f: RunFinding, context: Threa
         + (view.triage ? `<p class="review-summary"><strong>Child discussion · ${esc(view.triage.label)}</strong>: ${esc(view.triage.reason)}</p>` : "")
         + findingActionsHtml(view) + evidence
         + (discussion.length ? `<section class="ar-discussion"><h4>Discussion</h4>${discussion.map(messageHtml).join("")}</section>` : "")
-        + composerHtml(replyKey(f.id), { placeholder: "Reply…" })
+        + composerHtml(replyKey(f.id), { placeholder: "Reply…" }, view.composer)
         + `</section>`;
 }
 
@@ -2237,7 +2237,10 @@ function agentRunSimplificationsHtml(d: AgentRunDetail, context: ThreadViewConte
         + (unvoted.length ? `<details class="ar-opportunity" data-history-key="${esc(`ar-pony:${d.run.runId}:unvoted`)}">`
             + `<summary>Reported, not voted · ${unvoted.length} proposal${unvoted.length === 1 ? "" : "s"}</summary>`
             + unvoted.map((p) => agentRunProposalHtml(d, p, true)).join("") + `</details>` : "")
-        + (report ? `<h4 class="ar-report-head">Simplification report</h4>${threadHtml(report, context)}` : "")
+        + (report ? `<h4 class="ar-report-head">Simplification report</h4>${threadHtml(report, {
+            ...context,
+            showLocationThreadIds: context.showLocationThreadIds.filter((id) => id !== report.threadId),
+        })}` : "")
         + `</section>`;
 }
 
@@ -2949,7 +2952,6 @@ function renderMain(): void {
         state.view = { type: "overview" };
     }
     if (state.view.type === "history" && !latestCompletion()) state.view = { type: "overview" };
-    const context = threadViewContext();
     // Keep each fold's open state and its focused summary across background renders. An open fold stays open; a closed
     // one stays closed unless the page's default for it newly turns open, e.g. for a new draft or active finding.
     const folds = new Map(Array.from(main.querySelectorAll<HTMLDetailsElement>("details[data-history-key]"),
@@ -2959,8 +2961,8 @@ function renderMain(): void {
     // An agent finding row keeps keyboard focus too; its key is the finding's stable value.
     const focusedRow = document.activeElement?.closest<HTMLElement>(".ar-issue[data-value]");
     const focusedRowValue = focusedRow && main.contains(focusedRow) ? focusedRow.dataset.value : undefined;
-    main.innerHTML = state.view.type === "lessons" ? lessonsView() : state.view.type === "agent-comments" ? agentCommentsView(context)
-        : state.view.type === "history" ? historyView() : overviewView(context);
+    main.innerHTML = state.view.type === "lessons" ? lessonsView() : state.view.type === "agent-comments" ? agentCommentsView()
+        : state.view.type === "history" ? historyView() : overviewView();
     for (const details of Array.from(main.querySelectorAll<HTMLDetailsElement>("details[data-history-key]"))) {
         const fold = folds.get(details.dataset.historyKey);
         if (fold) details.open = fold.open || (details.dataset.defaultOpen === "true" && !fold.defaultOpen);
