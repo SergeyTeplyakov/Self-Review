@@ -11,8 +11,6 @@ const message = (error) => error instanceof Error ? error.message : String(error
 const plainPath = (spec) => /^(?:[\w .@+-]+\/)*[\w .@+-]+\/?$/.test(spec)
     && !spec.split("/").some((part) => part === "." || part === "..");
 const within = (file, root) => file === root || file.startsWith(`${root}/`);
-// Windows reports a deleted watch root by its absolute name, e.g. \\?\C:\...\root.
-const rooted = (file) => file.startsWith("/") || /^[A-Za-z]:(?:\/|$)/.test(file);
 // Nearest first. dirname stops changing at a root, so the walk must end there too.
 function* parentDirectories(file) {
     let parent = path.posix.dirname(file);
@@ -125,9 +123,9 @@ export class ReviewWatcher {
                 if (result !== null && isCurrent())
                     needsRefresh = false;
             };
-            const submoduleFor = (file) => {
+            const submoduleFor = (file, submodules = known.submodules) => {
                 for (const parent of parentDirectories(file))
-                    if (known.submodules.has(parent))
+                    if (submodules.has(parent))
                         return parent;
                 return ".";
             };
@@ -221,7 +219,7 @@ export class ReviewWatcher {
                                 // A concurrent refresh may capture an untracked file before either inventory sees its deletion.
                                 const missingByRoot = new Map();
                                 for (const missing of missingPaths) {
-                                    const submodule = [...parentDirectories(missing)].find((parent) => next.submodules.has(parent)) ?? ".";
+                                    const submodule = submoduleFor(missing, next.submodules);
                                     const root = submodule === "." ? review.repoRoot : path.join(review.repoRoot, submodule);
                                     const relative = submodule === "." ? missing : path.posix.relative(submodule, missing);
                                     const paths = missingByRoot.get(root) ?? new Set();
@@ -320,15 +318,17 @@ export class ReviewWatcher {
                 const watcher = this.watchDirectory(root, (filename, event) => {
                     if (generation !== this.generation || this.closed)
                         return;
-                    const name = filename?.replace(/\\/g, "/") ?? "";
-                    if (rooted(name) && !existsSync(root)) {
+                    // Windows reports a deleted watch root by its absolute name, e.g. \\?\C:\...\root.
+                    // Use host path rules: outside Windows, C:/x is an ordinary relative path.
+                    const rooted = filename !== null && path.isAbsolute(filename);
+                    if (rooted && !existsSync(root)) {
                         // Windows repeats this event without pause once the root is deleted.
                         this.release();
                         this.warn(new Error(`${root} no longer exists`));
                         return;
                     }
                     // A rooted name is the watch root itself, so rescan as for an unnamed event.
-                    const file = rooted(name) ? "" : name;
+                    const file = rooted ? "" : filename?.replace(/\\/g, "/") ?? "";
                     if (metadata ? file && !gitInput(file) : file.split("/").includes(".git"))
                         return;
                     const submodule = !metadata && file ? submoduleFor(file) : ".";
