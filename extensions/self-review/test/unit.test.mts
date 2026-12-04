@@ -257,10 +257,14 @@ test("the composer renders review-only suggestions, and only the source comment 
         state.review = { lessons: [{ sourceMessageId: "learn", status: "proposed", savedTo: null }] };
         const source = { author: "user", messageId: "learn", body: "/learn" };
     `, context);
-    assert.doesNotMatch(vm.runInContext("messageHtml(source)", context), /Lesson learned/);
+    const renderSource = (message: string) => vm.runInContext(
+        `messageHtml(threadView({ threadId: "t", kind: "overview", status: "active", author: "user", createdAt: "", anchor: null, location: null, messages: [${message}] }, threadViewContext()).messages[0])`,
+        context,
+    ) as string;
+    assert.doesNotMatch(renderSource("source"), /Lesson learned/);
     vm.runInContext(`Object.assign(state.review.lessons[0], { status: "saved", savedTo: ".github/copilot-instructions.md" })`, context);
-    assert.match(vm.runInContext("messageHtml(source)", context), /Lesson learned/);
-    assert.doesNotMatch(vm.runInContext(`messageHtml({ ...source, messageId: "approval" })`, context), /Lesson learned/);
+    assert.match(renderSource("source"), /Lesson learned/);
+    assert.doesNotMatch(renderSource('{ ...source, messageId: "approval" }'), /Lesson learned/);
 });
 
 test("ordinary feedback can propose or refine guidelines while auto-save is off", () => {

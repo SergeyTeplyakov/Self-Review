@@ -1,13 +1,45 @@
-function manualThreadNeedsWork(thread) {
-    if (thread.status !== "active" || thread.ponytailReport)
-        return false;
-    if (thread.messages.some(m => m.author === "user" && m.delivery && m.delivery.state !== "replied"))
-        return true;
-    if (thread.location?.state === "outdated")
-        return false;
-    const last = thread.messages.at(-1);
-    return last?.author === "user" && last.delivery?.state !== "replied"
-        || last?.outcome === "needs-input" || last?.outcome === "blocked";
+const LESSON_STATUS_TITLES = {
+    proposed: "Proposed by Copilot and not saved yet.",
+    saved: "Saved as a guideline for future work.",
+    declined: "Declined; not saved.",
+};
+const THREAD_STATUSES = ["active", "resolved", "wontfix", "closed"];
+const STATUS_LABELS = { active: "active", resolved: "resolved", wontfix: "won't fix", closed: "closed" };
+const ASSESSMENT_LABELS = {
+    confirmed: "Confirmed", "pre-existing": "Pre-existing", rejected: "Rejected", unverified: "Unverified",
+};
+const SEVERITY_LABELS = {
+    critical: "Critical", required: "Required", optional: "Optional", nit: "Nit", fyi: "FYI",
+};
+const CATEGORY_LABELS = {
+    bug: "bug", suggestion: "suggestion", simplification: "simplification", issue: "issue",
+};
+const EVIDENCE_LABELS = [
+    ["source", "Source / requirement"],
+    ["baseline", "Baseline comparison"],
+    ["validation", "Validation / limits"],
+];
+export function lessonStatus(lesson) {
+    return lesson.status === "proposed" || lesson.status === "declined" || lesson.status === "saved" ? lesson.status : "saved";
+}
+export function lessonStatusTitle(status) {
+    return LESSON_STATUS_TITLES[status];
+}
+export function lineLabel(loc) {
+    if (!loc || loc.startLine == null)
+        return "";
+    return loc.startLine === loc.endLine ? `L${loc.startLine}` : `L${loc.startLine}–${loc.endLine}`;
+}
+export function locationLabel(thread) {
+    const loc = thread.location ?? thread.anchor ?? {};
+    if (thread.kind === "overview")
+        return "Overall";
+    if (thread.kind === "file")
+        return loc.path ?? "";
+    return `${loc.path ?? ""} ${lineLabel(loc)}${loc.side === "old" ? " (old)" : ""}`;
+}
+export function categoryLabel(category) {
+    return CATEGORY_LABELS[category] ?? category;
 }
 export function discussionCountView({ total, toAddress }) {
     return {
@@ -22,6 +54,17 @@ export function sumDiscussionCounts(counts) {
         result.toAddress += count?.toAddress ?? 0;
     }
     return result;
+}
+function manualThreadNeedsWork(thread) {
+    if (thread.status !== "active" || thread.ponytailReport)
+        return false;
+    if (thread.messages.some(m => m.author === "user" && m.delivery && m.delivery.state !== "replied"))
+        return true;
+    if (thread.location?.state === "outdated")
+        return false;
+    const last = thread.messages.at(-1);
+    return last?.author === "user" && last.delivery?.state !== "replied"
+        || last?.outcome === "needs-input" || last?.outcome === "blocked";
 }
 export function sidebarCounts(threads, outstanding, reports, isPlaced) {
     const files = new Map();
@@ -44,15 +87,258 @@ export function sidebarCounts(threads, outstanding, reports, isPlaced) {
     }
     return { overview, files };
 }
-export function threadView(thread, hasDraftReply) {
-    const changed = thread.location?.state === "outdated";
+function deliveryView(message, context) {
+    const delivery = message.delivery;
+    if (!delivery)
+        return null;
+    const retry = (label) => ({ action: "retry", label });
+    switch (delivery.state) {
+        case "draft":
+            return {
+                messageId: message.messageId,
+                className: "draft",
+                title: "Held until you submit the review",
+                text: "Draft",
+                actions: [
+                    { action: "send-draft", label: "Send now" },
+                    { action: "discard-draft", label: "Discard" },
+                ],
+            };
+        case "saving":
+            return { messageId: message.messageId, className: "saving", text: "Sending to Copilot…", actions: [] };
+        case "queued": {
+            const stale = context.busy === false && delivery.queuedAt
+                && context.now - Date.parse(delivery.queuedAt) > 120000;
+            return {
+                messageId: message.messageId,
+                className: "queued",
+                text: "Queued for Copilot",
+                actions: stale ? [retry("Resend")] : [],
+            };
+        }
+        case "processing":
+            return {
+                messageId: message.messageId,
+                className: "processing",
+                text: delivery.parallel
+                    ? delivery.parallelPhase === "ready" ? "Waiting to apply"
+                        : delivery.parallelPhase === "applying" ? "Applying change…"
+                            : "Analyzing comment…"
+                    : "Copilot is working…",
+                actions: [],
+            };
+        case "replied":
+            return { messageId: message.messageId, className: "replied", text: "✓ Replied", actions: [] };
+        case "no-reply":
+            return {
+                messageId: message.messageId,
+                className: "no-reply",
+                title: delivery.error ?? "Copilot finished without replying in this thread",
+                text: delivery.error ? "Processing failed" : "No reply",
+                actions: [retry("Resend")],
+            };
+        case "failed":
+            return {
+                messageId: message.messageId,
+                className: "failed",
+                title: delivery.error ?? "",
+                text: "Delivery failed",
+                actions: [retry("Retry")],
+            };
+    }
+}
+function messageLessonView(message, lessons) {
+    const ids = new Set(message.lessonIds ?? []);
+    return lessons.filter((lesson) => ids.has(lesson.lessonId)).map((lesson) => {
+        const status = lessonStatus(lesson);
+        return {
+            lesson,
+            status,
+            statusTitle: lessonStatusTitle(status),
+            canSave: status === "proposed" && (lesson.scope === "repo" || lesson.scope === "personal"),
+        };
+    });
+}
+function messageView(message, context) {
+    const automatic = message.reviewIntent === "auto-approve";
+    const lessons = messageLessonView(message, context.lessons);
     return {
-        defaultCollapsed: (thread.status !== "active" || (changed && !thread.agentReview)) && !hasDraftReply,
-        anchorChange: changed ? {
-            label: thread.agentReview ? "Original code changed" : "Outdated",
-            note: thread.agentReview
-                ? "The commented code changed or was removed; this does not establish whether the finding still applies"
-                : "The commented code changed or was removed",
+        message,
+        avatar: message.author === "agent" || automatic ? "AI" : "Me",
+        speaker: automatic ? "Automatic fix policy" : message.author === "agent" ? "Copilot" : "You",
+        automatic,
+        avatarAgent: message.author === "agent" || automatic,
+        outcome: message.author === "agent" && message.outcome ? message.outcome : null,
+        verification: message.verification ?? null,
+        delivery: deliveryView(message, context),
+        savedLesson: message.author !== "agent" && context.lessons.some((lesson) => lesson.sourceMessageId === message.messageId && lesson.status === "saved" && lesson.savedTo),
+        lessons,
+        findingEvidence: null,
+    };
+}
+function evidenceSections(evidence) {
+    return EVIDENCE_LABELS.map(([key, label]) => ({
+        label,
+        text: typeof evidence?.[key] === "string" ? evidence[key] : null,
+    }));
+}
+function findingEvidenceView(finding) {
+    if (!finding)
+        return null;
+    return {
+        sections: evidenceSections(finding.evidence),
+        contributions: (finding.contributions ?? []).map((contribution) => ({
+            model: contribution.model,
+            assessment: contribution.assessment ?? null,
+            severity: contribution.severity ?? null,
+            anchor: contribution.anchor
+                ? `${contribution.anchor.path}${contribution.anchor.startLine != null ? ` · ${contribution.anchor.side ?? "new"} ${lineLabel(contribution.anchor)}` : ""}`
+                : null,
+            body: contribution.body,
+            evidence: evidenceSections(contribution.evidence),
+        })),
+        votes: (finding.votes ?? []).map((vote) => ({
+            model: vote.model,
+            decision: vote.decision,
+            severity: vote.severity ?? null,
+            discussion: vote.discussion,
+            rationale: vote.rationale,
+        })),
+    };
+}
+function statusAction(thread, context) {
+    const pending = context.pendingStatuses[thread.threadId];
+    const resolve = thread.status === "active";
+    const target = resolve ? "resolved" : "active";
+    return {
+        label: pending ? (pending === "active" ? "Reactivating…" : "Resolving…") : resolve ? "Resolve" : "Reactivate",
+        target,
+        title: resolve ? "Mark this thread resolved" : "Reopen this thread as active",
+        pending: Boolean(pending),
+    };
+}
+function findingActions(thread, context) {
+    const finding = thread.agentReview;
+    if (!finding)
+        return null;
+    const approval = context.approvals[thread.threadId] ?? { state: "blocked", reason: "This is not an agent finding." };
+    const pending = context.pendingUsefulnessThreadIds.includes(thread.threadId);
+    const approvalPending = context.approvingThreadIds.includes(thread.threadId);
+    return {
+        approval: {
+            label: approval.state === "addressed" ? "Addressed" : approval.state === "approved" ? "Approved"
+                : approval.state === "revalidate" ? "Recheck & apply" : "Approve",
+            title: approval.reason,
+            state: approval.state,
+            enabled: (approval.state === "ready" || approval.state === "revalidate") && !approvalPending,
+            pending: approvalPending,
+            revalidate: approval.state === "revalidate",
+            note: approval.state === "outdated" || approval.state === "blocked" || approval.state === "revalidate"
+                ? approval.reason : null,
+        },
+        discuss: { label: "Discuss", enabled: true },
+        usefulness: [
+            { label: "Useful", value: "useful", pressed: finding.usefulness === "useful", pending },
+            { label: "Not useful", value: "not-useful", pressed: finding.usefulness === "not-useful", pending },
+        ],
+        status: statusAction(thread, context),
+    };
+}
+function triageView(finding) {
+    const triage = finding?.triage;
+    if (!triage)
+        return null;
+    return {
+        label: triage.decision === "ask" ? "Needs your input" : triage.decision === "fix" ? "Recommend fixing" : "Skip",
+        reason: triage.reason,
+    };
+}
+export function threadView(thread, context) {
+    const id = thread.threadId;
+    const loc = thread.location ?? {};
+    const anchor = thread.anchor;
+    const anchorChanged = loc.state === "outdated";
+    const anchorChange = anchorChanged ? {
+        label: thread.agentReview ? "Original code changed" : "Outdated",
+        note: thread.agentReview
+            ? "The commented code changed or was removed; this does not establish whether the finding still applies"
+            : "The commented code changed or was removed",
+    } : null;
+    const reply = context.replyComposers[id] ?? {
+        draft: "", imageIds: [], open: false, batching: false, pending: false, sending: false, uploading: false,
+    };
+    const hasDraftReply = Boolean(reply.draft || reply.imageIds.length);
+    const defaultCollapsed = (thread.status !== "active" || (anchorChanged && !thread.agentReview)) && !hasDraftReply;
+    const collapsed = context.collapsedThreadIds.includes(id) || (defaultCollapsed && !context.expandedThreadIds.includes(id));
+    const pendingDeliveries = thread.messages
+        .filter((message) => message.delivery && message.delivery.state !== "replied")
+        .map((message) => deliveryView(message, context))
+        .filter((view) => view !== null);
+    const finding = thread.agentReview;
+    const moved = anchor?.startLine != null && loc.startLine != null
+        && (anchor.startLine !== loc.startLine || anchor.endLine !== loc.endLine);
+    const findingBadges = finding ? [
+        {
+            text: `${finding.contributions?.map((item) => item.model).join(", ") || finding.model} / ${categoryLabel(finding.category)}`,
+            title: "Reported reviewer models",
+        },
+        {
+            text: ASSESSMENT_LABELS[finding.assessment] ?? "Unverified",
+            title: "Assessment reported by the coordinating agent",
+        },
+        { text: SEVERITY_LABELS[finding.severity] ?? "Severity not reported" },
+    ] : [];
+    const statusPending = Boolean(context.pendingStatuses[id]);
+    const statusBadge = thread.status === "active" ? null : {
+        label: STATUS_LABELS[thread.status],
+        className: `st-${thread.status}`,
+    };
+    const findingEvidence = findingEvidenceView(finding);
+    return {
+        threadId: id,
+        kind: thread.kind,
+        kindLabel: thread.kind === "change" ? "change" : thread.kind,
+        location: locationLabel(thread),
+        showLocation: context.showLocationThreadIds.includes(id),
+        movedLocation: moved && anchor ? {
+            text: `(originally ${lineLabel(anchor)} in ${anchor.revisionId})`,
+            title: `Line numbers changed since ${anchor.revisionId}`,
         } : null,
+        anchorChange,
+        applicability: !anchorChanged && !context.placedThreadIds.includes(id)
+            ? { label: "Not in diff", title: "This location is not part of the current diff" }
+            : null,
+        status: {
+            value: thread.status,
+            label: STATUS_LABELS[thread.status],
+            pending: statusPending,
+            options: THREAD_STATUSES.map((value) => ({ value, label: STATUS_LABELS[value] })),
+        },
+        statusBadge,
+        findingBadges,
+        defaultCollapsed,
+        collapsed,
+        hasDraftReply,
+        pendingDeliveries,
+        originalCode: anchorChanged && anchor?.selectedLines?.length ? {
+            revisionId: anchor.revisionId,
+            lines: lineLabel(anchor),
+            selectedLines: anchor.selectedLines,
+        } : null,
+        messages: thread.messages.map((message, index) => ({
+            ...messageView(message, context),
+            findingEvidence: index === 0 ? findingEvidence : null,
+        })),
+        findingEvidence,
+        triage: triageView(finding),
+        findingActions: findingActions(thread, context),
+        statusAction: finding ? null : statusAction(thread, context),
+        composer: {
+            ...reply,
+            key: `reply:${id}`,
+            placeholder: "Reply…",
+            open: reply.open || hasDraftReply || reply.pending || reply.imageIds.length > 0 || reply.uploading,
+            revisionId: context.currentRevisionId,
+        },
     };
 }

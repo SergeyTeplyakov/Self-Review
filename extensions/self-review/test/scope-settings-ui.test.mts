@@ -150,6 +150,26 @@ async function loadApp(globals: Record<string, unknown> & { fetch?: MockFetch } 
     };
 }
 
+function renderMessage(app: LoadedApp, message: unknown): string {
+    return app.run(`(() => {
+        const thread = {
+            threadId: "test-message", kind: "overview", status: "active", author: "user", createdAt: "",
+            anchor: null, location: null, messages: [${JSON.stringify(message)}],
+        };
+        return messageHtml(threadView(thread, threadViewContext()).messages[0]);
+    })()`);
+}
+
+function renderDelivery(app: LoadedApp, message: unknown): string {
+    return app.run(`(() => {
+        const thread = {
+            threadId: "test-delivery", kind: "overview", status: "active", author: "user", createdAt: "",
+            anchor: null, location: null, messages: [${JSON.stringify(message)}],
+        };
+        return deliveryHtml(threadView(thread, threadViewContext()).messages[0].delivery);
+    })()`);
+}
+
 const reviewFixture = (overrides: Record<string, unknown> = {}) => ({
     reviewId: "r", title: "Feature work", repoRoot: "C:\\repo", base: "main", branch: "feature", scope: "all", currentRevisionId: "r1",
     revisions: [{ revisionId: "r1", files: 2, additions: 3, deletions: 1, createdAt: "2026-01-01T00:00:00Z" }],
@@ -164,7 +184,7 @@ test("agent reply renders Markdown issue links as external anchors", async () =>
     const body = "See [#31](https://github.com/SergeyTeplyakov/Self-Review/issues/31) and "
         + "[**docs & notes**](http://example.test/a(b)?x=1&y=2 \"References\").";
     const message = { messageId: "reply", author: "agent", body, createdAt: "2026-01-01T00:00:00Z" };
-    const html = app.run(`messageHtml(${JSON.stringify(message)})`);
+    const html = renderMessage(app, message);
     assert.ok(html.includes('<a href="https://github.com/SergeyTeplyakov/Self-Review/issues/31" target="_blank" rel="noopener noreferrer" data-markdown-link>#31</a>'));
     assert.ok(html.includes('<a href="http://example.test/a(b)?x=1&amp;y=2" target="_blank" rel="noopener noreferrer" data-markdown-link><strong>docs &amp; notes</strong></a>'));
 });
@@ -240,7 +260,7 @@ test("agent reply keeps non-web destinations, raw HTML and code inert", async ()
         "```md\n[fenced](https://example.test/)\n```",
     ].join("\n");
     const message = { messageId: "reply", author: "agent", body, createdAt: "2026-01-01T00:00:00Z" };
-    const html = app.run(`messageHtml(${JSON.stringify(message)})`);
+    const html = renderMessage(app, message);
     assert.equal(html.match(/<a\b/g)?.length, 1, "only the valid link becomes an anchor");
     assert.doesNotMatch(html, /<(?:b|i|img)\b/);
     assert.ok(html.includes("[local](//example.test/path) [file](file:///temp/notes) [bad](https://)"));
@@ -279,7 +299,7 @@ test("Markdown links in replies and verification prevent canvas navigation and l
         messageId: "reply", author: "agent", body: "Result", createdAt: "2026-01-01T00:00:00Z",
         verification: `[Verification run](${href})`,
     };
-    assert.match(app.run(`messageHtml(${JSON.stringify(message)})`),
+    assert.match(renderMessage(app, message),
         /<div class="verification">Verification: <a [^>]+ data-markdown-link>Verification run<\/a>/);
     const link = Object.assign(new MockElement("A"), { href });
     const target = new MockElement("STRONG");
@@ -1798,7 +1818,7 @@ test("a completed run heads its summary with counts, severities, AI credits and 
         }],
     });
     const html = app.run("agentCommentsView()");
-    const findingsHtml = app.run("state.review.threads.map(threadHtml).join('')");
+    const findingsHtml = app.run("state.review.threads.map((thread) => threadHtml(thread)).join('')");
     const head = required(html.match(/<section class="ar-dense-head"[^>]*>(.*?)<\/section>/s)?.[1]);
     assert.match(head, /Needs attention.*1\/3 discussions.*2 Required.*Total AI credits: 0\.875.*Duration: 2m 6s/s, "AI credits come before the duration, which goes last");
     assert.doesNotMatch(head, /Bugs: |Simplifications: /, "the summary does not break findings down by category");
@@ -2213,7 +2233,7 @@ test("an older run's simplification report moves from the Overview to its run; n
 
 test("agreed finding exposes all reviewer evidence and votes without treating them as HTML", async () => {
     const app = await loadApp();
-    const html = app.run<(finding: unknown) => string>("findingEvidenceHtml")({
+    const finding = {
         model: "model-a", category: "issue", assessment: "confirmed", severity: "required",
         runId: "run", revisionId: "r1", evidence: { source: "source", baseline: "base", validation: "checked" },
         contributions: [
@@ -2222,7 +2242,14 @@ test("agreed finding exposes all reviewer evidence and votes without treating th
                 assessment: "confirmed", severity: "optional", anchor: { revisionId: "r1", path: "a.ts", side: "new", startLine: 2, endLine: 3 } },
         ],
         votes: [{ model: "model-b", decision: "agree", discussion: "<discussion>", rationale: "<reason>" }],
-    });
+    };
+    const html = app.run(`(() => {
+        const thread = {
+            threadId: "evidence", kind: "overview", status: "active", author: "agent", createdAt: "",
+            anchor: null, location: null, messages: [], agentReview: ${JSON.stringify(finding)},
+        };
+        return findingEvidenceHtml(threadView(thread, threadViewContext()).findingEvidence);
+    })()`);
     assert.match(html, /model-a/);
     assert.match(html, /model-b/);
     assert.match(html, /confirmed \/ optional/);
@@ -2264,24 +2291,10 @@ test("findingApproval preserves approvals and distinguishes unchanged files from
     assert.equal(check("active", {}, undefined).state, "outdated");
 });
 
-test("model findings can be rechecked, while closed, unconfirmed and already approved findings stay disabled", async () => {
+test("finding thread renderer wires the view actions and escapes evidence", async () => {
     const app = await loadApp();
     app.state.review = reviewFixture();
-    const thread: {
-        threadId: string;
-        kind: string;
-        status: string;
-        messages: Array<{ messageId: string; author: string; body: string; createdAt: string }>;
-        agentReview?: {
-            model: string;
-            category: string;
-            revisionId: string;
-            assessment: string | undefined;
-            severity: string;
-            evidence: { source: string; baseline: string; validation: string };
-            approvalMessageId?: string;
-        };
-    } = {
+    const thread = {
         threadId: "t-model", kind: "overview", status: "active", messages: [{ messageId: "m", author: "agent", body: "A suggestion", createdAt: new Date().toISOString() }],
         agentReview: {
             model: "<model>", category: "simplification", revisionId: "r1", assessment: "confirmed", severity: "optional",
@@ -2289,7 +2302,6 @@ test("model findings can be rechecked, while closed, unconfirmed and already app
         },
     };
     const html = () => app.run(`threadHtml(${JSON.stringify(thread)})`);
-    const finding = required(thread.agentReview);
     assert.match(html(), /&lt;model&gt; \/ simplification/);
     assert.match(html(), /data-action="approve-finding"[^>]*>Approve/);
     assert.match(html(), /data-action="discuss-finding"/);
@@ -2299,29 +2311,6 @@ test("model findings can be rechecked, while closed, unconfirmed and already app
     assert.match(html(), /Evidence and verification/);
     assert.match(html(), /source &lt;unsafe&gt;/);
     assert.doesNotMatch(html(), /<unsafe>/);
-    for (const assessment of ["pre-existing", "rejected", "unverified", undefined]) {
-        finding.assessment = assessment;
-        assert.match(html(), /data-action="approve-finding"[^>]*disabled/, `${assessment} is not approvable`);
-        assert.match(html(), /data-action="discuss-finding"/);
-    }
-    finding.assessment = "confirmed";
-    finding.severity = "fyi";
-    assert.match(html(), /data-action="approve-finding"[^>]*disabled/);
-    finding.severity = "optional";
-    finding.evidence.baseline = "";
-    assert.match(html(), /data-action="approve-finding"[^>]*disabled/);
-    finding.evidence.baseline = "Compared both sides.";
-    finding.revisionId = "r0";
-    assert.match(html(), /data-action="approve-finding"[^>]*data-revalidate="true"[^>]*>Recheck &amp; apply<\/button>/);
-    assert.doesNotMatch(html(), /data-action="approve-finding"[^>]*disabled/);
-    finding.revisionId = "r1";
-    finding.approvalMessageId = "approved";
-    assert.match(html(), /disabled>Approved/);
-    delete finding.approvalMessageId;
-    thread.status = "closed";
-    assert.match(html(), /data-action="approve-finding"[^>]*disabled/);
-    delete thread.agentReview;
-    assert.doesNotMatch(html(), /approve-finding|discuss-finding/);
 });
 
 const evidence = { source: "source", baseline: "baseline", validation: "validation" };
@@ -2392,7 +2381,7 @@ test("a finished review retains its report after edits and shows remaining fix w
     assert.equal((html.match(/data-outdated/g) ?? []).length, 2, "each finding needing rechecking is tagged on its row");
     assert.match(html, /Recheck · r1/);
     app.run('agentRunState.findingId = "t1"');
-    const threadHtml = app.run<string>("state.review.threads.map(threadHtml).join('')");
+    const threadHtml = app.run<string>("state.review.threads.map((thread) => threadHtml(thread)).join('')");
     assert.match(threadHtml, /class="finding-note" data-state="revalidate">Reviewed on r1; current code is r2/);
     assert.match(threadHtml, /data-action="approve-finding"[^>]*data-revalidate="true"[^>]*>Recheck &amp; apply<\/button>/);
     assert.doesNotMatch(threadHtml, /data-action="approve-finding"[^>]*disabled/);
@@ -3112,7 +3101,7 @@ test("repository guideline proposals show an editable mapping and destination pr
             destination: { kind: "language", language: "csharp", applyTo: "**/*.cs" }, createdAt: "2026-01-01T00:00:00Z",
         }],
     });
-    const html = app.run("messageHtml({ messageId: 'm', author: 'agent', body: 'Done', createdAt: '2026-01-02T00:00:00Z', lessonIds: ['lesson/route'] })");
+    const html = renderMessage(app, { messageId: "m", author: "agent", body: "Done", createdAt: "2026-01-02T00:00:00Z", lessonIds: ["lesson/route"] });
     assert.match(html, /Reviewed file: <code>src\/Area\/Rules\.cs<\/code>/);
     assert.match(html, /name="pathPrefix" value="src\/Area"/);
     assert.match(html, /name="instructionRoot" value="src\/Area"/);
@@ -3135,9 +3124,9 @@ test("legacy repository proposals infer language from their recovered reviewed p
         }],
     });
 
-    const html = app.run(`messageHtml(${JSON.stringify({
+    const html = renderMessage(app, {
         messageId: "m", author: "agent", body: "Learned rule", createdAt: "2026-01-02T00:00:00Z", lessonIds: ["lesson/legacy"],
-    })})`);
+    });
     assert.match(html, /Reviewed file: <code>src\/Area\/Rules\.cs<\/code>/);
     assert.match(html, /name="destinationKind"><option value="language" selected>/);
     assert.match(html, /name="applyTo" value="\*\*\/\*\.cs"/);
@@ -3157,9 +3146,9 @@ test("legacy Go proposals infer a language-specific destination", async () => {
         }],
     });
 
-    const html = app.run(`messageHtml(${JSON.stringify({
+    const html = renderMessage(app, {
         messageId: "m", author: "agent", body: "Learned rule", createdAt: "2026-01-02T00:00:00Z", lessonIds: ["lesson/go"],
-    })})`);
+    });
     assert.match(html, /name="destinationKind"><option value="language" selected>/);
     assert.match(html, /name="language" value="go"/);
     assert.match(html, /name="applyTo" value="\*\*\/\*\.go"/);
@@ -3178,9 +3167,9 @@ test("overview proposals retain the configured repository-root mapping", async (
         }],
     });
 
-    const html = app.run(`messageHtml(${JSON.stringify({
+    const html = renderMessage(app, {
         messageId: "m", author: "agent", body: "Learned rule", createdAt: "2026-01-02T00:00:00Z", lessonIds: ["lesson/overview"],
-    })})`);
+    });
     assert.match(html, /name="pathPrefix" value=""/);
     assert.match(html, /name="instructionRoot" value="src\/Area"/);
     assert.doesNotMatch(html, /name="splitLanguageSpecific" checked/);
@@ -3229,9 +3218,9 @@ test("destination edits and expanded state survive a main-content rerender", asy
     const main = Object.assign(new MockElement(), { querySelectorAll: () => [form] });
 
     app.run<(main: MockElement) => void>("captureDestinationFormDrafts")(main);
-    const html = app.run(`messageHtml(${JSON.stringify({
+    const html = renderMessage(app, {
         messageId: "m", author: "agent", body: "Learned rule", createdAt: "2026-01-02T00:00:00Z", lessonIds: ["lesson/draft"],
-    })})`);
+    });
     assert.match(html, /<details class="lesson-destination" open>/);
     assert.match(html, /name="instructionRoot" value="docs\/Area"/);
     assert.match(html, /name="language" value="go"/);
@@ -3286,9 +3275,9 @@ test("untouched proposal destinations follow Configure mapping updates", async (
 
     app.state.settings = settingsFixture({ instructionMappings: [newMapping] });
     app.run<(main: MockElement) => void>("captureDestinationFormDrafts")(main);
-    const html = app.run(`messageHtml(${JSON.stringify({
+    const html = renderMessage(app, {
         messageId: "m", author: "agent", body: "Learned rule", createdAt: "2026-01-02T00:00:00Z", lessonIds: ["lesson/untouched"],
-    })})`);
+    });
 
     assert.match(html, /<details class="lesson-destination" open>/, "expanded state survives the rerender");
     assert.match(html, /name="pathPrefix" value="src\/Area"/);
@@ -3343,15 +3332,15 @@ test("duplicate proposal cards keep destination edits separate", async () => {
         messageId: "m2", author: "agent", body: "Refined proposal.", createdAt: "2026-01-03T00:00:00Z",
         lessonIds: ["lesson/shared"],
     };
-    assert.match(app.run(`messageHtml(${JSON.stringify(firstMessage)})`), /data-lesson-message="m1"/);
-    assert.match(app.run(`messageHtml(${JSON.stringify(secondMessage)})`), /data-lesson-message="m2"/);
+    assert.match(renderMessage(app, firstMessage), /data-lesson-message="m1"/);
+    assert.match(renderMessage(app, secondMessage), /data-lesson-message="m2"/);
 
     app.run("onInput")({ target: edited.root });
     const main = Object.assign(new MockElement(), { querySelectorAll: () => [edited.form, untouched.form] });
     app.run<(main: MockElement) => void>("captureDestinationFormDrafts")(main);
 
-    const firstHtml = app.run(`messageHtml(${JSON.stringify(firstMessage)})`);
-    const secondHtml = app.run(`messageHtml(${JSON.stringify(secondMessage)})`);
+    const firstHtml = renderMessage(app, firstMessage);
+    const secondHtml = renderMessage(app, secondMessage);
     assert.match(firstHtml, /name="instructionRoot" value="edited\/Area"/);
     assert.match(firstHtml, /<details class="lesson-destination" open>/);
     assert.match(firstHtml, /data-destination-edited="true"/);
@@ -3770,9 +3759,9 @@ test("a save conflict discards a destination edit made against mappings that cha
     assert.deepEqual(saves[0].expectedInstructionMappings, [oldMapping], "the save carries the mappings the card was edited against");
     assert.deepEqual(saves[0].mapping, proposal.mapping);
     assert.equal(form.dataset.destinationEdited, undefined);
-    const html = app.run(`messageHtml(${JSON.stringify({
+    const html = renderMessage(app, {
         messageId: "m", author: "agent", body: "Learned rule", createdAt: "2026-01-02T00:00:00Z", lessonIds: ["lesson/stale"],
-    })})`);
+    });
     assert.match(html, /name="instructionRoot" value="new\/Area"/, "the card shows the current stored mapping");
     assert.doesNotMatch(html, /data-destination-edited="true"/);
     assert.ok(html.includes(`data-expected-mappings="${JSON.stringify([newMapping]).replace(/"/g, "&quot;")}"`), "the next save is checked against the current mappings");
@@ -3839,9 +3828,9 @@ test("a save conflict on an untouched card shows the current stored mapping befo
 
     assert.equal(saves.length, 1);
     assert.deepEqual(saves[0].expectedInstructionMappings, [oldMapping]);
-    const html = app.run(`messageHtml(${JSON.stringify({
+    const html = renderMessage(app, {
         messageId: "m", author: "agent", body: "Learned rule", createdAt: "2026-01-02T00:00:00Z", lessonIds: ["lesson/untouched"],
-    })})`);
+    });
     assert.match(html, /name="instructionRoot" value="new\/Area"/, "the card shows the current stored mapping");
     assert.ok(html.includes(`data-expected-mappings="${JSON.stringify([newMapping]).replace(/"/g, "&quot;")}"`), "the next save is checked against the current mappings");
 });
@@ -4023,7 +4012,7 @@ test("lessons show their status next to each rule in the thread and in the Lesso
             { lessonId: "l-4", threadId: "t2", scope: "repo", rule: "Unknown status", status: "bogus", savedTo: null, createdAt: "2026-01-04T00:00:00Z" },
         ],
     });
-    const message = (lessonIds: string[]) => app.run(`messageHtml(${JSON.stringify({ messageId: "m", author: "agent", body: "Done", outcome: "fixed", createdAt: "2026-01-02T00:00:00Z", lessonIds })})`);
+    const message = (lessonIds: string[]) => renderMessage(app, { messageId: "m", author: "agent", body: "Done", outcome: "fixed", createdAt: "2026-01-02T00:00:00Z", lessonIds });
 
     const html = message(["l-1", "l-2", "missing"]);
     assert.match(html, /<li><span class="badge">repo<\/span> <span class="badge lesson-saved"[^>]*>saved<\/span> Prefer <code>ILogger<\/code> <span class="muted mono">→ AGENTS\.md<\/span><\/li>/, "a lesson recorded before statuses existed was saved");
@@ -4050,7 +4039,7 @@ test("Save guideline posts the exact rendered lesson and leaves the proposal vis
     app.state.review = reviewFixture({
         lessons: [{ lessonId: "lesson/one", threadId: "t1", scope: "personal", rule, status: "proposed", createdAt: "2026-01-01T00:00:00Z" }],
     });
-    const message = () => app.run("messageHtml({ messageId: 'm', author: 'agent', body: 'Done', createdAt: '2026-01-02T00:00:00Z', lessonIds: ['lesson/one'] })");
+    const message = () => renderMessage(app, { messageId: "m", author: "agent", body: "Done", createdAt: "2026-01-02T00:00:00Z", lessonIds: ["lesson/one"] });
     const html = message();
     assert.match(html, /Prefer &lt;safe&gt; &amp; focused/);
     const encodedProposal = required(html.match(/data-proposal="([^"]*)"/))[1];
@@ -4291,7 +4280,7 @@ test("the composer and the draft badge follow the delivery mode", async () => {
     app.run(`state.pending.set("file:a.cs", { sending: true })`);
     assert.match(composer(), /data-draft="0" title="[^"]*" disabled>Send now<\/button><button class="primary" [^>]*data-draft="1" title="[^"]*" disabled>Saving…<\/button>/);
 
-    const badge = app.run(`deliveryHtml(${JSON.stringify(userMessage('m"1', "draft"))})`);
+    const badge = renderDelivery(app, userMessage('m"1', "draft"));
     assert.match(badge, /^<span class="delivery draft" title="Held until you submit the review">Draft · /);
     assert.match(badge, /<button class="link" data-action="send-draft" data-message="m&quot;1">Send now<\/button>/);
     assert.match(badge, /<button class="link" data-action="discard-draft" data-message="m&quot;1">Discard<\/button>/);
