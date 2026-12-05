@@ -1,14 +1,20 @@
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { setTimeout as realDelay } from "node:timers/promises";
 import { captureSnapshot, Delivery, ReviewService, ReviewWatcher, Store, runGit, startReviewServer } from "./modules.mjs";
 
+const execFileAsync = promisify(execFile);
+// Rooted event tests run only in a child process that a parent test can kill.
+const isolatedChildVariable = "SELF_REVIEW_WATCHER_ISOLATED";
+const isolatedChild = process.env[isolatedChildVariable] === "1";
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(predicate: () => boolean | Promise<boolean>): Promise<void> {
     const deadline = Date.now() + 10000;
@@ -419,6 +425,94 @@ test("unnamed events always refresh and directory replacement does not discard a
     checkout("file.ts");
     await until(() => calls > before);
     assert.deepEqual(f.logs, []);
+});
+
+test("a parent process bounds the rooted event tests", { skip: isolatedChild }, async () => {
+    // The deleted-root loop was synchronous, and a blocked event loop cannot time out its own test.
+    const child = await execFileAsync(process.execPath, ["--test-reporter=tap", "--test-name-pattern=^rooted event names", fileURLToPath(import.meta.url)], {
+        // An inherited runner context would make the child emit the runner's binary protocol instead of TAP.
+        env: { ...process.env, NODE_TEST_CONTEXT: undefined, [isolatedChildVariable]: "1" },
+        timeout: 60000,
+        windowsHide: true,
+    }).catch((error: Error & { killed?: boolean; stdout?: string; stderr?: string }) => assert.fail(error.killed
+        ? `Rooted event handling did not finish within 60 seconds.\n${error.stdout}`
+        : `${error.stdout}${error.stderr}`));
+    assert.match(child.stdout, /^# fail 0$/m);
+    assert.match(child.stdout, /^# pass [1-9]/m, "the child ran the rooted event tests");
+});
+
+test("rooted event names are root-level events, and a deleted watch root stops watching", { skip: !isolatedChild }, async (t) => {
+    const f = await fixture(t);
+    const sources = new Map<string, { change: (file: string | null, event?: "rename" | "change") => void; closed: boolean }>();
+    let calls = 0;
+    const watcher = new ReviewWatcher({
+        getReview: (id) => f.service.getReview(id),
+        refresh: async () => { calls++; return { revisionId: "r1", created: false, moved: 0 }; },
+    }, (text) => f.logs.push(text), 10, (root, change) => {
+        const source = { change, closed: false };
+        sources.set(root, source);
+        return { close: () => { source.closed = true; } };
+    });
+    t.after(() => watcher.close());
+    await watcher.setReview(f.id);
+    const checkout = sources.get(f.repo)?.change;
+    const metadata = [...sources].find(([root]) => root !== f.repo)?.[1].change;
+    assert.ok(checkout);
+    assert.ok(metadata);
+    const windows = process.platform === "win32";
+    // Windows reports the deleted watch root by its absolute, long-path-prefixed name.
+    const rooted = ["/", f.repo, ...windows ? ["\\\\?\\C:\\Users\\dev\\copilot-worktrees\\removed", "C:\\removed"] : []];
+    for (const source of [checkout, metadata]) {
+        for (const name of rooted) {
+            const before = calls;
+            source(name, "rename");
+            await until(() => calls > before);
+        }
+    }
+    assert.deepEqual(f.logs, []);
+
+    await rm(f.repo, { recursive: true, force: true });
+    const before = calls;
+    for (let i = 0; i < 1000; i++) checkout(windows ? `\\\\?\\${f.repo}` : f.repo, "rename");
+    assert.ok([...sources.values()].every((source) => source.closed), "every watcher for the deleted checkout is released");
+    assert.equal(f.logs.length, 1);
+    assert.match(f.logs[0], /automatic refresh unavailable: .* no longer exists/);
+    await delay(100);
+    assert.equal(calls, before, "a deleted root does not schedule refreshes");
+});
+
+test("rooted event names exclude drive and long-path names outside Windows", { skip: !isolatedChild || process.platform === "win32" }, async (t) => {
+    const f = await fixture(t);
+    let checkout: ((file: string | null, event?: "rename" | "change") => void) | undefined;
+    let calls = 0;
+    const checks: string[] = [];
+    const watcher = new ReviewWatcher({
+        getReview: (id) => f.service.getReview(id),
+        refresh: async () => { calls++; return { revisionId: "r1", created: false, moved: 0 }; },
+    }, (text) => f.logs.push(text), 10, (root, change) => {
+        if (root === f.repo) checkout = change;
+        return { close() {} };
+    }, async (root, args, options) => {
+        const result = await runGit(root, args, options);
+        checks.push(options?.input ?? "");
+        return result;
+    });
+    t.after(() => watcher.close());
+    await watcher.setReview(f.id);
+    assert.ok(checkout);
+    // Here a directory can be named C:, and Git ignore rules still apply to its output.
+    await mkdir(path.join(f.repo, "C:", "build"), { recursive: true });
+    await writeFile(path.join(f.repo, "C:", "build", "output.log"), "ignored\n");
+    const before = calls;
+    checkout("C:/build/output.log", "change");
+    await until(() => checks.includes("C:/build/output.log\0"));
+    await delay(100);
+    assert.equal(calls, before, "an ignored file under C: does not refresh");
+    assert.deepEqual(f.logs, []);
+    // Outside Windows this is a relative name: handling it must return rather than walk its parents forever.
+    const checked = checks.length;
+    checkout("\\\\?\\C:\\removed", "rename");
+    await until(() => checks.length > checked);
 });
 
 test("deletion refreshes when a captured untracked file was never inventoried", async (t) => {

@@ -1,4 +1,4 @@
-import { watch } from "node:fs";
+import { existsSync, watch } from "node:fs";
 import type { FSWatcher } from "node:fs";
 import { lstat } from "node:fs/promises";
 import path from "node:path";
@@ -15,17 +15,23 @@ const message = (error: unknown) => error instanceof Error ? error.message : Str
 const plainPath = (spec: string) => /^(?:[\w .@+-]+\/)*[\w .@+-]+\/?$/.test(spec)
     && !spec.split("/").some((part) => part === "." || part === "..");
 const within = (file: string, root: string) => file === root || file.startsWith(`${root}/`);
+// Nearest first. dirname stops changing at a root, so the walk must end there too.
+function* parentDirectories(file: string): Generator<string> {
+    let parent = path.posix.dirname(file);
+    while (parent !== ".") {
+        yield parent;
+        const next = path.posix.dirname(parent);
+        if (next === parent) return;
+        parent = next;
+    }
+}
 type WatchDirectory = (root: string, changed: (file: string | null, event?: "rename" | "change") => void, failed: (error: Error) => void) => Pick<FSWatcher, "close">;
 type FileInventory = { files: Set<string>; directories: Set<string> };
 type GitInventory = FileInventory & { submodules: Set<string>; submoduleFiles: Map<string, FileInventory> };
 function fileInventory(files: Iterable<string>): FileInventory {
     const inventory: FileInventory = { files: new Set(files), directories: new Set() };
     for (const file of inventory.files) {
-        let parent = path.posix.dirname(file);
-        while (parent !== ".") {
-            inventory.directories.add(parent);
-            parent = path.posix.dirname(parent);
-        }
+        for (const parent of parentDirectories(file)) inventory.directories.add(parent);
     }
     return inventory;
 }
@@ -117,10 +123,9 @@ export class ReviewWatcher {
                 const result = await this.service.refresh(reviewId, isCurrent);
                 if (result !== null && isCurrent()) needsRefresh = false;
             };
-            const submoduleFor = (file: string) => {
-                let parent = path.posix.dirname(file);
-                while (parent !== "." && !known.submodules.has(parent)) parent = path.posix.dirname(parent);
-                return parent;
+            const submoduleFor = (file: string, submodules = known.submodules) => {
+                for (const parent of parentDirectories(file)) if (submodules.has(parent)) return parent;
+                return ".";
             };
             const ignoreLocation = (file: string, parent: string) => {
                 if (matchesPaths([known], [file])) return null;
@@ -184,15 +189,13 @@ export class ReviewWatcher {
 
                             const submodulePaths = new Map<string, string[]>();
                             for (const changed of changedPaths) {
-                                let parent = path.posix.dirname(changed);
-                                while (parent !== ".") {
+                                for (const parent of parentDirectories(changed)) {
                                     if (known.submodules.has(parent) || next.submodules.has(parent)) {
                                         const entries = submodulePaths.get(parent) ?? [];
                                         entries.push(path.posix.relative(parent, changed));
                                         submodulePaths.set(parent, entries);
                                         break;
                                     }
-                                    parent = path.posix.dirname(parent);
                                 }
                             }
                             for (const [submodule, paths] of submodulePaths) {
@@ -208,8 +211,7 @@ export class ReviewWatcher {
                                 // A concurrent refresh may capture an untracked file before either inventory sees its deletion.
                                 const missingByRoot = new Map<string, Set<string>>();
                                 for (const missing of missingPaths) {
-                                    let submodule = path.posix.dirname(missing);
-                                    while (submodule !== "." && !next.submodules.has(submodule)) submodule = path.posix.dirname(submodule);
+                                    const submodule = submoduleFor(missing, next.submodules);
                                     const root = submodule === "." ? review.repoRoot : path.join(review.repoRoot, submodule);
                                     const relative = submodule === "." ? missing : path.posix.relative(submodule, missing);
                                     const paths = missingByRoot.get(root) ?? new Set<string>();
@@ -297,7 +299,17 @@ export class ReviewWatcher {
                 };
                 const watcher = this.watchDirectory(root, (filename, event) => {
                     if (generation !== this.generation || this.closed) return;
-                    const file = filename?.replace(/\\/g, "/") ?? "";
+                    // Windows reports a deleted watch root by its absolute name, e.g. \\?\C:\...\root.
+                    // Use host path rules: outside Windows, C:/x is an ordinary relative path.
+                    const rooted = filename !== null && path.isAbsolute(filename);
+                    if (rooted && !existsSync(root)) {
+                        // Windows repeats this event without pause once the root is deleted.
+                        this.release();
+                        this.warn(new Error(`${root} no longer exists`));
+                        return;
+                    }
+                    // A rooted name is the watch root itself, so rescan as for an unnamed event.
+                    const file = rooted ? "" : filename?.replace(/\\/g, "/") ?? "";
                     if (metadata ? file && !gitInput(file) : file.split("/").includes(".git")) return;
                     const submodule = !metadata && file ? submoduleFor(file) : ".";
                     if (!metadata && file && outsideReview(submodule === "." ? file : submodule)) return;
