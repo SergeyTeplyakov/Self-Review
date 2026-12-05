@@ -156,9 +156,12 @@ export function retiredCommitError(review: Pick<Review, "reviewId">) {
     return new ReviewError("unsupported", `Review ${review.reviewId} is a historical single-commit review. That mode was removed; its local notes remain stored but it can no longer be opened. Open an All changes or Pending changes review instead.`);
 }
 
+// Identifies a checkout the way review IDs do, so path spelling and case do not tell two checkouts apart.
+const checkoutKey = (repoRoot: string) => path.resolve(repoRoot).toLowerCase();
+
 // The "all" id must stay identical to the pre-scope computation so existing reviews keep their threads.
 export function computeReviewId({ repoRoot, branch, base, paths = [], exclude = [], scope = "all" }: ReviewIdentity) {
-    const parts = [path.resolve(repoRoot).toLowerCase(), branch, base, [...paths].sort().join(","), [...exclude].sort().join(",")];
+    const parts = [checkoutKey(repoRoot), branch, base, [...paths].sort().join(","), [...exclude].sort().join(",")];
     if (scope === "pending") parts.push("pending");
     const hash = createHash("sha256").update(parts.join("|")).digest("hex").slice(0, 8);
     const label = scope === "pending" ? `${path.basename(repoRoot)}-${branch}-pending` : `${path.basename(repoRoot)}-${branch}-vs-${base}`;
@@ -584,6 +587,15 @@ export class ReviewService extends EventEmitter {
         const review = await this.store.readReview(reviewId);
         if (!review) throw notFound(`Review ${reviewId} not found.`);
         return review;
+    }
+
+    // True when a stored review belongs to a checkout other than the one containing directory. A missing review or a
+    // directory outside any repository is not evidence of another checkout.
+    async isOtherCheckout(reviewId: string, directory: string) {
+        const review = await this.store.readReview(reviewId);
+        if (!review) return false;
+        const root = await this.git.resolveRepoRoot(directory).catch(() => null);
+        return root !== null && checkoutKey(root) !== checkoutKey(review.repoRoot);
     }
 
     async updateDescription(reviewId: string, { body, expectedVersion }: { body?: unknown; expectedVersion?: unknown }) {

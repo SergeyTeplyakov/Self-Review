@@ -58,6 +58,47 @@ test("reply action schema accepts a suggested general instruction destination", 
     assert.equal(destination?.additionalProperties, false);
 });
 
+test("opening without a review or repository shows the session's checkout", async () => {
+    const checkout = async (name: string) => {
+        const repo = path.join(tmp, name);
+        await runGit(tmp, ["init", "-q", "-b", "main", repo]);
+        await mkdir(path.join(repo, "src"));
+        await writeFile(path.join(repo, "src", "a.ts"), "base\n");
+        await git(repo, "add", ".");
+        await git(repo, "commit", "-q", "-m", "base");
+        return repo;
+    };
+    const first = await checkout("first-checkout");
+    const second = await checkout("second-checkout");
+    await loadExtension();
+    const canvas = required(host.canvases[0]);
+    const store = new Store(defaultDataRoot());
+    const instanceId = "shared-panel";
+    const shown = async () => {
+        const reviewId = required(await store.getInstanceContext(instanceId)).reviewId;
+        return { reviewId, repoRoot: path.resolve(required(await store.readReview(reviewId)).repoRoot).toLowerCase() };
+    };
+    const rootOf = (repo: string) => path.resolve(repo).toLowerCase();
+    try {
+        await canvas.open({ instanceId, input: { repoPath: first, paths: ["src"], scope: "pending" }, session: { workingDirectory: first } });
+        const filtered = (await shown()).reviewId;
+        await canvas.open({ instanceId, input: {}, session: { workingDirectory: path.join(first, "src") } });
+        assert.equal((await shown()).reviewId, filtered, "reopening from the same checkout keeps its scope and filters");
+
+        await canvas.open({ instanceId, input: {}, session: { workingDirectory: second } });
+        assert.equal((await shown()).repoRoot, rootOf(second), "an open panel follows the session's checkout");
+
+        await canvas.onClose?.({ instanceId });
+        await canvas.open({ instanceId, input: {}, session: { workingDirectory: first } });
+        assert.equal((await shown()).repoRoot, rootOf(first), "a persisted mapping to another checkout is not reused");
+
+        await canvas.open({ instanceId, input: { reviewId: filtered }, session: { workingDirectory: second } });
+        assert.equal((await shown()).reviewId, filtered, "an explicit review for another checkout still opens");
+    } finally {
+        await canvas.onClose?.({ instanceId });
+    }
+});
+
 test("reopening a retired commit review without a usable origin keeps its path filters", async () => {
     const repo = path.join(tmp, "proj");
     await runGit(tmp, ["init", "-q", "-b", "main", repo]);
