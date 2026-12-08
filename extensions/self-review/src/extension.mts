@@ -217,7 +217,10 @@ async function openReview(ctx: OpenContext): Promise<Awaited<ReturnType<Canvas["
         reviewId = await service.ensureReview(input, { cwd });
     } else {
         const mapped = await store.getInstanceContext(ctx.instanceId);
-        const previous = instances.get(ctx.instanceId)?.reviewId ?? mapped?.reviewId;
+        const last = instances.get(ctx.instanceId)?.reviewId ?? mapped?.reviewId;
+        // Instance IDs are chosen by callers and outlive sessions, so a panel's last review is reused only in its own checkout.
+        const sessionDirectory = ctx.session?.workingDirectory;
+        const previous = last && sessionDirectory && await service.isOtherCheckout(last, sessionDirectory) ? undefined : last;
         if (previous) {
             try {
                 reviewId = await service.ensureReview({ reviewId: previous, title, scope: input.scope }, { cwd });

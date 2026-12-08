@@ -76,10 +76,11 @@ export async function readGitBlobPrefixes(cwd: string, oids: string[], maxBytes:
 /**
  * @param {string} cwd
  * @param {string[]} args
- * @param {{allowFail?: boolean, input?: string}} [options]
  * @returns {Promise<{ok: boolean, stdout: string, stderr: string, exitCode: number | null}>}
  */
-export function runGit(cwd: string, args: string[], { allowFail = false, input, env }: { allowFail?: boolean; input?: string; env?: NodeJS.ProcessEnv } = {}): Promise<{
+export function runGit(cwd: string, args: string[], { allowFail = false, input, env }: {
+    allowFail?: boolean | ((exitCode: number, stderr: string) => boolean); input?: string; env?: NodeJS.ProcessEnv;
+} = {}): Promise<{
     ok: boolean;
     stdout: string;
     stderr: string;
@@ -97,9 +98,12 @@ export function runGit(cwd: string, args: string[], { allowFail = false, input, 
                 env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", ...env },
             },
             (err, stdout, stderr) => {
-                if (err && !allowFail) {
-                    reject(new Error(`git ${args[0]} failed: ${(stderr || err.message).trim().split("\n").slice(0, 3).join(" ")}`));
-                    return;
+                if (err) {
+                    const allowed = typeof allowFail === "function" ? typeof err.code === "number" && allowFail(err.code, stderr) : allowFail;
+                    if (!allowed) {
+                        reject(new Error(`git ${args[0]} failed: ${(stderr || err.message).trim().split("\n").slice(0, 3).join(" ")}`));
+                        return;
+                    }
                 }
                 resolve({ ok: !err, stdout: stdout ?? "", stderr: stderr ?? "", exitCode: err ? typeof err.code === "number" ? err.code : null : 0 });
             },

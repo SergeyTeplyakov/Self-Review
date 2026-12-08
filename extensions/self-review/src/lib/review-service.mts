@@ -2,7 +2,7 @@
 // Pure persistence + domain logic; agent delivery and HTTP live elsewhere.
 import { EventEmitter } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFile, lstat, mkdir, readFile, realpath } from "node:fs/promises";
+import { appendFile, lstat, mkdir, readFile, realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -154,6 +154,18 @@ export function isRetiredCommitReview(review: Pick<Review, "scope"> | null | und
 
 export function retiredCommitError(review: Pick<Review, "reviewId">) {
     return new ReviewError("unsupported", `Review ${review.reviewId} is a historical single-commit review. That mode was removed; its local notes remain stored but it can no longer be opened. Open an All changes or Pending changes review instead.`);
+}
+
+async function sameCheckout(stored: string, selected: string) {
+    if (path.resolve(stored) === path.resolve(selected)) return true;
+    try {
+        const [a, b] = await Promise.all([stat(stored, { bigint: true }), stat(selected, { bigint: true })]);
+        if (a.ino && b.ino) return a.dev === b.dev && a.ino === b.ino;
+        return await realpath(stored) === await realpath(selected);
+    } catch (error) {
+        if (isRecord(error) && (error.code === "ENOENT" || error.code === "ENOTDIR")) return false;
+        throw error;
+    }
 }
 
 // The "all" id must stay identical to the pre-scope computation so existing reviews keep their threads.
@@ -586,6 +598,15 @@ export class ReviewService extends EventEmitter {
         return review;
     }
 
+    // True when a stored review belongs to a checkout other than the one containing directory. A missing review or a
+    // directory outside any repository is not evidence of another checkout.
+    async isOtherCheckout(reviewId: string, directory: string) {
+        const review = await this.store.readReview(reviewId);
+        if (!review) return false;
+        const root = await this.git.findRepoRoot(directory);
+        return root !== null && !await sameCheckout(review.repoRoot, root);
+    }
+
     async updateDescription(reviewId: string, { body, expectedVersion }: { body?: unknown; expectedVersion?: unknown }) {
         const text = checkBody(body);
         if (typeof expectedVersion !== "number" || !Number.isInteger(expectedVersion) || expectedVersion < 0) throw invalid("expectedVersion must be a non-negative integer.");
@@ -611,6 +632,19 @@ export class ReviewService extends EventEmitter {
         return review.description ? { ...review.description } : null;
     }
 
+    // Keep the historical ID unless a different checkout already owns it. Check and claim each ID under its store lock.
+    private async updateCheckoutReview(identity: ReviewIdentity, update: (id: string, existing: Review | null) => Review) {
+        const legacyId = computeReviewId(identity);
+        for (let slot = 1; ; slot++) {
+            const id = slot === 1 ? legacyId : `${legacyId}-${slot}`;
+            const matched = await this.store.updateReview(id, async (existing) => {
+                if (existing && !await sameCheckout(existing.repoRoot, identity.repoRoot)) return { write: false, value: false };
+                return { review: update(id, existing), value: true };
+            });
+            if (matched) return id;
+        }
+    }
+
     // Creates the review on first open, then captures a fresh snapshot.
     // An explicit scope that differs from an existing review's scope opens its sibling review instead.
     async ensureReview(input: OpenReviewInput = {}, { cwd = process.cwd() } = {}) {
@@ -631,38 +665,19 @@ export class ReviewService extends EventEmitter {
             return reviewId;
         }
 
-        let repoRoot;
-        try {
-            repoRoot = await this.git.resolveRepoRoot(input.repoPath || cwd);
-        } catch (err) {
-            throw invalid(`Not a git repository: ${input.repoPath || cwd} (${errorMessage(err)})`);
-        }
+        const repoRoot = await this.git.findRepoRoot(input.repoPath || cwd);
+        if (!repoRoot) throw invalid(`Not a git repository: ${input.repoPath || cwd}`);
         const scope = requestedScope ?? "all";
         const base = input.base || (scope === "pending" ? null : await this.git.defaultBase(repoRoot));
         const branch = (await this.git.runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim();
         const paths = input.paths ?? [];
         const exclude = input.exclude ?? [];
-        const reviewId = computeReviewId({ repoRoot, branch, base, paths, exclude, scope });
-
-        await this.store.updateReview(reviewId, (existing) => {
-            if (existing) {
-                return { review: applyOpenOptions(existing, input) };
-            }
-            return {
-                review: newReviewRecord({
-                    reviewId,
-                    title: input.title || defaultTitle({ branch, base, scope }),
-                    repoRoot,
-                    base,
-                    paths,
-                    exclude,
-                    includeUntracked: input.includeUntracked ?? true,
-                    contextLines: input.context ?? 5,
-                    branch,
-                    scope,
-                }),
-            };
-        });
+        const identity = { repoRoot, branch, base, paths, exclude, scope };
+        const reviewId = await this.updateCheckoutReview(identity, (id, existing) =>
+            existing ? applyOpenOptions(existing, input) : newReviewRecord({
+                ...identity, reviewId: id, title: input.title || defaultTitle(identity),
+                includeUntracked: input.includeUntracked ?? true, contextLines: input.context ?? 5,
+            }));
         await this.refresh(reviewId);
         return reviewId;
     }
@@ -674,37 +689,30 @@ export class ReviewService extends EventEmitter {
         if (isRetiredCommitReview(source)) throw retiredCommitError(source);
         if (target === scopeOf(source)) return reviewId;
         if (source.siblingReviewId && !requestedBase) {
-            await this.refresh(source.siblingReviewId);
-            return source.siblingReviewId;
+            const sibling = await this.getReview(source.siblingReviewId);
+            if (await sameCheckout(sibling.repoRoot, source.repoRoot)) {
+                await this.refresh(sibling.reviewId);
+                return sibling.reviewId;
+            }
         }
         const base = requestedBase || source.base || (target === "all" ? await this.git.defaultBase(source.repoRoot) : null);
         const originBranch = source.originBranch ?? source.branch;
-        const siblingId = computeReviewId({
+        const identity = {
             repoRoot: source.repoRoot,
             branch: originBranch,
             base,
             paths: source.paths,
             exclude: source.exclude,
             scope: target,
-        });
-        await this.store.updateReview(siblingId, (existing) => {
-            if (existing) return { review: Object.assign(existing, { siblingReviewId: reviewId }) };
-            return {
-                review: { ...newReviewRecord({
-                    reviewId: siblingId,
-                    title: siblingTitle({ ...source, base }, target),
-                    repoRoot: source.repoRoot,
-                    base,
-                    paths: source.paths,
-                    exclude: source.exclude,
-                    includeUntracked: source.includeUntracked,
-                    contextLines: source.contextLines,
-                    branch: source.branch,
-                    originBranch,
-                    scope: target,
-                }), siblingReviewId: reviewId },
-            };
-        });
+        };
+        const siblingId = await this.updateCheckoutReview(identity, (id, existing) => ({
+            ...(existing ?? newReviewRecord({
+                ...identity, reviewId: id, title: siblingTitle({ ...source, base }, target),
+                includeUntracked: source.includeUntracked, contextLines: source.contextLines,
+                branch: source.branch, originBranch,
+            })),
+            siblingReviewId: reviewId,
+        }));
         await this.refresh(siblingId);
         await this.store.updateReview(reviewId, (review) => {
             if (!review) throw notFound(`Review ${reviewId} not found.`);
