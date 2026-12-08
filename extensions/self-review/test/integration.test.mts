@@ -1,8 +1,10 @@
 import { test, before, after } from "node:test";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile, readFile, realpath, cp, appendFile } from "node:fs/promises";
 import http from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -676,6 +678,61 @@ test("a completed UI-only rebuild hot reloads; partial writes and asset reads do
         await server.close();
     }
 });
+
+for (const previous of ["complete", "incomplete"] as const) {
+    test(`overlapping asset refreshes re-read the latest build after an earlier ${previous} capture`, async (t) => {
+        const distribution = path.join(tmp, `overlapping-${previous}`);
+        await cp(path.dirname(WEB_ROOT), distribution, { recursive: true });
+        const webRoot = path.join(distribution, "web");
+        const stylesheet = path.join(webRoot, "styles.css");
+        const assets = await loadWebAssets(webRoot);
+        const notifications: string[] = [];
+        assets.subscribe(() => { notifications.push(assets.get("styles.css").toString("utf8")); });
+        await writeFile(stylesheet, "/* earlier build */");
+        await updateAssetManifest(distribution, [], ["styles.css"]);
+        if (previous === "incomplete") await appendFile(stylesheet, "/* partial write */");
+
+        let captured = false;
+        let release!: () => void;
+        const paused = new Promise<void>((resolve) => { release = resolve; });
+        const originalReadFile = fs.promises.readFile;
+        const readSpy = t.mock.method(fs.promises, "readFile", async (...args: Parameters<typeof originalReadFile>) => {
+            const bytes = await originalReadFile(...args);
+            if (!captured && args[0] === stylesheet) {
+                captured = true;
+                await paused;
+            }
+            return bytes;
+        });
+        syncBuiltinESMExports();
+        const pending: Promise<unknown>[] = [];
+        try {
+            const first = Promise.allSettled([assets.refresh()]);
+            pending.push(first);
+            await waitFor(() => captured, "earlier snapshot captured before a newer build");
+            await writeFile(stylesheet, "/* latest build */");
+            await updateAssetManifest(distribution, [], ["styles.css"]);
+            const second = Promise.allSettled([assets.refresh()]);
+            pending.push(second);
+            release();
+            const [[earlier], [latest]] = await Promise.all([first, second]);
+            assert.equal(earlier.status, previous === "complete" ? "fulfilled" : "rejected");
+            if (earlier.status === "rejected") {
+                assert.ok(earlier.reason instanceof Error);
+                assert.match(earlier.reason.message, /build is incomplete \(styles\.css\)/);
+            }
+            assert.equal(latest.status, "fulfilled");
+            assert.equal(assets.get("styles.css").toString("utf8"), "/* latest build */");
+            assert.deepEqual(notifications, previous === "complete"
+                ? ["/* earlier build */", "/* latest build */"] : ["/* latest build */"]);
+        } finally {
+            release();
+            await Promise.all(pending);
+            readSpy.mock.restore();
+            syncBuiltinESMExports();
+        }
+    });
+}
 
 test("staggered canvas watchers notify every client of a shared compatible rebuild", async () => {
     const distribution = path.join(tmp, "two-canvas-dist");

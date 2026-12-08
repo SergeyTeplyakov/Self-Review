@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("b3c51fba1ae9b0bcc3031d41174ee8caa5754e4b5c8b64fe2a8f0c0b397e636b");
+__selfReviewAssertBuild("ce3895ea7aa8674c177b8ddcf9a0dd8abd04b22ece4cf2db11a5b50c86bb693a");
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
@@ -60,7 +60,7 @@ export async function loadWebAssets(webRoot) {
             return bytes;
         },
         refresh() {
-            return refreshing ??= (async () => {
+            const run = async () => {
                 const next = await manifest();
                 if (!sameHashes(initial.provider, next.provider)) {
                     throw new Error("Self-Review was updated. Reload extensions in this session to use the new build.");
@@ -73,7 +73,15 @@ export async function loadWebAssets(webRoot) {
                 for (const listener of listeners)
                     listener();
                 return true;
-            })().finally(() => { refreshing = undefined; });
+            };
+            // A request during capture may be the last event for a newer build, even if capture fails.
+            const next = refreshing ? refreshing.then(run, run) : run();
+            const result = next.finally(() => {
+                if (refreshing === result)
+                    refreshing = undefined;
+            });
+            refreshing = result;
+            return result;
         },
     };
 }

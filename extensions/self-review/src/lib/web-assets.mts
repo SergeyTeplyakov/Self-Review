@@ -74,7 +74,7 @@ export async function loadWebAssets(webRoot: string): Promise<WebAssets> {
             return bytes;
         },
         refresh() {
-            return refreshing ??= (async () => {
+            const run = async () => {
                 const next = await manifest();
                 if (!sameHashes(initial.provider, next.provider)) {
                     throw new Error("Self-Review was updated. Reload extensions in this session to use the new build.");
@@ -85,7 +85,14 @@ export async function loadWebAssets(webRoot: string): Promise<WebAssets> {
                 current = next;
                 for (const listener of listeners) listener();
                 return true;
-            })().finally(() => { refreshing = undefined; });
+            };
+            // A request during capture may be the last event for a newer build, even if capture fails.
+            const next = refreshing ? refreshing.then(run, run) : run();
+            const result = next.finally(() => {
+                if (refreshing === result) refreshing = undefined;
+            });
+            refreshing = result;
+            return result;
         },
     };
 }
