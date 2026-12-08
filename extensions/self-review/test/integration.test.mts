@@ -137,6 +137,25 @@ test("refresh after edits relocates the thread by content", async () => {
     assert.equal(required(thread.anchor).startLine, 10, "the original anchor is preserved");
 });
 
+test("refresh rewrites review.json only when the captured review changes", async () => {
+    const otherRepo = await mkdtemp(path.join(tmp, "unchanged-"));
+    await git(otherRepo, "init", "-q", "-b", "main");
+    await writeFile(path.join(otherRepo, "a.txt"), "base\n");
+    await git(otherRepo, "add", ".");
+    await git(otherRepo, "commit", "-q", "-m", "base");
+    await git(otherRepo, "branch", "tracked");
+    await writeFile(path.join(otherRepo, "a.txt"), "changed\n");
+    const id = await service.ensureReview({ repoPath: otherRepo, scope: "pending" });
+    const file = store.reviewFile(id);
+    const captured = await readFile(file, "utf8");
+    assert.deepEqual(await service.refresh(id), { revisionId: "r1", created: false, moved: 0 });
+    assert.equal(await readFile(file, "utf8"), captured);
+    await git(otherRepo, "branch", "-u", "tracked");
+    assert.deepEqual(await service.refresh(id), { revisionId: "r1", created: false, moved: 0 });
+    assert.deepEqual((await service.getReview(id)).git?.upstream, { name: "tracked", ahead: 0, behind: 0 });
+    assert.notEqual(await readFile(file, "utf8"), captured);
+});
+
 test("full-file content matches the revision and reports stale working trees", async () => {
     const content = availableContent(await service.getFileContent(reviewId, "r2", "a.cs"));
     assert.equal(content.lines.length, 23);
