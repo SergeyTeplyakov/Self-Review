@@ -63,20 +63,30 @@ async function startServer(f: Awaited<ReturnType<typeof fixture>>, instanceId: s
 
 type Sample = { kind: string; offset: number | null; at: number };
 
-// Records where the anchor line sits in the main pane after every DOM change and every painted frame.
-async function watchAnchor(page: Page, threadId?: string, messageId?: string) {
-    await page.evaluate(({ anchor, threadId, messageId }) => {
+// Measure against the pane's initial top, so a changed header cannot hide screen-relative movement.
+async function watchAnchor(page: Page, target?: { selector: string; offset: number }) {
+    await page.evaluate(({ anchor, target }) => {
         const main = document.querySelector<HTMLElement>("#main");
         if (!main) throw new Error("Main content pane is missing.");
+        const paneTop = main.getBoundingClientRect().top;
         const samples: Array<{ kind: string; offset: number | null; at: number }> = [];
         let renders = 0;
+        const locate = () => target ? main.querySelector(target.selector)
+            : [...main.querySelectorAll("tr.row td.code")].find((td) => td.textContent === anchor);
+        // Position and observe one live DOM; a remote locator can be detached by a queued refresh before evaluation.
+        if (target) {
+            const cell = locate();
+            if (!cell) throw new Error("Discussion anchor is missing.");
+            main.scrollTop += cell.getBoundingClientRect().top - paneTop - target.offset;
+            const actual = cell.getBoundingClientRect().top - paneTop;
+            if (Math.abs(actual - target.offset) > 1) throw new Error(`Discussion anchor starts at ${actual}, expected ${target.offset}.`);
+        }
         const measure = (kind: string) => {
-            const cell = messageId ? main.querySelector(`.msg[data-message-id="${messageId}"]`)
-                : threadId ? main.querySelector(`[data-thread-id="${threadId}"]`)
-                : [...main.querySelectorAll("tr.row td.code")].find((td) => td.textContent === anchor);
-            const offset = cell ? cell.getBoundingClientRect().top - main.getBoundingClientRect().top : null;
+            const cell = locate();
+            const offset = cell ? cell.getBoundingClientRect().top - paneTop : null;
             samples.push({ kind, offset, at: performance.now() });
         };
+        measure("initial");
         new MutationObserver(() => measure("mutation")).observe(main, { childList: true, subtree: true, characterData: true });
         new MutationObserver(() => renders++).observe(main, { childList: true });
         const frame = () => {
@@ -85,7 +95,7 @@ async function watchAnchor(page: Page, threadId?: string, messageId?: string) {
         };
         requestAnimationFrame(frame);
         Object.assign(window, { anchorSamples: samples, anchorRenders: () => renders });
-    }, { anchor: ANCHOR, threadId, messageId });
+    }, { anchor: ANCHOR, target });
     return {
         samples: () => page.evaluate(() => (window as unknown as { anchorSamples: Sample[] }).anchorSamples.slice()),
         renders: () => page.evaluate(() => (window as unknown as { anchorRenders: () => number }).anchorRenders()),
@@ -128,20 +138,29 @@ async function selectInAnchor(page: Page, part: string) {
 }
 
 async function settle(f: Awaited<ReturnType<typeof fixture>>, page: Page, anchor: Awaited<ReturnType<typeof watchAnchor>>) {
-    const deadline = Date.now() + 60_000;
+    const started = Date.now();
+    const deadline = started + 60_000;
     let idle = false;
     let quiet = 0;
+    let published = false;
     while (Date.now() < deadline) {
         await delay(250);
         idle = f.service.refreshState(f.reviewId).status === "idle";
-        quiet = await page.evaluate(() => {
+        const revision = (await f.service.getReview(f.reviewId)).currentRevisionId;
+        const browser = await page.evaluate((revision) => {
             const samples = (window as unknown as { anchorSamples: Sample[] }).anchorSamples;
             const last = samples.filter((s) => s.kind === "mutation").at(-1);
-            return performance.now() - (last?.at ?? 0);
-        });
-        if (idle && quiet > 2000) return;
+            return {
+                quiet: performance.now() - (last?.at ?? 0),
+                published: document.querySelector('#top .pill[title^="Revision captured"]')?.textContent?.startsWith(`${revision} ·`) === true
+                    && document.querySelector<HTMLElement>("#review-status")?.hidden === true,
+            };
+        }, revision);
+        quiet = Math.min(browser.quiet, Date.now() - started);
+        published = browser.published;
+        if (idle && published && quiet > 2000) return;
     }
-    throw new Error(`The review did not settle: refresh ${idle ? "idle" : "running"}, ${Math.round(quiet)} ms since the last change, ${await anchor.renders()} renders.`);
+    throw new Error(`The review did not settle: refresh ${idle ? "idle" : "running"}, published ${published}, ${Math.round(quiet)} ms since the last change, ${await anchor.renders()} renders.`);
 }
 
 test("a burst of checkout updates keeps the line being read in place without redundant redraws", { timeout: 300_000 }, async (t) => {
@@ -192,6 +211,15 @@ test("a burst of checkout updates keeps the line being read in place without red
     assert.ok(await originalRefresh?.evaluate((button) => button.isConnected && button === document.activeElement),
         "an unchanged background update preserves the header node and focus");
     await sideButton.focus();
+    let releaseContent = () => {};
+    let contentRequested = () => {};
+    const heldContent = new Promise<void>((resolve) => { releaseContent = resolve; });
+    const requestedContent = new Promise<void>((resolve) => { contentRequested = resolve; });
+    await page.route("**/api/content/r3?*", async (route) => {
+        contentRequested();
+        await heldContent;
+        await route.continue();
+    }, { times: 1 });
     // Edits below the anchor, above it (shifting it down by inserted lines), and in another file.
     const steps = [
         () => f.put(FILE, lines((l) => {
@@ -214,6 +242,18 @@ test("a burst of checkout updates keeps the line being read in place without red
         const unchanged = index === 2 ? await page.locator("#main .diff.full").elementHandle() : null;
         await step();
         await f.service.refresh(f.reviewId);
+        if (index === 1) {
+            await requestedContent;
+            let settled = false;
+            const settling = settle(f, page, anchor).then(() => { settled = true; });
+            try {
+                await delay(2500);
+                assert.equal(settled, false, "pending revision content must not count as a settled canvas");
+            } finally {
+                releaseContent();
+            }
+            await settling;
+        }
         await delay(300);
         if (unchanged) {
             await settle(f, page, anchor);
@@ -249,7 +289,6 @@ test("a burst of checkout updates keeps the line being read in place without red
         author: "agent", body: "A discussion to keep in view.\n\nRead this explanation while the checkout changes.\n\nThe reply below is not posted.",
     });
     const discussion = page.locator(`#main [data-thread-id="${thread.threadId}"]`);
-    const message = discussion.locator(".msg").first();
     const reply = discussion.locator("textarea");
     await reply.fill("Keep this unposted reply");
     // Resolve the live textarea and select in one browser turn; a remote element handle can be replaced between calls.
@@ -260,12 +299,7 @@ test("a burst of checkout updates keeps the line being read in place without red
         return { focused: textarea === document.activeElement, start: textarea.selectionStart,
             end: textarea.selectionEnd, direction: textarea.selectionDirection };
     }, thread.threadId), { focused: true, start: 5, end: 9, direction: "backward" });
-    await message.evaluate((el) => {
-        const main = document.querySelector<HTMLElement>("#main");
-        if (!main) throw new Error("Main content pane is missing.");
-        main.scrollTop += el.getBoundingClientRect().top - main.getBoundingClientRect().top + 20;
-    });
-    const discussionAnchor = await watchAnchor(page, thread.threadId, thread.messages[0].messageId);
+    const discussionAnchor = await watchAnchor(page, { selector: `.msg[data-message-id="${thread.messages[0].messageId}"]`, offset: -20 });
     await f.put(FILE, lines((l) => {
         l[19] = "export const line20 = 2000;"; l[29] = "export const line30 = 3000;";
         l[299] = "export const line300 = 30000;"; l[379] = "export const line380 = 38000;";
@@ -315,12 +349,7 @@ test("a burst of checkout updates keeps the line being read in place without red
     const status = discussion.locator("select[data-action='status']");
     await status.focus();
     await settle(f, page, discussionAnchor);
-    await message.evaluate((el) => {
-        const main = document.querySelector<HTMLElement>("#main");
-        if (!main) throw new Error("Main content pane is missing.");
-        main.scrollTop += el.getBoundingClientRect().top - main.getBoundingClientRect().top + 20;
-    });
-    const messageAnchor = await watchAnchor(page, thread.threadId, thread.messages[0].messageId);
+    const messageAnchor = await watchAnchor(page, { selector: `.msg[data-message-id="${thread.messages[0].messageId}"]`, offset: -20 });
     await f.put(FILE, lines((l) => {
         l[19] = "export const line20 = 2000;"; l[29] = "export const line30 = 3000;";
         l[249] = "export const line250 = 25000;"; l[299] = "export const line300 = 30000;";
@@ -359,4 +388,113 @@ test("a burst of checkout updates keeps the line being read in place without red
     assert.ok(await expand.evaluate((button) => button === document.activeElement),
         "main-pane action focus survives changed folder markup");
     phase = "done";
+});
+
+test("background layout changes preserve visible evidence, screen position and empty selection endpoints", { timeout: 300_000 }, async (t) => {
+    const browser = await launch();
+    if (!browser) {
+        t.skip("No Chromium-based browser is available.");
+        return;
+    }
+    const f = await fixture();
+    const server = await startServer(f, "viewport-layout");
+    t.after(async () => {
+        await browser.close().catch(() => undefined);
+        await server.close().catch(() => undefined);
+        await rm(f.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    });
+    const page = await browser.newPage({ viewport: { width: 900, height: 700 } });
+    await openAnchor(page, server.url);
+    const anchor = await watchAnchor(page);
+    await settle(f, page, anchor);
+    await t.test("a header-only change keeps code at the same screen coordinate without replacing it", async () => {
+        const table = await page.locator("#main .diff.full").elementHandle();
+        const title = (await f.service.getReview(f.reviewId)).title;
+        const longer = "A longer review title that wraps while the current file stays unchanged. ".repeat(4);
+        try {
+            await f.service.store.updateReview(f.reviewId, (review) => {
+                assert.ok(review);
+                review.title = longer;
+                return { review };
+            });
+            f.service.changed(f.reviewId, "store");
+            await page.waitForFunction((title) => document.querySelector("#top .title")?.textContent === title, longer);
+            await settle(f, page, anchor);
+            assert.ok(await table?.evaluate((el) => el.isConnected), "a header-only update keeps the existing code DOM");
+            assert.deepEqual((await anchor.samples()).filter((s) => s.offset === null || Math.abs(s.offset - ANCHOR_OFFSET) > 1).slice(0, 10), [],
+                "the code stays at its absolute screen coordinate when the header wraps");
+        } finally {
+            await f.service.store.updateReview(f.reviewId, (review) => {
+                assert.ok(review);
+                review.title = title;
+                return { review };
+            });
+            f.service.changed(f.reviewId, "store");
+            await page.waitForFunction((title) => document.querySelector("#top .title")?.textContent === title, title);
+            await settle(f, page, anchor);
+        }
+    });
+    await t.test("a selection can end in an empty code cell after a redraw", async () => {
+        const source = (value: number) => lines((l) => {
+            l[19] = "export const line20 = 2000;";
+            l[259] = "";
+            l[379] = `export const line380 = ${value};`;
+        });
+        await f.put(FILE, source(38000));
+        await f.service.refresh(f.reviewId);
+        await settle(f, page, anchor);
+        const selected = await page.evaluate(() => {
+            const rows = [...document.querySelectorAll<HTMLTableRowElement>("#main tr.row")];
+            const start = rows.find((row) => row.cells[1].textContent === "251")?.cells[3];
+            const end = rows.find((row) => row.cells[1].textContent === "260")?.cells[3];
+            if (!start || !end || end.childNodes.length) throw new Error("The blank-line selection fixture is missing.");
+            document.getSelection()?.setBaseAndExtent(start, 0, end, 0);
+            return document.getSelection()?.toString();
+        });
+        assert.ok(selected);
+        await f.put(FILE, source(38001));
+        await f.service.refresh(f.reviewId);
+        await settle(f, page, anchor);
+        assert.equal(await page.evaluate(() => document.getSelection()?.toString()), selected,
+            "a selection ending at an empty code cell survives the update");
+    });
+    await t.test("expanded evidence stays in place when an original-code snippet is inserted above it", async () => {
+        const { thread } = await f.service.createThread(f.reviewId, {
+            kind: "line", path: FILE, side: "new", startLine: 250, endLine: 250, author: "agent",
+            body: "A finding with evidence below its message.",
+        });
+        await f.service.store.updateReview(f.reviewId, (review) => {
+            assert.ok(review?.currentRevisionId);
+            const finding = review.threads.find((item) => item.threadId === thread.threadId);
+            assert.ok(finding);
+            finding.agentReview = {
+                runId: "evidence-fixture", revisionId: review.currentRevisionId, model: "fixture",
+                category: "bug", severity: "required", assessment: "confirmed",
+                evidence: {
+                    source: "requirement", baseline: "compared",
+                    validation: Array.from({ length: 20 }, (_, i) => `Check ${i + 1}: the visible code and discussion remain stable.`).join("\n\n"),
+                },
+            };
+            return { review };
+        });
+        f.service.changed(f.reviewId, "store");
+        const discussion = page.locator(`#main [data-thread-id="${thread.threadId}"]`);
+        await discussion.locator("details.finding-evidence summary").click();
+        await settle(f, page, anchor);
+        const evidence = await watchAnchor(page, {
+            selector: `.finding-evidence[data-history-key="evidence:${thread.messages[0].messageId}"]`, offset: -20,
+        });
+        assert.ok(await discussion.locator(".msg").evaluate((el) =>
+            el.getBoundingClientRect().bottom <= document.querySelector("#main")!.getBoundingClientRect().top),
+        "the message is above the viewport; the reader is inside its evidence");
+        await f.put(FILE, lines((l) => {
+            l[19] = "export const line20 = 2000;"; l[249] = "export const line250 = 25000;";
+            l[259] = ""; l[379] = "export const line380 = 38001;";
+        }));
+        await f.service.refresh(f.reviewId);
+        await settle(f, page, evidence);
+        assert.equal(await discussion.locator(".original").count(), 1);
+        assert.deepEqual((await evidence.samples()).filter((s) => s.offset === null || Math.abs(s.offset + 20) > 1).slice(0, 10), [],
+            "visible evidence stays at the same screen coordinate across the update");
+    });
 });

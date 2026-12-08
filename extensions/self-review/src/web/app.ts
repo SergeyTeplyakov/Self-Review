@@ -1554,14 +1554,15 @@ const STATUS_LETTER: Record<DiffFile["status"], string> = { modified: "M", added
 
 // ---------- Rendering ----------
 
-// The reader's place: the discussion or code line at the top of the main pane and its offset there.
+// The reader's place: the visible discussion, evidence or code line and its position on screen.
 // Rows are matched by content and line number, since an update above them renumbers or re-renders them.
 type RowKey = { path: string; t: string; o: string; n: string; text: string };
 type ViewAnchor = {
     view: string;
-    offset: number;
+    screenTop: number;
     threadId?: string;
     messageId?: string;
+    evidenceKey?: string;
     row?: RowKey;
 };
 
@@ -1573,7 +1574,7 @@ function rowKey(row: HTMLElement): RowKey | null {
     return { path, t, o: cells[0].textContent ?? "", n: cells[1].textContent ?? "", text: cells[3].textContent ?? "" };
 }
 
-const ANCHOR_SELECTOR = ".file-section[data-file] tr.row, [data-thread-id], .msg[data-message-id]";
+const ANCHOR_SELECTOR = ".file-section[data-file] tr.row, [data-thread-id], .msg[data-message-id], .finding-evidence[data-history-key]";
 let renderedView = "";
 // An anchor that could only be placed approximately, e.g. while the file shows only its changes; it is kept
 // until the reader scrolls, so the next render can return to the exact line.
@@ -1597,7 +1598,8 @@ function captureAnchor(main: HTMLElement): ViewAnchor | null {
         top = rect.top;
     }
     if (!found) return null;
-    const anchor: ViewAnchor = { view: renderedView, offset: top - box.top };
+    const anchor: ViewAnchor = { view: renderedView, screenTop: top };
+    if (found.dataset.historyKey) return { ...anchor, evidenceKey: found.dataset.historyKey };
     if (found.dataset.messageId) return { ...anchor, messageId: found.dataset.messageId };
     if (found.dataset.threadId) return { ...anchor, threadId: found.dataset.threadId };
     const row = rowKey(found);
@@ -1606,6 +1608,10 @@ function captureAnchor(main: HTMLElement): ViewAnchor | null {
 
 // The rendered element for an anchor; exact when it is the same line or discussion, otherwise the nearest line.
 function findAnchor(main: HTMLElement, anchor: ViewAnchor): { el: HTMLElement; exact: boolean } | null {
+    if (anchor.evidenceKey) {
+        const el = main.querySelector<HTMLElement>(`.finding-evidence[data-history-key="${CSS.escape(anchor.evidenceKey)}"]`);
+        return el?.getBoundingClientRect().height ? { el, exact: true } : null;
+    }
     if (anchor.messageId) {
         const el = main.querySelector<HTMLElement>(`.msg[data-message-id="${CSS.escape(anchor.messageId)}"]`);
         return el?.getBoundingClientRect().height ? { el, exact: true } : null;
@@ -1640,7 +1646,7 @@ function restoreAnchor(main: HTMLElement, anchor: ViewAnchor | null): void {
     if (!anchor || anchor.view !== renderedView) return;
     heldAnchor = null;
     const match = findAnchor(main, anchor);
-    if (match) main.scrollTop += match.el.getBoundingClientRect().top - main.getBoundingClientRect().top - anchor.offset;
+    if (match) main.scrollTop += match.el.getBoundingClientRect().top - anchor.screenTop;
     if (!match?.exact) heldAnchor = { anchor, scrollTop: main.scrollTop };
 }
 
@@ -1669,7 +1675,7 @@ function selectionText(main: HTMLElement, key: SelectionKey): { box: HTMLElement
         const box = message;
         return box && { box, skip: box.querySelector(".msg-head") };
     }
-    const match = key.row && findAnchor(main, { view: renderedView, offset: 0, row: key.row });
+    const match = key.row && findAnchor(main, { view: renderedView, screenTop: 0, row: key.row });
     const box = match?.exact && match.el instanceof HTMLTableRowElement ? match.el.cells[3] : null;
     return box ? { box, skip: null } : null;
 }
@@ -1717,7 +1723,7 @@ function selectionNode(main: HTMLElement, point: SelectionPoint): { node: Node; 
         if (left < length || (left === length && !point.atNodeStart)) return { node, offset: left };
         left -= length;
     }
-    return null;
+    return point.offset === 0 && !text.skip ? { node: text.box, offset: 0 } : null;
 }
 
 function restoreSelection(main: HTMLElement, saved: ViewSelection | null): void {
@@ -1764,6 +1770,7 @@ function render(options: { background?: boolean } = {}) {
     renderBanner();
     renderSide(options.background);
     if (!renderMain(options.background)) {
+        restoreAnchor(main, anchor);
         refreshDestinationPreviews();
         renderRuler();
         syncAgentActivityTimer();

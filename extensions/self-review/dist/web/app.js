@@ -1431,7 +1431,7 @@ function rowKey(row) {
     const t = ["add", "del", "ctx"].find((c) => row.classList.contains(c)) ?? "";
     return { path, t, o: cells[0].textContent ?? "", n: cells[1].textContent ?? "", text: cells[3].textContent ?? "" };
 }
-const ANCHOR_SELECTOR = ".file-section[data-file] tr.row, [data-thread-id], .msg[data-message-id]";
+const ANCHOR_SELECTOR = ".file-section[data-file] tr.row, [data-thread-id], .msg[data-message-id], .finding-evidence[data-history-key]";
 let renderedView = "";
 // An anchor that could only be placed approximately, e.g. while the file shows only its changes; it is kept
 // until the reader scrolls, so the next render can return to the exact line.
@@ -1460,7 +1460,9 @@ function captureAnchor(main) {
     }
     if (!found)
         return null;
-    const anchor = { view: renderedView, offset: top - box.top };
+    const anchor = { view: renderedView, screenTop: top };
+    if (found.dataset.historyKey)
+        return { ...anchor, evidenceKey: found.dataset.historyKey };
     if (found.dataset.messageId)
         return { ...anchor, messageId: found.dataset.messageId };
     if (found.dataset.threadId)
@@ -1470,6 +1472,10 @@ function captureAnchor(main) {
 }
 // The rendered element for an anchor; exact when it is the same line or discussion, otherwise the nearest line.
 function findAnchor(main, anchor) {
+    if (anchor.evidenceKey) {
+        const el = main.querySelector(`.finding-evidence[data-history-key="${CSS.escape(anchor.evidenceKey)}"]`);
+        return el?.getBoundingClientRect().height ? { el, exact: true } : null;
+    }
     if (anchor.messageId) {
         const el = main.querySelector(`.msg[data-message-id="${CSS.escape(anchor.messageId)}"]`);
         return el?.getBoundingClientRect().height ? { el, exact: true } : null;
@@ -1509,7 +1515,7 @@ function restoreAnchor(main, anchor) {
     heldAnchor = null;
     const match = findAnchor(main, anchor);
     if (match)
-        main.scrollTop += match.el.getBoundingClientRect().top - main.getBoundingClientRect().top - anchor.offset;
+        main.scrollTop += match.el.getBoundingClientRect().top - anchor.screenTop;
     if (!match?.exact)
         heldAnchor = { anchor, scrollTop: main.scrollTop };
 }
@@ -1532,7 +1538,7 @@ function selectionText(main, key) {
         const box = message;
         return box && { box, skip: box.querySelector(".msg-head") };
     }
-    const match = key.row && findAnchor(main, { view: renderedView, offset: 0, row: key.row });
+    const match = key.row && findAnchor(main, { view: renderedView, screenTop: 0, row: key.row });
     const box = match?.exact && match.el instanceof HTMLTableRowElement ? match.el.cells[3] : null;
     return box ? { box, skip: null } : null;
 }
@@ -1584,7 +1590,7 @@ function selectionNode(main, point) {
             return { node, offset: left };
         left -= length;
     }
-    return null;
+    return point.offset === 0 && !text.skip ? { node: text.box, offset: 0 } : null;
 }
 function restoreSelection(main, saved) {
     if (!saved || saved.view !== renderedView)
@@ -1629,6 +1635,7 @@ function render(options = {}) {
     renderBanner();
     renderSide(options.background);
     if (!renderMain(options.background)) {
+        restoreAnchor(main, anchor);
         refreshDestinationPreviews();
         renderRuler();
         syncAgentActivityTimer();
