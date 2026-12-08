@@ -1497,7 +1497,12 @@ function restoreAnchor(main, anchor) {
 // The text that holds a selection end: a code line's code, or a message after its header, whose relative time changes.
 function selectionText(main, key) {
     if (key.messageId) {
-        const box = main.querySelector(`.msg[data-message-id="${CSS.escape(key.messageId)}"]`);
+        const message = main.querySelector(`.msg[data-message-id="${CSS.escape(key.messageId)}"]`);
+        if (key.header) {
+            const box = message?.querySelector(`.msg-head .${key.header}`);
+            return box ? { box, skip: null } : null;
+        }
+        const box = message;
         return box && { box, skip: box.querySelector(".msg-head") };
     }
     const match = key.row && findAnchor(main, { view: renderedView, offset: 0, row: key.row });
@@ -1508,15 +1513,20 @@ function selectionPoint(main, node, offset) {
     const el = node instanceof Element ? node : node.parentElement;
     const message = el?.closest(".msg[data-message-id]");
     const row = el?.closest(".file-section[data-file] tr.row");
-    const key = message ? { messageId: message.dataset.messageId } : row ? { row: rowKey(row) ?? undefined } : null;
-    const text = key && selectionText(main, key);
-    if (!el || !text || !text.box.contains(el) || text.skip?.contains(el))
+    const header = message && el?.closest(".msg-head .who, .msg-head .avatar");
+    const key = message ? {
+        messageId: message.dataset.messageId,
+        ...(header ? { header: header.classList.contains("who") ? "who" : "avatar" } : {}),
+    } : row ? { row: rowKey(row) ?? undefined } : null;
+    const box = header || message || (row instanceof HTMLTableRowElement ? row.cells[3] : null);
+    const skip = message && !header ? message.querySelector(".msg-head") : null;
+    if (!el || !key || !box || !main.contains(box) || !box.contains(el) || skip?.contains(el))
         return null;
     const range = document.createRange();
-    if (text.skip)
-        range.setStartAfter(text.skip);
+    if (skip)
+        range.setStartAfter(skip);
     else
-        range.setStart(text.box, 0);
+        range.setStart(box, 0);
     range.setEnd(node, offset);
     return { ...key, offset: range.toString().length };
 }
@@ -1552,6 +1562,18 @@ function restoreSelection(main, saved) {
     if (anchor && focus)
         document.getSelection()?.setBaseAndExtent(anchor.node, anchor.offset, focus.node, focus.offset);
 }
+function captureActionFocus(root) {
+    const active = document.activeElement;
+    return active instanceof HTMLElement && root.contains(active) && active.dataset.action
+        ? { tag: active.tagName, data: Object.entries(active.dataset) } : null;
+}
+function restoreActionFocus(root, focus) {
+    if (!focus)
+        return;
+    Array.from(root.querySelectorAll("[data-action]"))
+        .find((el) => el.tagName === focus.tag && focus.data.every(([key, value]) => el.dataset[key] === value))
+        ?.focus({ preventScroll: true });
+}
 // A background render follows an update the reader did not ask for, such as a new capture or loaded content;
 // it leaves the main pane alone when its markup is unchanged.
 function render(options = {}) {
@@ -1559,6 +1581,7 @@ function render(options = {}) {
     const focusKey = active instanceof HTMLTextAreaElement ? active.dataset.composer : undefined;
     const selStart = active instanceof HTMLTextAreaElement ? active.selectionStart : null;
     const selEnd = active instanceof HTMLTextAreaElement ? active.selectionEnd : null;
+    const selDirection = active instanceof HTMLTextAreaElement ? active.selectionDirection : undefined;
     // Keep keyboard focus on a swipe or opacity slider across background re-renders.
     const imageControl = active instanceof HTMLInputElement && active.dataset?.imageControl
         ? `input[data-image-control="${CSS.escape(active.dataset.imageControl)}"][data-path="${CSS.escape(active.dataset.path ?? "")}"]` : "";
@@ -1568,11 +1591,13 @@ function render(options = {}) {
     const scroll = main.scrollTop;
     const anchor = captureAnchor(main);
     const selection = focusKey || imageControl ? null : captureSelection(main);
-    renderTop();
+    const actionFocus = captureActionFocus(main);
+    renderTop(options.background);
     renderLoadStatus();
     renderBanner();
     renderSide(options.background);
     if (!renderMain(options.background)) {
+        refreshDestinationPreviews();
         renderRuler();
         syncAgentActivityTimer();
         return;
@@ -1592,6 +1617,7 @@ function render(options = {}) {
     restoreSelection(main, selection);
     renderRuler();
     syncAgentActivityTimer();
+    restoreActionFocus(main, actionFocus);
     if (imageControl)
         document.querySelector(imageControl)?.focus({ preventScroll: true });
     if (focusKey) {
@@ -1599,7 +1625,7 @@ function render(options = {}) {
         if (el) {
             el.focus({ preventScroll: true });
             if (selStart != null)
-                el.setSelectionRange(selStart, selEnd);
+                el.setSelectionRange(selStart, selEnd, selDirection);
         }
     }
 }
@@ -1672,11 +1698,13 @@ function pullRequestPills(r, scope) {
     }
     return { heading: heading.join(""), localWork };
 }
-function renderTop() {
+let renderedTop = "";
+function renderTop(background = false) {
     const r = state.review;
     if (!r)
         return;
     const top = requiredElement("#top");
+    const actionFocus = captureActionFocus(top);
     const previousSettingsMenu = top.querySelector(".review-settings-menu");
     const active = document.activeElement;
     const activeInSettingsMenu = active instanceof HTMLElement && previousSettingsMenu?.contains(active);
@@ -1755,8 +1783,15 @@ function renderTop() {
         controls.push(`<button class="primary" data-action="submit-review" title="Send every draft comment to Copilot together, as one review"${state.submitting ? " disabled>Submitting…" : `>Submit review (${drafts})`}</button>`);
     if (controls.length)
         parts.push(`<div class="review-controls">${controls.join("")}</div>`);
-    top.innerHTML = parts.join("");
+    const markup = parts.join("");
+    if (background && markup === renderedTop) {
+        renderAgentActivity();
+        return;
+    }
+    top.innerHTML = markup;
+    renderedTop = markup;
     renderAgentActivity();
+    restoreActionFocus(top, actionFocus);
     if (toggleFocused)
         $('#top .agent-review-launch')?.focus();
     const settingsMenu = top.querySelector(".review-settings-menu");
@@ -2985,15 +3020,10 @@ function renderSide(background = false) {
     if (background && markup === renderedSide)
         return;
     const side = requiredElement("#side");
-    const active = document.activeElement;
-    const focus = active instanceof HTMLElement && side.contains(active) && active.dataset.action
-        ? Object.entries(active.dataset) : null;
+    const focus = captureActionFocus(side);
     side.innerHTML = markup;
     renderedSide = markup;
-    if (focus) {
-        Array.from(side.querySelectorAll("[data-action]"))
-            .find((el) => focus.every(([key, value]) => el.dataset[key] === value))?.focus({ preventScroll: true });
-    }
+    restoreActionFocus(side, focus);
 }
 // Markup for the main pane's view; a file or folder that is no longer part of the review falls back to the overview.
 function mainHtml() {

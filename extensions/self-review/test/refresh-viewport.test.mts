@@ -181,6 +181,16 @@ test("a burst of checkout updates keeps the line being read in place without red
     await settle(f, page, anchor);
     assert.ok(await originalButton?.evaluate((button) => button.isConnected && button === document.activeElement),
         "an unchanged background update preserves the sidebar node and focus");
+    const refresh = page.locator('#top button[data-action="refresh"]');
+    await refresh.focus();
+    const originalRefresh = await refresh.elementHandle();
+    const headerReloaded = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/state");
+    f.service.changed(f.reviewId, "store");
+    await (await headerReloaded).finished();
+    await settle(f, page, anchor);
+    assert.ok(await originalRefresh?.evaluate((button) => button.isConnected && button === document.activeElement),
+        "an unchanged background update preserves the header node and focus");
+    await sideButton.focus();
     // Edits below the anchor, above it (shifting it down by inserted lines), and in another file.
     const steps = [
         () => f.put(FILE, lines((l) => {
@@ -239,7 +249,7 @@ test("a burst of checkout updates keeps the line being read in place without red
     const discussion = page.locator(`#main [data-thread-id="${thread.threadId}"]`);
     const reply = discussion.locator("textarea");
     await reply.fill("Keep this unposted reply");
-    await reply.evaluate((textarea: HTMLTextAreaElement) => textarea.setSelectionRange(5, 9));
+    await reply.evaluate((textarea: HTMLTextAreaElement) => textarea.setSelectionRange(5, 9, "backward"));
     await discussion.evaluate((el) => {
         const main = document.querySelector<HTMLElement>("#main");
         if (!main) throw new Error("Main content pane is missing.");
@@ -259,7 +269,24 @@ test("a burst of checkout updates keeps the line being read in place without red
         "the visible discussion stays at its viewport offset");
     assert.deepEqual(await reply.evaluate((textarea: HTMLTextAreaElement) => ({
         focused: textarea === document.activeElement, value: textarea.value,
-        start: textarea.selectionStart, end: textarea.selectionEnd,
-    })), { focused: true, value: "Keep this unposted reply", start: 5, end: 9 });
+        start: textarea.selectionStart, end: textarea.selectionEnd, direction: textarea.selectionDirection,
+    })), { focused: true, value: "Keep this unposted reply", start: 5, end: 9, direction: "backward" });
+    await discussion.locator('[data-action="toggle"]').focus();
+    const author = await discussion.locator(".who").first().evaluate((el) => {
+        document.getSelection()?.selectAllChildren(el);
+        return el.textContent;
+    });
+    await f.service.addMessage(f.reviewId, thread.threadId, { author: "agent", body: "New discussion content." });
+    await settle(f, page, discussionAnchor);
+    assert.equal(await page.evaluate(() => document.getSelection()?.toString()), author,
+        "stable discussion header text stays selected");
+    await page.locator('#side [data-action="nav"][data-view="folder"][data-path="src"]').click();
+    const expand = page.locator('#main button[data-action="fold-all"][data-fold="0"]');
+    await expand.focus();
+    await f.put("src/other.ts", "export const other = 2;\n");
+    await f.service.refresh(f.reviewId);
+    await settle(f, page, discussionAnchor);
+    assert.ok(await expand.evaluate((button) => button === document.activeElement),
+        "main-pane action focus survives changed folder markup");
     phase = "done";
 });
