@@ -1515,6 +1515,10 @@ function restoreAnchor(main, anchor) {
 }
 // The text that holds a selection end: a code line's code, or a message after its header, whose relative time changes.
 function selectionText(main, key) {
+    if (key.evidenceKey) {
+        const box = main.querySelector(`.finding-evidence[data-history-key="${CSS.escape(key.evidenceKey)}"]`);
+        return box ? { box, skip: null } : null;
+    }
     if (key.originalThreadId) {
         const box = main.querySelector(`[data-thread-id="${CSS.escape(key.originalThreadId)}"] .original pre`);
         return box ? { box, skip: null } : null;
@@ -1536,14 +1540,16 @@ function selectionPoint(main, node, offset) {
     const el = node instanceof Element ? node : node.parentElement;
     const message = el?.closest(".msg[data-message-id]");
     const original = el?.closest(".original pre");
+    const evidence = el?.closest(".finding-evidence[data-history-key]");
     const row = el?.closest(".file-section[data-file] tr.row");
     const header = message && el?.closest(".msg-head .who, .msg-head .avatar");
     const key = message ? {
         messageId: message.dataset.messageId,
         ...(header ? { header: header.classList.contains("who") ? "who" : "avatar" } : {}),
     } : original ? { originalThreadId: original.closest("[data-thread-id]")?.dataset.threadId }
-        : row ? { row: rowKey(row) ?? undefined } : null;
-    const box = header || message || original || (row instanceof HTMLTableRowElement ? row.cells[3] : null);
+        : evidence ? { evidenceKey: evidence.dataset.historyKey }
+            : row ? { row: rowKey(row) ?? undefined } : null;
+    const box = header || message || original || evidence || (row instanceof HTMLTableRowElement ? row.cells[3] : null);
     const skip = message && !header ? message.querySelector(".msg-head") : null;
     if (!el || !key || !box || !main.contains(box) || !box.contains(el) || skip?.contains(el))
         return null;
@@ -1553,7 +1559,7 @@ function selectionPoint(main, node, offset) {
     else
         range.setStart(box, 0);
     range.setEnd(node, offset);
-    return { ...key, offset: range.toString().length };
+    return { ...key, offset: range.toString().length, atNodeStart: offset === 0 };
 }
 function captureSelection(main) {
     const selection = typeof document.getSelection === "function" ? document.getSelection() : null;
@@ -1573,7 +1579,8 @@ function selectionNode(main, point) {
         if (text.skip?.contains(node))
             continue;
         const length = node.textContent?.length ?? 0;
-        if (left <= length)
+        // A start at the next block must not become an end in the previous block, adding a selected newline.
+        if (left < length || (left === length && !point.atNodeStart))
             return { node, offset: left };
         left -= length;
     }

@@ -1646,12 +1646,16 @@ function restoreAnchor(main: HTMLElement, anchor: ViewAnchor | null): void {
 
 // Selected text in the main pane, kept by the code line or message each end is in and the text offset there,
 // since a redraw replaces the selected nodes.
-type SelectionKey = { row?: RowKey; messageId?: string; header?: "who" | "avatar"; originalThreadId?: string };
-type SelectionPoint = SelectionKey & { offset: number };
+type SelectionKey = { row?: RowKey; messageId?: string; header?: "who" | "avatar"; originalThreadId?: string; evidenceKey?: string };
+type SelectionPoint = SelectionKey & { offset: number; atNodeStart: boolean };
 type ViewSelection = { view: string; anchor: SelectionPoint; focus: SelectionPoint };
 
 // The text that holds a selection end: a code line's code, or a message after its header, whose relative time changes.
 function selectionText(main: HTMLElement, key: SelectionKey): { box: HTMLElement; skip: Element | null } | null {
+    if (key.evidenceKey) {
+        const box = main.querySelector<HTMLElement>(`.finding-evidence[data-history-key="${CSS.escape(key.evidenceKey)}"]`);
+        return box ? { box, skip: null } : null;
+    }
     if (key.originalThreadId) {
         const box = main.querySelector<HTMLElement>(`[data-thread-id="${CSS.escape(key.originalThreadId)}"] .original pre`);
         return box ? { box, skip: null } : null;
@@ -1674,21 +1678,23 @@ function selectionPoint(main: HTMLElement, node: Node, offset: number): Selectio
     const el = node instanceof Element ? node : node.parentElement;
     const message = el?.closest<HTMLElement>(".msg[data-message-id]");
     const original = el?.closest<HTMLElement>(".original pre");
+    const evidence = el?.closest<HTMLElement>(".finding-evidence[data-history-key]");
     const row = el?.closest<HTMLElement>(".file-section[data-file] tr.row");
     const header = message && el?.closest<HTMLElement>(".msg-head .who, .msg-head .avatar");
     const key: SelectionKey | null = message ? {
         messageId: message.dataset.messageId,
         ...(header ? { header: header.classList.contains("who") ? "who" : "avatar" } : {}),
     } : original ? { originalThreadId: original.closest<HTMLElement>("[data-thread-id]")?.dataset.threadId }
+        : evidence ? { evidenceKey: evidence.dataset.historyKey }
         : row ? { row: rowKey(row) ?? undefined } : null;
-    const box = header || message || original || (row instanceof HTMLTableRowElement ? row.cells[3] : null);
+    const box = header || message || original || evidence || (row instanceof HTMLTableRowElement ? row.cells[3] : null);
     const skip = message && !header ? message.querySelector(".msg-head") : null;
     if (!el || !key || !box || !main.contains(box) || !box.contains(el) || skip?.contains(el)) return null;
     const range = document.createRange();
     if (skip) range.setStartAfter(skip);
     else range.setStart(box, 0);
     range.setEnd(node, offset);
-    return { ...key, offset: range.toString().length };
+    return { ...key, offset: range.toString().length, atNodeStart: offset === 0 };
 }
 
 function captureSelection(main: HTMLElement): ViewSelection | null {
@@ -1707,7 +1713,8 @@ function selectionNode(main: HTMLElement, point: SelectionPoint): { node: Node; 
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
         if (text.skip?.contains(node)) continue;
         const length = node.textContent?.length ?? 0;
-        if (left <= length) return { node, offset: left };
+        // A start at the next block must not become an end in the previous block, adding a selected newline.
+        if (left < length || (left === length && !point.atNodeStart)) return { node, offset: left };
         left -= length;
     }
     return null;

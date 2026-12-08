@@ -243,11 +243,13 @@ test("a burst of checkout updates keeps the line being read in place without red
     assert.equal(await page.locator("#main tr.row.add td.code").filter({ hasText: "export const line30 = 3000;" }).count(), 1,
         "the final in-file edit appears automatically");
     phase = "checking a discussion and its unposted reply";
+    await page.setViewportSize({ width: 900, height: 700 });
     const { thread } = await f.service.createThread(f.reviewId, {
         kind: "line", path: FILE, side: "new", startLine: 255, endLine: 255,
         author: "agent", body: "A discussion to keep in view.\n\nRead this explanation while the checkout changes.\n\nThe reply below is not posted.",
     });
     const discussion = page.locator(`#main [data-thread-id="${thread.threadId}"]`);
+    const message = discussion.locator(".msg").first();
     const reply = discussion.locator("textarea");
     await reply.fill("Keep this unposted reply");
     // Resolve the live textarea and select in one browser turn; a remote element handle can be replaced between calls.
@@ -258,12 +260,12 @@ test("a burst of checkout updates keeps the line being read in place without red
         return { focused: textarea === document.activeElement, start: textarea.selectionStart,
             end: textarea.selectionEnd, direction: textarea.selectionDirection };
     }, thread.threadId), { focused: true, start: 5, end: 9, direction: "backward" });
-    await discussion.evaluate((el) => {
+    await message.evaluate((el) => {
         const main = document.querySelector<HTMLElement>("#main");
         if (!main) throw new Error("Main content pane is missing.");
         main.scrollTop += el.getBoundingClientRect().top - main.getBoundingClientRect().top + 20;
     });
-    const discussionAnchor = await watchAnchor(page, thread.threadId);
+    const discussionAnchor = await watchAnchor(page, thread.threadId, thread.messages[0].messageId);
     await f.put(FILE, lines((l) => {
         l[19] = "export const line20 = 2000;"; l[29] = "export const line30 = 3000;";
         l[299] = "export const line300 = 30000;"; l[379] = "export const line380 = 38000;";
@@ -274,7 +276,7 @@ test("a burst of checkout updates keeps the line being read in place without red
     const discussionSamples = await discussionAnchor.samples();
     assert.ok(discussionSamples.length > 0);
     assert.deepEqual(discussionSamples.filter((s) => s.offset === null || Math.abs(s.offset + 20) > 1).slice(0, 10), [],
-        "the visible discussion stays at its viewport offset");
+        "the visible discussion message stays at its viewport offset");
     assert.deepEqual(await reply.evaluate((textarea: HTMLTextAreaElement) => ({
         focused: textarea === document.activeElement, value: textarea.value,
         start: textarea.selectionStart, end: textarea.selectionEnd, direction: textarea.selectionDirection,
@@ -313,7 +315,6 @@ test("a burst of checkout updates keeps the line being read in place without red
     const status = discussion.locator("select[data-action='status']");
     await status.focus();
     await settle(f, page, discussionAnchor);
-    const message = discussion.locator(".msg").first();
     await message.evaluate((el) => {
         const main = document.querySelector<HTMLElement>("#main");
         if (!main) throw new Error("Main content pane is missing.");
@@ -341,6 +342,14 @@ test("a burst of checkout updates keeps the line being read in place without red
     await settle(f, page, messageAnchor);
     assert.equal(await page.evaluate(() => document.getSelection()?.toString()), originalCode,
         "selection in the original-code snippet survives a discussion update");
+    const selectedEvidence = await evidence.locator("dd").first().evaluate((el) => {
+        document.getSelection()?.selectAllChildren(el);
+        return el.textContent;
+    });
+    await f.service.addMessage(f.reviewId, thread.threadId, { author: "agent", body: "Another discussion update." });
+    await settle(f, page, messageAnchor);
+    assert.equal(await page.evaluate(() => document.getSelection()?.toString()), selectedEvidence,
+        "selection in the evidence fold survives a discussion update");
     await page.locator('#side [data-action="nav"][data-view="folder"][data-path="src"]').click();
     const expand = page.locator('#main button[data-action="fold-all"][data-fold="0"]');
     await expand.focus();
