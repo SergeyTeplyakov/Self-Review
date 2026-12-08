@@ -1239,6 +1239,13 @@ async function checkAgentReviewsScenario(context: BrowserContext, url: string, t
     await nav(runs, "agent-comments");
     await runs.locator('.ar-run[data-run="demo-complete"] .ar-dense-models').filter({ hasText: "14 proposals → 9 distinct → 6 kept" }).waitFor();
     assert.equal(await runs.locator('.ar-run-state[data-state="fixing"]').innerText(), "Fixes in progress");
+    const contribution = runs.locator('tr[data-model="mai-code-2"] .ar-contribution');
+    assert.match(await contribution.innerText(), /6 proposed · 5 published/);
+    await contribution.getByText("1 vote-only").click();
+    await contribution.locator('[data-action="agent-run-show"]').click();
+    assert.equal(await runs.locator(".ar-detail").getAttribute("data-thread-id"), "demo-finding-past-date");
+    await runs.locator('.ar-issue[data-value="demo-finding-past-date"]').click();
+    await contribution.getByText("1 vote-only").click();
     assert.equal(await runs.locator(".ar-critcounts").innerText(), "Criticality: 1 High · 1 Medium · 4 Low");
     assert.equal(await runs.locator('.ar-issue[data-value="demo-finding-timeout"] .ar-tag[data-criticality="high"]').innerText(), "Criticality: High");
     assert.match(await runs.locator(".ar-run-toolbar .ar-rerun").innerText(), /^Rerun on r\d+$/);
