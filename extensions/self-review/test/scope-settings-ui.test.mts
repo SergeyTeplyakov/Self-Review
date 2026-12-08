@@ -322,6 +322,61 @@ function deferred<T>() {
     return { promise, resolve };
 }
 
+test("in-flight content stays with its review cache, including a return to the same review", async () => {
+    const [file] = parseUnifiedDiff("diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b\n");
+    for (const nextReviewId of ["other", "r"]) {
+        const oldResponse = deferred<ReturnType<typeof jsonResponse>>();
+        let requests = 0;
+        const app = await loadApp({ fetch: async (url) => {
+            assert.equal(url, "/api/content/r1?path=a.ts");
+            requests++;
+            return requests === 1 ? oldResponse.promise : jsonResponse({ available: true, lines: ["b", "new scope"] });
+        } });
+        app.state.review = reviewFixture();
+        const oldLoad = app.run<Promise<void>>(`loadContent("r1", ${JSON.stringify(file)})`);
+        app.run("resetForReview()");
+        app.state.review = reviewFixture({ reviewId: nextReviewId });
+        const newLoad = app.run<Promise<void>>(`loadContent("r1", ${JSON.stringify(file)})`);
+        assert.equal(requests, 2, "a different cache must start its own request");
+        await newLoad;
+        oldResponse.resolve(jsonResponse({ available: true, lines: ["b", "old scope"] }));
+        await oldLoad;
+        const entry = JSON.stringify(app.read('state.content.get("r1:a.ts")'));
+        assert.match(entry, /new scope/);
+        assert.doesNotMatch(entry, /old scope/);
+    }
+});
+
+test("navigation during preload waits for the newly selected file before publishing the snapshot", async () => {
+    const files = parseUnifiedDiff(["a.ts", "b.ts"].map((file) =>
+        `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-a\n+b\n`).join(""));
+    const aStarted = deferred<void>();
+    const bStarted = deferred<void>();
+    const aResponse = deferred<ReturnType<typeof jsonResponse>>();
+    const bResponse = deferred<ReturnType<typeof jsonResponse>>();
+    const app = await loadApp({ fetch: async (url) => {
+        if (url === "/api/state") return jsonResponse({ review: reviewFixture({ currentRevisionId: "r2" }) });
+        if (url === "/api/snapshot/r2") return jsonResponse({ revisionId: "r2", files });
+        if (url === "/api/content/r2?path=a.ts") { aStarted.resolve(); return aResponse.promise; }
+        if (url === "/api/content/r2?path=b.ts") { bStarted.resolve(); return bResponse.promise; }
+        throw new Error(`Unexpected request ${url}`);
+    } });
+    app.state.review = reviewFixture();
+    app.state.snapshot = { revisionId: "r1", files };
+    app.run(`state.view = { type: "file", path: "a.ts" }; var published = [];
+        render = () => published.push({ path: state.view.path, content: state.content.get(state.snapshot.revisionId + ":" + state.view.path)?.status });`);
+    const loading = app.run<Promise<void>>("loadState({ background: true })");
+    await aStarted.promise;
+    app.run('state.view = { type: "file", path: "b.ts" }');
+    aResponse.resolve(jsonResponse({ available: true, lines: ["b"] }));
+    await Promise.race([bStarted.promise, loading]);
+    assert.deepEqual(app.read("published"), [], "publishing must wait for file B's full content");
+    assert.equal(app.state.snapshot?.revisionId, "r1");
+    bResponse.resolve(jsonResponse({ available: true, lines: ["b"] }));
+    await loading;
+    assert.deepEqual(app.read("published"), [{ path: "b.ts", content: "ready" }]);
+});
+
 test("loading waits for a matching snapshot and never publishes an SSE-invalidated Overview", async () => {
     const snapshotStarted = deferred<void>();
     const snapshot = deferred<ReturnType<typeof jsonResponse>>();
@@ -4480,6 +4535,22 @@ const imageEntry = (app: LoadedApp, path: string, side: "old" | "new", oid: stri
     app.read(`state.images.get(imageKey(${JSON.stringify(path)}, "${side}", "${oid}"))`);
 const imageHtml = (app: LoadedApp, file: ImageFile) => app.run(`imageDiffHtml(${JSON.stringify(file)})`);
 const readyImage = (width: number, height: number, size: number, url = "blob:image") => ({ status: "ready", url, width, height, size });
+
+test("a background revision can retry an image preview that failed after a partial repaint", async () => {
+    const { app, file } = await imageReviewApp();
+    app.state.files = [file];
+    app.run(`state.view = { type: "file", path: "${IMAGE_PATH}" }; renderRuler = () => {}; renderMain();`);
+    const imageBlock = Object.assign(new MockElement(), { dataset: { imagePath: IMAGE_PATH }, outerHTML: "" });
+    app.document.querySelectorAll = (selector) => selector === ".image-diff[data-image-path]" ? [imageBlock] : [];
+    setImage(app, "old", OLD_IMAGE, { status: "failed" });
+    setImage(app, "new", NEW_IMAGE, { status: "failed" });
+    app.run("repaintImageDiffs(() => true)");
+    assert.match(imageBlock.outerHTML, /Preview unavailable/);
+    app.state.snapshot = { revisionId: "r2", files: [file] };
+    app.run("pruneImages(state.snapshot)");
+    assert.equal(app.run("renderMain(true)"), true, "the failed subtree must not be mistaken for the cached loading markup");
+    assert.match(app.node("#main").innerHTML, /data-image-pending/, "the retry has a live pending-image element");
+});
 
 test("image previews show loading, size metadata and per-side fallbacks, offering comparison modes only for two different decoded images", async () => {
     const { app, file } = await imageReviewApp();

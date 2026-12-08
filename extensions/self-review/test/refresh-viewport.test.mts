@@ -64,14 +64,15 @@ async function startServer(f: Awaited<ReturnType<typeof fixture>>, instanceId: s
 type Sample = { kind: string; offset: number | null; at: number };
 
 // Records where the anchor line sits in the main pane after every DOM change and every painted frame.
-async function watchAnchor(page: Page, threadId?: string) {
-    await page.evaluate(({ anchor, threadId }) => {
+async function watchAnchor(page: Page, threadId?: string, messageId?: string) {
+    await page.evaluate(({ anchor, threadId, messageId }) => {
         const main = document.querySelector<HTMLElement>("#main");
         if (!main) throw new Error("Main content pane is missing.");
         const samples: Array<{ kind: string; offset: number | null; at: number }> = [];
         let renders = 0;
         const measure = (kind: string) => {
-            const cell = threadId ? main.querySelector(`[data-thread-id="${threadId}"]`)
+            const cell = messageId ? main.querySelector(`.msg[data-message-id="${messageId}"]`)
+                : threadId ? main.querySelector(`[data-thread-id="${threadId}"]`)
                 : [...main.querySelectorAll("tr.row td.code")].find((td) => td.textContent === anchor);
             const offset = cell ? cell.getBoundingClientRect().top - main.getBoundingClientRect().top : null;
             samples.push({ kind, offset, at: performance.now() });
@@ -84,7 +85,7 @@ async function watchAnchor(page: Page, threadId?: string) {
         };
         requestAnimationFrame(frame);
         Object.assign(window, { anchorSamples: samples, anchorRenders: () => renders });
-    }, { anchor: ANCHOR, threadId });
+    }, { anchor: ANCHOR, threadId, messageId });
     return {
         samples: () => page.evaluate(() => (window as unknown as { anchorSamples: Sample[] }).anchorSamples.slice()),
         renders: () => page.evaluate(() => (window as unknown as { anchorRenders: () => number }).anchorRenders()),
@@ -249,7 +250,14 @@ test("a burst of checkout updates keeps the line being read in place without red
     const discussion = page.locator(`#main [data-thread-id="${thread.threadId}"]`);
     const reply = discussion.locator("textarea");
     await reply.fill("Keep this unposted reply");
-    await reply.evaluate((textarea: HTMLTextAreaElement) => textarea.setSelectionRange(5, 9, "backward"));
+    // Resolve the live textarea and select in one browser turn; a remote element handle can be replaced between calls.
+    assert.deepEqual(await page.evaluate((threadId) => {
+        const textarea = document.querySelector(`#main [data-thread-id="${threadId}"] textarea`);
+        if (!(textarea instanceof HTMLTextAreaElement)) throw new Error("The live reply is missing.");
+        textarea.setSelectionRange(5, 9, "backward");
+        return { focused: textarea === document.activeElement, start: textarea.selectionStart,
+            end: textarea.selectionEnd, direction: textarea.selectionDirection };
+    }, thread.threadId), { focused: true, start: 5, end: 9, direction: "backward" });
     await discussion.evaluate((el) => {
         const main = document.querySelector<HTMLElement>("#main");
         if (!main) throw new Error("Main content pane is missing.");
@@ -271,6 +279,12 @@ test("a burst of checkout updates keeps the line being read in place without red
         focused: textarea === document.activeElement, value: textarea.value,
         start: textarea.selectionStart, end: textarea.selectionEnd, direction: textarea.selectionDirection,
     })), { focused: true, value: "Keep this unposted reply", start: 5, end: 9, direction: "backward" });
+    const originalReply = await reply.elementHandle();
+    await f.put("src/other.ts", "export const other = 2;\n");
+    await f.service.refresh(f.reviewId);
+    await settle(f, page, discussionAnchor);
+    assert.ok(await originalReply?.evaluate((textarea) => textarea.isConnected && textarea === document.activeElement),
+        "revision-only reply metadata does not replace the discussion DOM");
     await discussion.locator('[data-action="toggle"]').focus();
     const author = await discussion.locator(".who").first().evaluate((el) => {
         document.getSelection()?.selectAllChildren(el);
@@ -280,10 +294,57 @@ test("a burst of checkout updates keeps the line being read in place without red
     await settle(f, page, discussionAnchor);
     assert.equal(await page.evaluate(() => document.getSelection()?.toString()), author,
         "stable discussion header text stays selected");
+    phase = "checking an outdated finding and its open evidence";
+    await f.service.store.updateReview(f.reviewId, (review) => {
+        assert.ok(review);
+        const finding = review.threads.find((t) => t.threadId === thread.threadId);
+        assert.ok(finding);
+        assert.ok(review.currentRevisionId);
+        finding.agentReview = {
+            runId: "fixture-run", revisionId: review.currentRevisionId, model: "fixture",
+            category: "bug", severity: "required", assessment: "confirmed",
+            evidence: { source: "requirement", baseline: "compared", validation: "tested" },
+        };
+        return { review };
+    });
+    f.service.changed(f.reviewId, "store");
+    const evidence = discussion.locator("details.finding-evidence");
+    await evidence.locator("summary").click();
+    const status = discussion.locator("select[data-action='status']");
+    await status.focus();
+    await settle(f, page, discussionAnchor);
+    const message = discussion.locator(".msg").first();
+    await message.evaluate((el) => {
+        const main = document.querySelector<HTMLElement>("#main");
+        if (!main) throw new Error("Main content pane is missing.");
+        main.scrollTop += el.getBoundingClientRect().top - main.getBoundingClientRect().top + 20;
+    });
+    const messageAnchor = await watchAnchor(page, thread.threadId, thread.messages[0].messageId);
+    await f.put(FILE, lines((l) => {
+        l[19] = "export const line20 = 2000;"; l[29] = "export const line30 = 3000;";
+        l[249] = "export const line250 = 25000;"; l[299] = "export const line300 = 30000;";
+        l[379] = "export const line380 = 38000;";
+        l.splice(100, 0, ...Array.from({ length: 10 }, (_, i) => `// inserted ${i}`));
+    }));
+    await f.service.refresh(f.reviewId);
+    await settle(f, page, messageAnchor);
+    assert.equal(await discussion.locator(".original").count(), 1, "the finding now shows its original code");
+    assert.deepEqual((await messageAnchor.samples()).filter((s) => s.offset === null || Math.abs(s.offset + 20) > 1).slice(0, 10), [],
+        "inserting an original-code snippet does not move the message being read");
+    assert.ok(await evidence.evaluate((details: HTMLDetailsElement) => details.open), "evidence stays expanded after a necessary redraw");
+    assert.ok(await status.evaluate((select) => select === document.activeElement), "thread-control focus survives changed discussion markup");
+    const originalCode = await discussion.locator(".original pre").evaluate((el) => {
+        document.getSelection()?.selectAllChildren(el);
+        return el.textContent;
+    });
+    await f.service.addMessage(f.reviewId, thread.threadId, { author: "agent", body: "An update to the outdated finding." });
+    await settle(f, page, messageAnchor);
+    assert.equal(await page.evaluate(() => document.getSelection()?.toString()), originalCode,
+        "selection in the original-code snippet survives a discussion update");
     await page.locator('#side [data-action="nav"][data-view="folder"][data-path="src"]').click();
     const expand = page.locator('#main button[data-action="fold-all"][data-fold="0"]');
     await expand.focus();
-    await f.put("src/other.ts", "export const other = 2;\n");
+    await f.put("src/other.ts", "export const other = 3;\n");
     await f.service.refresh(f.reviewId);
     await settle(f, page, discussionAnchor);
     assert.ok(await expand.evaluate((button) => button === document.activeElement),

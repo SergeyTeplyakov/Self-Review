@@ -889,7 +889,8 @@ function resetForReview() {
     state.collapsedThreads.clear();
     state.usefulnessUpdates.clear();
     state.fileFold.clear();
-    state.content.clear();
+    state.content = new Map();
+    contentLoads.clear();
     pruneImages(null);
     state.imageViews.clear();
     state.collapsedDirs = null;
@@ -1260,39 +1261,51 @@ function needsContent(file) {
 }
 const contentLoads = new Map();
 function loadContent(rev, file) {
+    const reviewId = state.review?.reviewId;
+    const cache = state.content;
     const key = `${rev}:${file.path}`;
-    let load = contentLoads.get(key);
+    const requestKey = JSON.stringify([reviewId, rev, file.path]);
+    let load = contentLoads.get(requestKey);
     if (!load) {
-        state.content.set(key, { status: "loading" });
+        cache.set(key, { status: "loading" });
         load = api("GET", `content/${encodeURIComponent(rev)}?path=${encodeURIComponent(file.path)}`)
-            .then((data) => { state.content.set(key, parseContent(data, file)); })
-            .catch((err) => { state.content.set(key, { status: "unavailable", reason: errorMessage(err) }); })
-            .finally(() => contentLoads.delete(key));
-        contentLoads.set(key, load);
+            .then((data) => { cache.set(key, parseContent(data, file)); })
+            .catch((err) => { cache.set(key, { status: "unavailable", reason: errorMessage(err) }); })
+            .finally(() => {
+            if (contentLoads.get(requestKey) === load)
+                contentLoads.delete(requestKey);
+        });
+        contentLoads.set(requestKey, load);
     }
     return load;
 }
 // A new revision of the open file loads its full text before it is shown, so the update renders once
 // instead of first collapsing the file to its changes and losing the reader's place.
-function preloadContent(snapshot) {
-    const view = state.view;
-    if (view.type !== "file")
-        return Promise.resolve();
-    const file = snapshot.files.find((f) => f.path === view.path);
-    if (!file || !needsContent(file) || state.content.get(`${snapshot.revisionId}:${file.path}`)?.status === "ready")
-        return Promise.resolve();
-    return loadContent(snapshot.revisionId, file);
+async function preloadContent(snapshot) {
+    const reviewId = state.review?.reviewId;
+    while (!reloadAgain && state.review?.reviewId === reviewId) {
+        const view = state.view;
+        if (view.type !== "file")
+            return;
+        const file = snapshot.files.find((f) => f.path === view.path);
+        if (!file || !needsContent(file) || state.content.get(`${snapshot.revisionId}:${file.path}`)?.status === "ready")
+            return;
+        await loadContent(snapshot.revisionId, file);
+        if (state.view.type === "file" && state.view.path === view.path)
+            return;
+    }
 }
 function contentEntry(file) {
     const rev = state.snapshot?.revisionId;
     if (!rev)
         return { status: "unavailable", reason: "missing" };
     const key = `${rev}:${file.path}`;
+    const cache = state.content;
     const entry = state.content.get(key);
     if (entry)
         return entry;
     void loadContent(rev, file).then(() => {
-        if (state.view.type === "file" && state.view.path === file.path && !state.dragging) {
+        if (state.content === cache && state.view.type === "file" && state.view.path === file.path && !state.dragging) {
             render({ background: true });
             revealPendingJump();
         }
@@ -1418,7 +1431,7 @@ function rowKey(row) {
     const t = ["add", "del", "ctx"].find((c) => row.classList.contains(c)) ?? "";
     return { path, t, o: cells[0].textContent ?? "", n: cells[1].textContent ?? "", text: cells[3].textContent ?? "" };
 }
-const ANCHOR_SELECTOR = ".file-section[data-file] tr.row, [data-thread-id]";
+const ANCHOR_SELECTOR = ".file-section[data-file] tr.row, [data-thread-id], .msg[data-message-id]";
 let renderedView = "";
 // An anchor that could only be placed approximately, e.g. while the file shows only its changes; it is kept
 // until the reader scrolls, so the next render can return to the exact line.
@@ -1448,6 +1461,8 @@ function captureAnchor(main) {
     if (!found)
         return null;
     const anchor = { view: renderedView, offset: top - box.top };
+    if (found.dataset.messageId)
+        return { ...anchor, messageId: found.dataset.messageId };
     if (found.dataset.threadId)
         return { ...anchor, threadId: found.dataset.threadId };
     const row = rowKey(found);
@@ -1455,6 +1470,10 @@ function captureAnchor(main) {
 }
 // The rendered element for an anchor; exact when it is the same line or discussion, otherwise the nearest line.
 function findAnchor(main, anchor) {
+    if (anchor.messageId) {
+        const el = main.querySelector(`.msg[data-message-id="${CSS.escape(anchor.messageId)}"]`);
+        return el?.getBoundingClientRect().height ? { el, exact: true } : null;
+    }
     if (anchor.threadId) {
         const el = main.querySelector(`[data-thread-id="${CSS.escape(anchor.threadId)}"]`);
         return el?.getBoundingClientRect().height ? { el, exact: true } : null;
@@ -1496,6 +1515,10 @@ function restoreAnchor(main, anchor) {
 }
 // The text that holds a selection end: a code line's code, or a message after its header, whose relative time changes.
 function selectionText(main, key) {
+    if (key.originalThreadId) {
+        const box = main.querySelector(`[data-thread-id="${CSS.escape(key.originalThreadId)}"] .original pre`);
+        return box ? { box, skip: null } : null;
+    }
     if (key.messageId) {
         const message = main.querySelector(`.msg[data-message-id="${CSS.escape(key.messageId)}"]`);
         if (key.header) {
@@ -1512,13 +1535,15 @@ function selectionText(main, key) {
 function selectionPoint(main, node, offset) {
     const el = node instanceof Element ? node : node.parentElement;
     const message = el?.closest(".msg[data-message-id]");
+    const original = el?.closest(".original pre");
     const row = el?.closest(".file-section[data-file] tr.row");
     const header = message && el?.closest(".msg-head .who, .msg-head .avatar");
     const key = message ? {
         messageId: message.dataset.messageId,
         ...(header ? { header: header.classList.contains("who") ? "who" : "avatar" } : {}),
-    } : row ? { row: rowKey(row) ?? undefined } : null;
-    const box = header || message || (row instanceof HTMLTableRowElement ? row.cells[3] : null);
+    } : original ? { originalThreadId: original.closest("[data-thread-id]")?.dataset.threadId }
+        : row ? { row: rowKey(row) ?? undefined } : null;
+    const box = header || message || original || (row instanceof HTMLTableRowElement ? row.cells[3] : null);
     const skip = message && !header ? message.querySelector(".msg-head") : null;
     if (!el || !key || !box || !main.contains(box) || !box.contains(el) || skip?.contains(el))
         return null;
@@ -3061,10 +3086,6 @@ function renderMain(background = false) {
         return false;
     renderedMain = html;
     renderedPrefix = "";
-    if (state.view.type === "file" || state.view.type === "folder") {
-        main.innerHTML = html;
-        return true;
-    }
     // Keep each fold's open state and its focused summary across background renders. An open fold stays open; a closed
     // one stays closed unless the page's default for it newly turns open, e.g. for a new draft or active finding.
     const folds = new Map(Array.from(main.querySelectorAll("details[data-history-key]"), (d) => [d.dataset.historyKey, { open: d.open, defaultOpen: d.dataset.defaultOpen === "true" }]));
@@ -3196,7 +3217,7 @@ function composerHtml(key, { label, placeholder, kind, path, side, startLine, en
     }
     const data = [
         `data-key="${esc(key)}"`,
-        `data-revision="${esc(composerRevisionId ?? "")}"`,
+        key.startsWith("reply:") ? "" : `data-revision="${esc(composerRevisionId ?? "")}"`,
         kind ? `data-kind="${kind}"` : "",
         path ? `data-path="${esc(path)}"` : "",
         side ? `data-side="${side}"` : "",
@@ -3456,12 +3477,12 @@ function messageHtml(view) {
                 + (l.savedTo ? ` <span class="muted mono">→ ${esc(l.savedTo)}</span>` : "")
                 + `${saveLessonButton(l, m.messageId, lesson.canSave)}</li>`;
         }).join("")}</ul></div>` : "")
-        + `</div>${findingEvidenceHtml(view.findingEvidence)}`;
+        + `</div>${findingEvidenceHtml(view.findingEvidence, m.messageId)}`;
 }
-function findingEvidenceHtml(view) {
+function findingEvidenceHtml(view, messageId) {
     if (!view)
         return "";
-    return `<details class="finding-evidence"><summary>Evidence and verification</summary><dl>`
+    return `<details class="finding-evidence" data-history-key="evidence:${esc(messageId)}"><summary>Evidence and verification</summary><dl>`
         + view.sections.map((section) => `<dt>${section.label}</dt><dd>${section.text === null ? "Not recorded" : md(section.text)}</dd>`).join("")
         + `</dl>`
         + view.contributions.map((item) => `<section><strong>${esc(item.model)}</strong>`
@@ -3885,8 +3906,10 @@ function repaintImageDiffs(affects) {
         repainted = true;
     }
     paintImageDiffs();
-    if (repainted)
+    if (repainted) {
+        renderedMain = "";
         renderRuler();
+    }
 }
 function imageDiffHtml(file) {
     const sides = IMAGE_SIDES.filter((side) => file.imageSides?.[side]);
