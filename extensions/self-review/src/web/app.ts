@@ -938,7 +938,7 @@ function inline(text: string, allowLinks = true): string {
                 const destination = link[1] ?? link[2];
                 const href = token === "[" && destination ? externalMarkdownUrl(destination) : undefined;
                 html += href
-                    ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer" data-markdown-link>${inline(text.slice(tokens.lastIndex, close), false)}</a>`
+                    ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer" data-external-link>${inline(text.slice(tokens.lastIndex, close), false)}</a>`
                     : esc(text.slice(match.index, end));
                 tokens.lastIndex = end;
             } else html += esc(token);
@@ -1574,7 +1574,7 @@ function reviewSettingsMenuHtml(): string {
 }
 
 function prLink(pr: PullRequest, className: string, label: string, title: string): string {
-    return `<a class="pill pr-link ${className}" href="${esc(pr.url)}" target="_blank" rel="noopener noreferrer" title="${esc(title)}">${esc(label)}</a>`;
+    return `<a class="pill pr-link ${className}" href="${esc(pr.url)}" target="_blank" rel="noopener noreferrer" data-external-link title="${esc(title)}">${esc(label)}</a>`;
 }
 
 function completedLabel(pr: PullRequest): string {
@@ -3567,7 +3567,7 @@ function historySectionHtml(completion: ReviewCompletion): string {
         : diff.snapshot.files.length ? diff.snapshot.files.map((file) => historyFileHtml(completion.deliveredRevisionId!, file)).join("")
         : `<p class="muted">The last revision before the merge had no changes.</p>`;
     return `<section class="history-section" aria-label="Delivered in pull request ${pr.number}">`
-        + `<div class="card history-summary"><strong>Completed · <a href="${esc(pr.url)}" target="_blank" rel="noopener noreferrer">PR #${pr.number}</a> merged${pr.baseRefName ? ` into ${esc(pr.baseRefName)}` : ""}</strong>`
+        + `<div class="card history-summary"><strong>Completed · <a href="${esc(pr.url)}" target="_blank" rel="noopener noreferrer" data-external-link>PR #${pr.number}</a> merged${pr.baseRefName ? ` into ${esc(pr.baseRefName)}` : ""}</strong>`
         + (merged ? ` <span class="muted" title="${esc(pr.mergedAt)}">${esc(merged)}</span>` : "")
         + `<p class="muted">This is review history. The comments below keep the status they had when the pull request merged; moving them here does not mean a finding was fixed.`
         + `${unresolved ? ` ${unresolved} ${unresolved === 1 ? "was" : "were"} still unresolved.` : ""} Select comments and use Start follow-up to continue them as new draft comments in the current work.</p></div>`
@@ -4170,11 +4170,11 @@ function dataValue(element: HTMLElement, name: string): string {
 async function onClick(e: MouseEvent): Promise<void> {
     if (!(e.target instanceof Element)) return;
     if (e.type !== "auxclick" && state.agentActivityOpen && !e.target.closest('[data-action="agent-activity-toggle"], #agent-activity-layer')) closeAgentActivity(false);
-    const commentLink = e.target.closest<HTMLAnchorElement>("a[data-markdown-link][href]");
-    if (commentLink?.tagName === "A") {
+    const externalLink = e.target.closest<HTMLAnchorElement>("a[data-external-link][href]");
+    if (externalLink?.tagName === "A") {
         e.preventDefault();
         try {
-            await api("POST", "open-comment-link", { url: commentLink.href });
+            await api("POST", "open-comment-link", { url: externalLink.href });
         } catch (error) {
             toast(errorMessage(error), true);
         }

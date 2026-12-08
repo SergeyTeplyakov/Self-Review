@@ -185,8 +185,8 @@ test("agent reply renders Markdown issue links as external anchors", async () =>
         + "[**docs & notes**](http://example.test/a(b)?x=1&y=2 \"References\").";
     const message = { messageId: "reply", author: "agent", body, createdAt: "2026-01-01T00:00:00Z" };
     const html = renderMessage(app, message);
-    assert.ok(html.includes('<a href="https://github.com/SergeyTeplyakov/Self-Review/issues/31" target="_blank" rel="noopener noreferrer" data-markdown-link>#31</a>'));
-    assert.ok(html.includes('<a href="http://example.test/a(b)?x=1&amp;y=2" target="_blank" rel="noopener noreferrer" data-markdown-link><strong>docs &amp; notes</strong></a>'));
+    assert.ok(html.includes('<a href="https://github.com/SergeyTeplyakov/Self-Review/issues/31" target="_blank" rel="noopener noreferrer" data-external-link>#31</a>'));
+    assert.ok(html.includes('<a href="http://example.test/a(b)?x=1&amp;y=2" target="_blank" rel="noopener noreferrer" data-external-link><strong>docs &amp; notes</strong></a>'));
 });
 
 test("state and lessons from an older server need no learned-rule destination fields", async () => {
@@ -223,9 +223,9 @@ test("reply Markdown respects code inside bold and balanced link labels", async 
     const html = app.run(`md(${JSON.stringify(body)})`);
     assert.ok(html.includes("<strong>Use <code>** [#31](https://example.test/)</code> literally</strong>"));
     assert.equal(html.match(/<a\b/g)?.length, 3);
-    assert.ok(html.includes("data-markdown-link><code>T[]</code></a>"));
-    assert.ok(html.includes("data-markdown-link>array[i]</a>"));
-    assert.ok(html.includes("data-markdown-link><code>x]</code> and [y]</a>"));
+    assert.ok(html.includes("data-external-link><code>T[]</code></a>"));
+    assert.ok(html.includes("data-external-link>array[i]</a>"));
+    assert.ok(html.includes("data-external-link><code>x]</code> and [y]</a>"));
 });
 
 test("reply Markdown accepts angle destinations and decodes references before validating URLs", async () => {
@@ -288,7 +288,7 @@ test("tree root and root folder use the repository identity, retaining the check
 
 const jsonResponse = (data: unknown, status = 200) => ({ ok: status < 400, status, statusText: status < 400 ? "OK" : "Error", json: async () => data });
 
-test("Markdown links in replies and verification prevent canvas navigation and leave Open PR alone", async () => {
+test("reply and PR links prevent canvas navigation and ask the provider to open the external browser", async () => {
     const requests: Array<{ url: string; method?: string; body?: string }> = [];
     const app = await loadApp({ fetch: async (url, opts) => {
         requests.push({ url, method: opts?.method, body: opts?.body });
@@ -300,20 +300,22 @@ test("Markdown links in replies and verification prevent canvas navigation and l
         verification: `[Verification run](${href})`,
     };
     assert.match(renderMessage(app, message),
-        /<div class="verification">Verification: <a [^>]+ data-markdown-link>Verification run<\/a>/);
+        /<div class="verification">Verification: <a [^>]+ data-external-link>Verification run<\/a>/);
     const link = Object.assign(new MockElement("A"), { href });
     const target = new MockElement("STRONG");
-    target.closest = (selector) => selector === "a[data-markdown-link][href]" ? link : null;
+    target.closest = (selector) => selector === "a[data-external-link][href]" ? link : null;
     let prevented = 0;
     const preventDefault = () => { prevented++; };
     app.state.agentActivityOpen = true;
     await app.run("onClick")({ target, preventDefault });
     assert.equal(app.state.agentActivityOpen, false, "opening an outside link dismisses the activity panel");
-    const openPR = new MockElement("A");
-    openPR.closest = () => null;
+    const openPR = Object.assign(new MockElement("A"), { href: "https://github.com/example/repo/pull/42" });
+    openPR.closest = (selector) => selector === "a[data-external-link][href]" ? openPR : null;
     await app.run("onClick")({ target: openPR, preventDefault });
-    assert.equal(prevented, 1);
-    assert.deepEqual(requests, [{ url: "/api/open-comment-link", method: "POST", body: JSON.stringify({ url: href }) }]);
+    assert.equal(prevented, 2);
+    assert.deepEqual(requests, [href, openPR.href].map(url => ({
+        url: "/api/open-comment-link", method: "POST", body: JSON.stringify({ url }),
+    })));
 });
 
 function deferred<T>() {
@@ -2876,7 +2878,7 @@ test("the sidebar shows review scope near the file tree, and learning controls o
     app.state.pullRequest = pr();
     app.state.pullRequestStatus = { checkedAt: "2026-01-02T00:00:00Z", error: null, commitsAfterHead: 2 };
     html = top();
-    assert.match(html, /<a class="pill pr-link pr-open" href="https:\/\/github\.com\/SergeyTeplyakov\/Self-Review\/pull\/7" target="_blank" rel="noopener noreferrer" title="[^"]*">PR #7 · Awaiting merge<\/a>/);
+    assert.match(html, /<a class="pill pr-link pr-open" href="https:\/\/github\.com\/SergeyTeplyakov\/Self-Review\/pull\/7" target="_blank" rel="noopener noreferrer" data-external-link title="[^"]*">PR #7 · Awaiting merge<\/a>/);
     assert.match(html, /<span class="pill warn local-work"[^>]*>Not in PR #7: 2 commits · 3 uncommitted<\/span>/, "local work outside the open PR is called out separately");
     assert.doesNotMatch(html, />3 uncommitted</);
     assert.doesNotMatch(html, /Completed/);
@@ -2980,7 +2982,7 @@ test("a merged PR moves its comments to review history with their disposition, a
     assert.match(app.node("#top").innerHTML, /PR #7 head<\/span>/);
 
     let html = app.run("historyView()");
-    assert.match(html, /Completed · <a href="https:\/\/github\.com\/SergeyTeplyakov\/Self-Review\/pull\/7"[^>]*>PR #7<\/a> merged into main/);
+    assert.match(html, /Completed · <a href="https:\/\/github\.com\/SergeyTeplyakov\/Self-Review\/pull\/7"[^>]* data-external-link>PR #7<\/a> merged into main/);
     assert.match(html, /data-thread-id="old-open".*class="badge st-active"[^>]*>Unresolved<\/span>/s);
     assert.match(html, /data-thread-id="old-done".*class="badge st-resolved"[^>]*>Resolved<\/span>/s);
     assert.match(html, /1 was still unresolved/);
