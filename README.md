@@ -344,7 +344,8 @@ previous distribution; if that rollback also fails, the error names a verified
 copy of the previous distribution that it keeps. Reload the provider through
 the host afterward, then run `npm run deploy:provider -- verify --receipt
 <new-receipt.json> --url <provider-url>` to compare files and the served build
-ID. To roll back, use
+ID. If that served-build verification fails, restore the retained backup rather
+than leaving the unverified build installed. To roll back, use
 `npm run deploy:provider -- restore --backup <backup-directory> --receipt
 <new-receipt.json>` and reload again. Verify the restored build against the
 backup with `npm run deploy:provider -- verify --backup <backup-directory>

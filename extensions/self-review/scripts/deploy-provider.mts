@@ -9,7 +9,6 @@ import { publishDirectory } from "./publish-distribution.mjs";
 type Manifest = Record<string, string>;
 type Snapshot = { exists: boolean; files: Manifest };
 type Changes = { added: string[]; removed: string[]; modified: string[] };
-type Publish = (staged: string, destination: string) => void;
 type Operation = "deploy" | "verify" | "restore";
 export type Options = {
     operation: Operation;
@@ -72,8 +71,7 @@ function changes(before: Snapshot, after: Snapshot): Changes {
 }
 
 function describeChanges(before: Snapshot, after: Snapshot): string {
-    const { added, removed, modified } = changes(before, after);
-    const parts = Object.entries({ added, removed, modified }).filter(([, files]) => files.length)
+    const parts = Object.entries(changes(before, after)).filter(([, files]) => files.length)
         .map(([kind, files]) => `${kind} ${files.slice(0, 5).join(", ")}${files.length > 5 ? ` and ${files.length - 5} more` : ""}`);
     if (before.exists !== after.exists) parts.unshift(after.exists ? "directory created" : "directory removed");
     return parts.join("; ");
@@ -124,7 +122,7 @@ function errorText(error: unknown): string | null {
 
 // Publish file by file into the existing directories: on Windows a running provider's watcher
 // blocks renaming the whole dist. publish() moves files out of its source, so it only receives copies.
-function replaceDist(install: string, source: string, expected: Snapshot, publish: Publish): void {
+function replaceDist(install: string, source: string, expected: Snapshot, publish: typeof publishDirectory): void {
     const target = path.join(install, "dist");
     const staging = mkdtempSync(path.join(install, ".self-review-deploy-"));
     const previous = path.join(staging, "previous");
@@ -164,7 +162,7 @@ function replaceDist(install: string, source: string, expected: Snapshot, publis
     }
 }
 
-export async function run(options: Options, checkBuild?: () => void, publish: Publish = publishDirectory): Promise<void> {
+export async function run(options: Options, checkBuild?: () => void, publish: typeof publishDirectory = publishDirectory): Promise<void> {
     if (existsSync(options.install) && lstatSync(options.install).isSymbolicLink()) throw new Error("Installation must not be a symlink");
     const checkout = canonical(options.checkout);
     const install = canonical(options.install);
@@ -243,7 +241,7 @@ export async function run(options: Options, checkBuild?: () => void, publish: Pu
             dataAfter = snapshot(data);
             installedAfter = snapshot(dist);
             buildIdAfter = error && options.operation === "restore" ? optionalVersion(dist) : version(dist);
-            // Only other writers, such as a running provider, change data; name the paths so receipts show which.
+            // The manifest identifies changed paths, not which process wrote them.
             if (!same(dataBefore, dataAfter)) throw new Error(`Data directory changed during operation: ${describeChanges(dataBefore, dataAfter)}`);
             if (!error && options.operation === "verify" && sourceManifest) requireSame(sourceManifest, installedAfter, "Installed distribution");
         } catch (caught) {

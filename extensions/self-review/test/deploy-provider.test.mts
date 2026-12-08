@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -59,7 +59,7 @@ test("a failed installation restores the previous distribution, or keeps a verif
     let calls = 0;
     await assert.rejects(run(options, () => {}, (staged, target) => {
         if (++calls === 1) {
-            publishDirectory(staged, target);
+            renameSync(path.join(staged, "web", "styles.css"), path.join(target, "web", "styles.css"));
             throw new Error("simulated publication failure");
         }
         publishDirectory(staged, target);
