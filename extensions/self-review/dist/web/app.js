@@ -924,7 +924,7 @@ function checkPullRequest() {
     }
     // A background status check keeps the page as it is instead of flashing the refresh indicator.
     quietLoad = true;
-    void loadState().catch(() => undefined);
+    void loadState({ background: true }).catch(() => undefined);
 }
 function archivedIds(review) {
     return new Set((review?.completions ?? []).flatMap((c) => c.archivedThreadIds));
@@ -975,7 +975,12 @@ function renderLoadStatus() {
         renderedFooterControlsHtml = controlsHtml;
     }
 }
-async function loadState() {
+// Set while a load the reader asked for is pending; its render rebuilds the main pane even when the markup is unchanged.
+let foregroundLoad = false;
+// A background load follows a server event or status poll; the reader did not ask for it.
+async function loadState(options = {}) {
+    if (!options.background)
+        foregroundLoad = true;
     clearTimeout(reloadTimer);
     reloadPending = false;
     if (loading) {
@@ -996,7 +1001,9 @@ async function loadState() {
                 ? parseSnapshot(await api("GET", `snapshot/${rev}`)) : state.snapshot;
             if (snapshot && snapshot.revisionId !== rev)
                 throw new Error("Snapshot does not match the review revision.");
-            // An event received during either request invalidates the pair before it reaches the screen.
+            if (snapshot && snapshot !== state.snapshot && state.review?.reviewId === data.review.reviewId && !reloadAgain)
+                await preloadContent(snapshot);
+            // An event received during any request invalidates the result before it reaches the screen.
             if (reloadAgain)
                 continue;
             const reviewChanged = state.review?.reviewId !== data.review.reviewId;
@@ -1033,7 +1040,9 @@ async function loadState() {
             if (data.session)
                 state.busy = data.session.busy;
             restoreView();
-            render();
+            const background = !foregroundLoad;
+            foregroundLoad = false;
+            render({ background });
         } while (reloadAgain);
     }).catch((error) => {
         loadError = errorMessage(error);
@@ -1062,7 +1071,7 @@ function scheduleReload() {
         return;
     }
     // loadState already reports failures in the persistent status footer.
-    reloadTimer = window.setTimeout(() => loadState().catch(() => undefined), 120);
+    reloadTimer = window.setTimeout(() => loadState({ background: true }).catch(() => undefined), 120);
 }
 async function refreshReview() {
     refreshing = true;
@@ -1249,26 +1258,46 @@ const fileOf = (p) => state.snapshot?.files.find((f) => f.path === p) ?? null;
 function needsContent(file) {
     return !file.binary && file.status !== "added" && file.status !== "deleted" && file.hunks.length > 0;
 }
+const contentLoads = new Map();
+function loadContent(rev, file) {
+    const key = `${rev}:${file.path}`;
+    let load = contentLoads.get(key);
+    if (!load) {
+        state.content.set(key, { status: "loading" });
+        load = api("GET", `content/${encodeURIComponent(rev)}?path=${encodeURIComponent(file.path)}`)
+            .then((data) => { state.content.set(key, parseContent(data, file)); })
+            .catch((err) => { state.content.set(key, { status: "unavailable", reason: errorMessage(err) }); })
+            .finally(() => contentLoads.delete(key));
+        contentLoads.set(key, load);
+    }
+    return load;
+}
+// A new revision of the open file loads its full text before it is shown, so the update renders once
+// instead of first collapsing the file to its changes and losing the reader's place.
+function preloadContent(snapshot) {
+    const view = state.view;
+    if (view.type !== "file")
+        return Promise.resolve();
+    const file = snapshot.files.find((f) => f.path === view.path);
+    if (!file || !needsContent(file) || state.content.get(`${snapshot.revisionId}:${file.path}`)?.status === "ready")
+        return Promise.resolve();
+    return loadContent(snapshot.revisionId, file);
+}
 function contentEntry(file) {
     const rev = state.snapshot?.revisionId;
     if (!rev)
         return { status: "unavailable", reason: "missing" };
     const key = `${rev}:${file.path}`;
-    let entry = state.content.get(key);
-    if (!entry) {
-        entry = { status: "loading" };
-        state.content.set(key, entry);
-        api("GET", `content/${encodeURIComponent(rev)}?path=${encodeURIComponent(file.path)}`)
-            .then((data) => { state.content.set(key, parseContent(data, file)); })
-            .catch((err) => { state.content.set(key, { status: "unavailable", reason: errorMessage(err) }); })
-            .finally(() => {
-            if (state.view.type === "file" && state.view.path === file.path && !state.dragging) {
-                render();
-                revealPendingJump();
-            }
-        });
-    }
-    return entry ?? { status: "loading" };
+    const entry = state.content.get(key);
+    if (entry)
+        return entry;
+    void loadContent(rev, file).then(() => {
+        if (state.view.type === "file" && state.view.path === file.path && !state.dragging) {
+            render({ background: true });
+            revealPendingJump();
+        }
+    });
+    return state.content.get(key) ?? { status: "loading" };
 }
 function buildFullFile(file, lines) {
     const hunks = [];
@@ -1381,8 +1410,90 @@ function threadViewContext(viewType = state.view.type) {
     };
 }
 const STATUS_LETTER = { modified: "M", added: "A", deleted: "D", renamed: "R" };
-// ---------- Rendering ----------
-function render() {
+const ANCHOR_SELECTOR = ".file-section[data-file] tr.row, [data-thread-id]";
+let renderedView = "";
+// An anchor that could only be placed approximately, e.g. while the file shows only its changes; it is kept
+// until the reader scrolls, so the next render can return to the exact line.
+let heldAnchor = null;
+function captureAnchor(main) {
+    if (typeof main.getBoundingClientRect !== "function" || main.scrollTop <= 0)
+        return null;
+    if (heldAnchor?.anchor.view === renderedView && heldAnchor.scrollTop === main.scrollTop)
+        return heldAnchor.anchor;
+    heldAnchor = null;
+    const box = main.getBoundingClientRect();
+    const candidates = main.querySelectorAll(ANCHOR_SELECTOR);
+    let found = null;
+    let top = 0;
+    for (let i = 0; i < candidates.length; i++) {
+        const el = candidates[i];
+        if (found && !found.contains(el))
+            break;
+        const rect = el.getBoundingClientRect();
+        if (!rect.height || rect.bottom <= box.top)
+            continue;
+        if (rect.top >= box.bottom)
+            break;
+        found = el;
+        top = rect.top;
+    }
+    if (!found)
+        return null;
+    const anchor = { view: renderedView, offset: top - box.top };
+    if (found.dataset.threadId)
+        return { ...anchor, threadId: found.dataset.threadId };
+    const row = found;
+    const cells = row instanceof HTMLTableRowElement ? row.cells : null;
+    const path = row.closest("[data-file]")?.dataset.file;
+    if (!cells || cells.length < 4 || !path)
+        return null;
+    const t = ["add", "del", "ctx"].find((c) => row.classList.contains(c)) ?? "";
+    return { ...anchor, row: { path, t, o: cells[0].textContent ?? "", n: cells[1].textContent ?? "", text: cells[3].textContent ?? "" } };
+}
+// The rendered element for an anchor; exact when it is the same line or discussion, otherwise the nearest line.
+function findAnchor(main, anchor) {
+    if (anchor.threadId) {
+        const el = main.querySelector(`[data-thread-id="${CSS.escape(anchor.threadId)}"]`);
+        return el?.getBoundingClientRect().height ? { el, exact: true } : null;
+    }
+    const want = anchor.row;
+    const section = want && Array.from(main.querySelectorAll(".file-section[data-file]")).find((s) => s.dataset.file === want.path);
+    if (!want || !section)
+        return null;
+    const distance = (o, n) => want.o && o ? Math.abs(Number(o) - Number(want.o))
+        : want.n && n ? Math.abs(Number(n) - Number(want.n)) : Infinity;
+    const rows = section.querySelectorAll("tr.row");
+    let best = null;
+    for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        if (row.cells.length < 4)
+            continue;
+        const o = row.cells[0].textContent ?? "";
+        const n = row.cells[1].textContent ?? "";
+        const sameText = row.cells[3].textContent === want.text;
+        if (sameText && o === want.o && n === want.n && row.classList.contains(want.t))
+            return { el: row, exact: true };
+        // Base line numbers stay put when lines are added above, so the same text at the same old line is the same line.
+        const rank = sameText && want.o && o === want.o ? 1 : sameText ? 2 : 3;
+        const d = distance(o, n);
+        if (!best || rank < best.rank || (rank === best.rank && d < best.distance))
+            best = { el: row, rank, distance: d };
+    }
+    return best && best.distance !== Infinity ? { el: best.el, exact: best.rank < 3 } : null;
+}
+function restoreAnchor(main, anchor) {
+    if (!anchor || anchor.view !== renderedView)
+        return;
+    heldAnchor = null;
+    const match = findAnchor(main, anchor);
+    if (match)
+        main.scrollTop += match.el.getBoundingClientRect().top - main.getBoundingClientRect().top - anchor.offset;
+    if (!match?.exact)
+        heldAnchor = { anchor, scrollTop: main.scrollTop };
+}
+// A background render follows an update the reader did not ask for, such as a new capture or loaded content;
+// it leaves the main pane alone when its markup is unchanged.
+function render(options = {}) {
     const active = document.activeElement;
     const focusKey = active instanceof HTMLTextAreaElement ? active.dataset.composer : undefined;
     const selStart = active instanceof HTMLTextAreaElement ? active.selectionStart : null;
@@ -1394,26 +1505,36 @@ function render() {
     if (!main)
         return;
     const scroll = main.scrollTop;
+    const anchor = captureAnchor(main);
     renderTop();
     renderLoadStatus();
     renderBanner();
     renderSide();
-    renderMain();
-    refreshDestinationPreviews();
-    const outsideReplies = outsideDraftRepliesHtml();
-    if (pinnedComposers.size || outsideReplies) {
-        main.insertAdjacentHTML("afterbegin", outsideReplies + [...pinnedComposers].map(([key, options]) => `<div class="thread"><div class="muted">Diff changed. This comment keeps its original location in ${esc(options.revisionId)}.</div>${composerHtml(key, options)}</div>`).join(""));
+    if (!renderMain(options.background)) {
+        renderRuler();
+        syncAgentActivityTimer();
+        return;
     }
+    refreshDestinationPreviews();
+    const prefix = mainPrefixHtml();
+    if (prefix)
+        main.insertAdjacentHTML("afterbegin", prefix);
+    renderedPrefix = prefix;
     paintImageDiffs();
     main.scrollTop = scroll;
+    const view = JSON.stringify(state.view);
+    if (anchor?.view !== view)
+        heldAnchor = null;
+    renderedView = view;
+    restoreAnchor(main, anchor);
     renderRuler();
     syncAgentActivityTimer();
     if (imageControl)
-        document.querySelector(imageControl)?.focus();
+        document.querySelector(imageControl)?.focus({ preventScroll: true });
     if (focusKey) {
         const el = document.querySelector(`textarea[data-composer="${CSS.escape(focusKey)}"]`);
         if (el) {
-            el.focus();
+            el.focus({ preventScroll: true });
             if (selStart != null)
                 el.setSelectionRange(selStart, selEnd);
         }
@@ -2798,28 +2919,46 @@ function renderSide() {
     }
     requiredElement("#side").innerHTML = html.join("");
 }
-function renderMain() {
-    const main = $("#main");
-    if (!main)
-        return;
-    captureDestinationFormDrafts(main);
+// Markup for the main pane's view; a file or folder that is no longer part of the review falls back to the overview.
+function mainHtml() {
     if (state.view.type === "file") {
         const file = displayFile(state.view.path);
-        if (file) {
-            main.innerHTML = fileView(file, {}, threadViewContext("file"));
-            return;
-        }
+        if (file)
+            return fileView(file, {}, threadViewContext("file"));
         state.view = { type: "overview" };
     }
     if (state.view.type === "folder") {
-        if (filesUnder(state.view.path).length) {
-            main.innerHTML = folderView(state.view.path, threadViewContext("folder"));
-            return;
-        }
+        if (filesUnder(state.view.path).length)
+            return folderView(state.view.path, threadViewContext("folder"));
         state.view = { type: "overview" };
     }
     if (state.view.type === "history" && !latestCompletion())
         state.view = { type: "overview" };
+    return state.view.type === "lessons" ? lessonsView() : state.view.type === "agent-comments" ? agentCommentsView()
+        : state.view.type === "history" ? historyView() : overviewView();
+}
+// Notes rendered above the view: unposted replies it does not show and comments whose diff location is gone.
+function mainPrefixHtml() {
+    return outsideDraftRepliesHtml() + [...pinnedComposers].map(([key, options]) => `<div class="thread"><div class="muted">Diff changed. This comment keeps its original location in ${esc(options.revisionId)}.</div>${composerHtml(key, options)}</div>`).join("");
+}
+let renderedMain = null;
+let renderedPrefix = "";
+// Replaces the main pane and reports whether it did; a background render leaves unchanged markup in place,
+// so an update that changes nothing on screen keeps the reader's DOM, focus and selection untouched.
+function renderMain(background = false) {
+    const main = $("#main");
+    if (!main)
+        return false;
+    captureDestinationFormDrafts(main);
+    const html = mainHtml();
+    if (background && html === renderedMain && mainPrefixHtml() === renderedPrefix)
+        return false;
+    renderedMain = html;
+    renderedPrefix = "";
+    if (state.view.type === "file" || state.view.type === "folder") {
+        main.innerHTML = html;
+        return true;
+    }
     // Keep each fold's open state and its focused summary across background renders. An open fold stays open; a closed
     // one stays closed unless the page's default for it newly turns open, e.g. for a new draft or active finding.
     const folds = new Map(Array.from(main.querySelectorAll("details[data-history-key]"), (d) => [d.dataset.historyKey, { open: d.open, defaultOpen: d.dataset.defaultOpen === "true" }]));
@@ -2828,8 +2967,7 @@ function renderMain() {
     // An agent finding row keeps keyboard focus too; its key is the finding's stable value.
     const focusedRow = document.activeElement?.closest(".ar-issue[data-value]");
     const focusedRowValue = focusedRow && main.contains(focusedRow) ? focusedRow.dataset.value : undefined;
-    main.innerHTML = state.view.type === "lessons" ? lessonsView() : state.view.type === "agent-comments" ? agentCommentsView()
-        : state.view.type === "history" ? historyView() : overviewView();
+    main.innerHTML = html;
     for (const details of Array.from(main.querySelectorAll("details[data-history-key]"))) {
         const fold = folds.get(details.dataset.historyKey);
         if (fold)
@@ -2840,6 +2978,7 @@ function renderMain() {
     if (focusedRowValue !== undefined) {
         main.querySelector(`.ar-issue[data-value="${CSS.escape(focusedRowValue)}"]`)?.focus({ preventScroll: true });
     }
+    return true;
 }
 const pinnedComposers = new Map();
 const composerContexts = new Map();
@@ -4922,7 +5061,7 @@ setInterval(() => {
     if (document.activeElement?.tagName === "TEXTAREA")
         renderTop();
     else
-        render();
+        render({ background: true });
 }, 30000);
 // Pull request state changes on GitHub without any local event, so poll it while the canvas is on screen.
 setInterval(() => {

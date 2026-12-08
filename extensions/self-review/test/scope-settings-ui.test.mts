@@ -705,7 +705,7 @@ test("an unposted reply can be recovered when its thread is outside the current 
         messages: [{ messageId: "m1", author: "user", body: "A comment", createdAt: "2026-01-01T00:00:00Z" }],
     }] });
     app.state.snapshot = { revisionId: "r2", files: [] };
-    app.run('setDraft("reply:t1", "Unfinished reply"); renderMain = () => { $("#main").innerHTML = "Other files remain"; }; renderRuler = () => {}; render();');
+    app.run('setDraft("reply:t1", "Unfinished reply"); renderMain = () => { $("#main").innerHTML = "Other files remain"; return true; }; renderRuler = () => {}; render();');
     assert.match(app.node("#main").innerHTML, /data-action="jump" data-thread="t1"[^>]*>Resume reply/);
     app.document.querySelectorAll = (selector) => selector === "#main [data-thread-id]" ? [{ dataset: { threadId: "t1" } }] : [];
     app.run("render()");
