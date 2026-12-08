@@ -31,6 +31,7 @@ const STATIC = {
     "/agent-run-models.mjs": ["agent-run-models.mjs", "text/javascript; charset=utf-8"],
     "/markdown-inline.mjs": ["markdown-inline.mjs", "text/javascript; charset=utf-8"],
     "/thread-view.mjs": ["thread-view.mjs", "text/javascript; charset=utf-8"],
+    "/file-stats-view.mjs": ["file-stats-view.mjs", "text/javascript; charset=utf-8"],
 };
 const ASSET_FILES = [...new Set(Object.values(STATIC).map(([file]) => file))];
 const ASSET_DEBOUNCE_MS = 250;
