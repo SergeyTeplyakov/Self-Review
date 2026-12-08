@@ -1,7 +1,7 @@
 import { existsSync, watch } from "node:fs";
 import { lstat } from "node:fs/promises";
 import path from "node:path";
-import { runGit } from "./git-process.mjs";
+import { allFinished, runGit } from "./git-process.mjs";
 const DEBOUNCE_MS = 350;
 const gitInput = (name) => !name.endsWith(".lock")
     && (/^(HEAD|index|packed-refs|config|shallow|info\/exclude)$/.test(name) || name.startsWith("refs/")
@@ -32,18 +32,6 @@ function fileInventory(files) {
 }
 function matchesPaths(inventories, paths) {
     return paths.some((file) => inventories.some((inventory) => inventory.files.has(file) || inventory.directories.has(file)));
-}
-// Unlike Promise.all, fail only after every Git read has finished. A Git process that outlives the call keeps
-// its working directory busy, and on Windows that stops the checkout from being deleted.
-async function allFinished(reads) {
-    const results = await Promise.allSettled(reads);
-    const values = [];
-    for (const result of results) {
-        if (result.status === "rejected")
-            throw result.reason;
-        values.push(result.value);
-    }
-    return values;
 }
 const createDirectoryWatcher = (root, changed, failed) => {
     const watcher = watch(root, { recursive: true, persistent: false }, (event, file) => changed(file?.toString() ?? null, event));

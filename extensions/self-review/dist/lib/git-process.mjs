@@ -3,6 +3,18 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 const FULL_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const OBJECT_ENV = { GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" };
+// Unlike Promise.all, fail only after every Git read has finished. A Git process that outlives the call keeps
+// its working directory busy, and on Windows that stops the checkout from being deleted.
+export async function allFinished(reads) {
+    const results = await Promise.allSettled(reads);
+    const values = [];
+    for (const result of results) {
+        if (result.status === "rejected")
+            throw result.reason;
+        values.push(result.value);
+    }
+    return values;
+}
 export async function readGitBlob(cwd, oid, maxBytes) {
     if (!FULL_OID.test(oid))
         throw new Error("Expected a full Git object ID.");

@@ -1,6 +1,6 @@
 // Read-only git access for capturing review snapshots. Never mutates the repository:
 // GIT_OPTIONAL_LOCKS=0 keeps diff/status from rewriting the index.
-import { readGitBlobPrefixes, runGit } from "./git-process.mjs";
+import { allFinished, readGitBlobPrefixes, runGit } from "./git-process.mjs";
 export { runGit } from "./git-process.mjs";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
@@ -201,12 +201,17 @@ const CAPTURE_VERSION = 3;
 // scope "all" diffs the working tree against the merge-base with `base` (the whole branch or PR);
 // scope "pending" diffs it against HEAD, so committed work is left out.
 export async function captureSnapshot({ repoRoot, base, paths, exclude, includeUntracked = true, contextLines = 5, scope = "all", delivered }) {
-    const head = (await runGit(repoRoot, ["rev-parse", "HEAD"])).stdout.trim();
-    const branch = (await runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim();
+    // Reads that do not depend on each other run together. Each Git process is slow on a loaded machine,
+    // and a refresh that waited for every read in turn took several of those delays.
+    const [head, branch, mergeBase, upstream] = await allFinished([
+        runGit(repoRoot, ["rev-parse", "HEAD"]).then((result) => result.stdout.trim()),
+        runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]).then((result) => result.stdout.trim()),
+        scope === "pending" ? null : runGit(repoRoot, ["merge-base", base, "HEAD"], { allowFail: true }),
+        readUpstream(repoRoot),
+    ]);
     let baseCommit = head;
     let separation;
-    if (scope !== "pending") {
-        const mergeBase = await runGit(repoRoot, ["merge-base", base, "HEAD"], { allowFail: true });
+    if (mergeBase) {
         baseCommit = mergeBase.ok && mergeBase.stdout.trim()
             ? mergeBase.stdout.trim()
             : (await runGit(repoRoot, ["rev-parse", "--verify", base])).stdout.trim();
@@ -216,16 +221,19 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
     const pathspec = buildPathspec(paths, exclude);
     // Explicit prefixes keep the a/ and b/ headers the parser expects, whatever diff.noprefix or diff.mnemonicPrefix say.
     // --no-textconv keeps hunks in the file's real content, which anchors and agent edits use.
-    const diff = await runGit(repoRoot, [
-        "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--full-index", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/", `-U${contextLines}`, baseCommit, "--", ...pathspec,
+    const [diff, list, status] = await allFinished([
+        runGit(repoRoot, [
+            "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--full-index", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/", `-U${contextLines}`, baseCommit, "--", ...pathspec,
+        ]),
+        includeUntracked ? runGit(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...pathspec]) : null,
+        runGit(repoRoot, ["status", "--porcelain=v1", "-z", `--untracked-files=${includeUntracked ? "all" : "no"}`, "--", ...pathspec]),
     ]);
     const textImageIds = new Map();
     const patches = parseDiffPatches(diff.stdout, textImageIds);
     await addImageSides(repoRoot, baseCommit, patches, textImageIds);
     const files = mergeTypeChanges(patches);
     const hash = createHash("sha256").update(`capture v${CAPTURE_VERSION}\0`).update(baseCommit).update("\0").update(diff.stdout);
-    if (includeUntracked) {
-        const list = await runGit(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...pathspec]);
+    if (list) {
         const untracked = list.stdout.split("\0").filter(Boolean).sort();
         for (const rel of untracked) {
             const entry = await readUntracked(repoRoot, rel).catch((err) => {
@@ -241,8 +249,6 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
         }
     }
     files.sort((a, b) => a.path.localeCompare(b.path));
-    const status = await runGit(repoRoot, ["status", "--porcelain=v1", "-z",
-        `--untracked-files=${includeUntracked ? "all" : "no"}`, "--", ...pathspec]);
     const pending = status.stdout.split("\0");
     // Status can report an unstaged modification for a stale index stat entry
     // even when Git's content-aware diff is empty. Do not refresh the user's index.
@@ -279,13 +285,6 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
         }
         uncommittedFiles.push(...checkContent.filter((file) => diffPaths.has(file) || gitlinks.has(file)));
     }
-    let upstream = null;
-    const up = await runGit(repoRoot, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], { allowFail: true });
-    if (up.ok && up.stdout.trim()) {
-        const counts = await runGit(repoRoot, ["rev-list", "--left-right", "--count", "@{u}...HEAD"], { allowFail: true });
-        const [behind = null, ahead = null] = counts.ok ? counts.stdout.trim().split(/\s+/).map(Number) : [null, null];
-        upstream = { name: up.stdout.trim(), ahead, behind };
-    }
     return {
         base,
         baseCommit,
@@ -300,6 +299,14 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
 }
 const OBJECT_ONLY = { GIT_NO_LAZY_FETCH: "1" };
 const FULL_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+async function readUpstream(repoRoot) {
+    const up = await runGit(repoRoot, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], { allowFail: true });
+    if (!up.ok || !up.stdout.trim())
+        return null;
+    const counts = await runGit(repoRoot, ["rev-list", "--left-right", "--count", "@{u}...HEAD"], { allowFail: true });
+    const [behind = null, ahead = null] = counts.ok ? counts.stdout.trim().split(/\s+/).map(Number) : [null, null];
+    return { name: up.stdout.trim(), ahead, behind };
+}
 async function hasCommit(repoRoot, oid) {
     return FULL_OID.test(oid)
         && (await runGit(repoRoot, ["cat-file", "-e", `${oid}^{commit}`], { allowFail: true, env: OBJECT_ONLY })).ok;

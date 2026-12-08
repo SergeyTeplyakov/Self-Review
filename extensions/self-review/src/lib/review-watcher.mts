@@ -2,7 +2,7 @@ import { existsSync, watch } from "node:fs";
 import type { FSWatcher } from "node:fs";
 import { lstat } from "node:fs/promises";
 import path from "node:path";
-import { runGit } from "./git-process.mjs";
+import { allFinished, runGit } from "./git-process.mjs";
 import type { Log } from "../../types/contracts.js";
 import type { ReviewService } from "./review-service.mjs";
 
@@ -37,17 +37,6 @@ function fileInventory(files: Iterable<string>): FileInventory {
 }
 function matchesPaths(inventories: FileInventory[], paths: string[]): boolean {
     return paths.some((file) => inventories.some((inventory) => inventory.files.has(file) || inventory.directories.has(file)));
-}
-// Unlike Promise.all, fail only after every Git read has finished. A Git process that outlives the call keeps
-// its working directory busy, and on Windows that stops the checkout from being deleted.
-async function allFinished<T extends readonly unknown[] | []>(reads: T): Promise<{ -readonly [P in keyof T]: Awaited<T[P]> }> {
-    const results = await Promise.allSettled<unknown>(reads);
-    const values: unknown[] = [];
-    for (const result of results) {
-        if (result.status === "rejected") throw result.reason;
-        values.push(result.value);
-    }
-    return values as { -readonly [P in keyof T]: Awaited<T[P]> };
 }
 const createDirectoryWatcher: WatchDirectory = (root, changed, failed) => {
     const watcher = watch(root, { recursive: true, persistent: false }, (event, file) => changed(file?.toString() ?? null, event));
