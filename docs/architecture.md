@@ -30,9 +30,9 @@ the principles below.
   **Not measured**, in place of a zero or an invented percentage.
 - **Stable place.** What a person acts on stays where it is. Re-renders keep
   the line or discussion being read at the same place on screen, not just the
-  same scroll offset, and keep keyboard focus. Expanding a finding keeps its
-  row at the same height on screen. A background update that leaves a screen's
-  markup unchanged does not redraw it.
+  same scroll offset, and keep keyboard focus and selected text. Expanding a
+  finding keeps its row at the same height on screen. A background update that
+  leaves a screen's markup unchanged does not redraw it.
 - **Plain controls.** Each label has one reading: its effect on the object
   beside it. **Resolve** resolves the discussion; clicking an expanded row
   collapses it.

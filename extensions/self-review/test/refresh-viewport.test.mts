@@ -105,6 +105,26 @@ async function openAnchor(page: Page, url: string) {
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Selects part of the anchor line across the highlighted tokens it is split into, and returns the selected text.
+async function selectInAnchor(page: Page, part: string) {
+    return page.evaluate(({ anchor, part }) => {
+        const cell = [...document.querySelectorAll("#main tr.row td.code")].find((td) => td.textContent === anchor);
+        if (!cell) throw new Error("Anchor line is not rendered.");
+        const point = (offset: number): [Node, number] => {
+            const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                const length = node.textContent?.length ?? 0;
+                if (offset <= length) return [node, offset];
+                offset -= length;
+            }
+            throw new Error("The offset is outside the anchor line.");
+        };
+        const from = anchor.indexOf(part);
+        document.getSelection()?.setBaseAndExtent(...point(from), ...point(from + part.length));
+        return document.getSelection()?.toString();
+    }, { anchor: ANCHOR, part });
+}
+
 async function settle(f: Awaited<ReturnType<typeof fixture>>, page: Page, anchor: Awaited<ReturnType<typeof watchAnchor>>) {
     const deadline = Date.now() + 60_000;
     let idle = false;
@@ -149,6 +169,8 @@ test("a burst of checkout updates keeps the line being read in place without red
     assert.ok(Math.abs(before - ANCHOR_OFFSET) <= 1, `anchor starts at ${before}`);
     await (await browser.newPage()).goto(other.url);
     const anchor = await watchAnchor(page);
+    const selected = "const line250 = 250";
+    assert.equal(await selectInAnchor(page, selected), selected);
     // Edits below the anchor, above it (shifting it down by inserted lines), and in another file.
     const steps = [
         () => f.put(FILE, lines((l) => {
@@ -181,5 +203,7 @@ test("a burst of checkout updates keeps the line being read in place without red
     assert.deepEqual(moved.slice(0, 10), [], `the anchor left its place in ${moved.length} of ${samples.length} samples`);
     const renders = await anchor.renders();
     assert.ok(renders <= steps.length, `the file view was rebuilt ${renders} times for ${steps.length} updates`);
+    assert.ok(renders > 0, "the updated file view is redrawn");
+    assert.equal(await page.evaluate(() => document.getSelection()?.toString()), selected, "the selected text stays selected");
     phase = "done";
 });

@@ -1545,12 +1545,21 @@ const STATUS_LETTER: Record<DiffFile["status"], string> = { modified: "M", added
 
 // The reader's place: the discussion or code line at the top of the main pane and its offset there.
 // Rows are matched by content and line number, since an update above them renumbers or re-renders them.
+type RowKey = { path: string; t: string; o: string; n: string; text: string };
 type ViewAnchor = {
     view: string;
     offset: number;
     threadId?: string;
-    row?: { path: string; t: string; o: string; n: string; text: string };
+    row?: RowKey;
 };
+
+function rowKey(row: HTMLElement): RowKey | null {
+    const cells = row instanceof HTMLTableRowElement ? row.cells : null;
+    const path = row.closest<HTMLElement>("[data-file]")?.dataset.file;
+    if (!cells || cells.length < 4 || !path) return null;
+    const t = ["add", "del", "ctx"].find((c) => row.classList.contains(c)) ?? "";
+    return { path, t, o: cells[0].textContent ?? "", n: cells[1].textContent ?? "", text: cells[3].textContent ?? "" };
+}
 
 const ANCHOR_SELECTOR = ".file-section[data-file] tr.row, [data-thread-id]";
 let renderedView = "";
@@ -1578,12 +1587,8 @@ function captureAnchor(main: HTMLElement): ViewAnchor | null {
     if (!found) return null;
     const anchor: ViewAnchor = { view: renderedView, offset: top - box.top };
     if (found.dataset.threadId) return { ...anchor, threadId: found.dataset.threadId };
-    const row = found;
-    const cells = row instanceof HTMLTableRowElement ? row.cells : null;
-    const path = row.closest<HTMLElement>("[data-file]")?.dataset.file;
-    if (!cells || cells.length < 4 || !path) return null;
-    const t = ["add", "del", "ctx"].find((c) => row.classList.contains(c)) ?? "";
-    return { ...anchor, row: { path, t, o: cells[0].textContent ?? "", n: cells[1].textContent ?? "", text: cells[3].textContent ?? "" } };
+    const row = rowKey(found);
+    return row && { ...anchor, row };
 }
 
 // The rendered element for an anchor; exact when it is the same line or discussion, otherwise the nearest line.
@@ -1622,6 +1627,66 @@ function restoreAnchor(main: HTMLElement, anchor: ViewAnchor | null): void {
     if (!match?.exact) heldAnchor = { anchor, scrollTop: main.scrollTop };
 }
 
+// Selected text in the main pane, kept by the code line or message each end is in and the text offset there,
+// since a redraw replaces the selected nodes.
+type SelectionPoint = { row?: RowKey; messageId?: string; offset: number };
+type ViewSelection = { view: string; start: SelectionPoint; end: SelectionPoint };
+
+// The text that holds a selection end: a code line's code, or a message after its header, whose relative time changes.
+function selectionText(main: HTMLElement, key: { row?: RowKey; messageId?: string }): { box: HTMLElement; skip: Element | null } | null {
+    if (key.messageId) {
+        const box = main.querySelector<HTMLElement>(`.msg[data-message-id="${CSS.escape(key.messageId)}"]`);
+        return box && { box, skip: box.querySelector(".msg-head") };
+    }
+    const match = key.row && findAnchor(main, { view: renderedView, offset: 0, row: key.row });
+    const box = match?.exact && match.el instanceof HTMLTableRowElement ? match.el.cells[3] : null;
+    return box ? { box, skip: null } : null;
+}
+
+function selectionPoint(main: HTMLElement, node: Node, offset: number): SelectionPoint | null {
+    const el = node instanceof Element ? node : node.parentElement;
+    const message = el?.closest<HTMLElement>(".msg[data-message-id]");
+    const row = el?.closest<HTMLElement>(".file-section[data-file] tr.row");
+    const key = message ? { messageId: message.dataset.messageId } : row ? { row: rowKey(row) ?? undefined } : null;
+    const text = key && selectionText(main, key);
+    if (!el || !text || !text.box.contains(el) || text.skip?.contains(el)) return null;
+    const range = document.createRange();
+    if (text.skip) range.setStartAfter(text.skip);
+    else range.setStart(text.box, 0);
+    range.setEnd(node, offset);
+    return { ...key, offset: range.toString().length };
+}
+
+function captureSelection(main: HTMLElement): ViewSelection | null {
+    const selection = typeof document.getSelection === "function" ? document.getSelection() : null;
+    if (!selection?.rangeCount || selection.isCollapsed) return null;
+    const range = selection.getRangeAt(0);
+    const start = selectionPoint(main, range.startContainer, range.startOffset);
+    const end = start && selectionPoint(main, range.endContainer, range.endOffset);
+    return start && end ? { view: renderedView, start, end } : null;
+}
+
+function selectionNode(main: HTMLElement, point: SelectionPoint): { node: Node; offset: number } | null {
+    const text = selectionText(main, point);
+    if (!text) return null;
+    const walker = document.createTreeWalker(text.box, NodeFilter.SHOW_TEXT);
+    let left = point.offset;
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (text.skip?.contains(node)) continue;
+        const length = node.textContent?.length ?? 0;
+        if (left <= length) return { node, offset: left };
+        left -= length;
+    }
+    return null;
+}
+
+function restoreSelection(main: HTMLElement, saved: ViewSelection | null): void {
+    if (!saved || saved.view !== renderedView) return;
+    const start = selectionNode(main, saved.start);
+    const end = start && selectionNode(main, saved.end);
+    if (start && end) document.getSelection()?.setBaseAndExtent(start.node, start.offset, end.node, end.offset);
+}
+
 // A background render follows an update the reader did not ask for, such as a new capture or loaded content;
 // it leaves the main pane alone when its markup is unchanged.
 function render(options: { background?: boolean } = {}) {
@@ -1636,6 +1701,7 @@ function render(options: { background?: boolean } = {}) {
     if (!main) return;
     const scroll = main.scrollTop;
     const anchor = captureAnchor(main);
+    const selection = focusKey || imageControl ? null : captureSelection(main);
     renderTop();
     renderLoadStatus();
     renderBanner();
@@ -1655,6 +1721,7 @@ function render(options: { background?: boolean } = {}) {
     if (anchor?.view !== view) heldAnchor = null;
     renderedView = view;
     restoreAnchor(main, anchor);
+    restoreSelection(main, selection);
     renderRuler();
     syncAgentActivityTimer();
     if (imageControl) document.querySelector<HTMLElement>(imageControl)?.focus({ preventScroll: true });
