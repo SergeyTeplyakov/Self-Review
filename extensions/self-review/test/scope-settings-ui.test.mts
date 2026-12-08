@@ -4414,6 +4414,54 @@ test("Send now, Discard, Submit review and the delivery question call the server
     assert.deepEqual(await act("delivery-reask"), ['POST /api/delivery {"mode":null}', "GET /api/state"]);
 });
 
+test("binary and empty file stats identify the change in the tree, file, folder and history", async () => {
+    const app = await loadApp();
+    const files = parseUnifiedDiff([
+        "diff --git a/new.png b/new.png", "new file mode 100644", "Binary files /dev/null and b/new.png differ",
+        "diff --git a/changed.bin b/changed.bin", "Binary files a/changed.bin and b/changed.bin differ",
+        "diff --git a/gone.bin b/gone.bin", "deleted file mode 100644", "Binary files a/gone.bin and /dev/null differ",
+        "diff --git a/new.txt b/new.txt", "new file mode 100644",
+        "diff --git a/gone.txt b/gone.txt", "deleted file mode 100644",
+    ].join("\n"));
+    app.state.review = reviewFixture({ revisions: [{ revisionId: "r1", files: files.length, additions: 0, deletions: 0, createdAt: "" }] });
+    for (const [index, [letter, label]] of [["A", "binary"], ["M", "binary"], ["D", "binary"], ["A", "empty file"], ["D", "empty file"]].entries()) {
+        const file = required(files[index]);
+        app.state.snapshot = { revisionId: "r1", files: [file] };
+        const tree = app.run<string>('(() => { const out = []; treeHtml(buildTree(state.snapshot.files), 0, out, new Map()); return out.join(""); })()');
+        const folder = app.run<string>('folderView("")');
+        for (const html of [tree, folder, app.run<string>("fileView(state.snapshot.files[0])"), app.run<string>('historyFileHtml("r1", state.snapshot.files[0])')]) {
+            assert.ok(html.includes(`>${letter}</span>`), file.path);
+            assert.ok(html.includes(`<span class="stat">${label}</span>`), file.path);
+            assert.doesNotMatch(html, /class="(?:add|del)">[+−]0</, file.path);
+        }
+        assert.match(folder, /0 text lines changed/);
+    }
+    app.state.snapshot = { revisionId: "r1", files };
+    app.run("renderTop()");
+    assert.match(app.node("#top").innerHTML, /5 files · 0 text lines changed/);
+
+    const text = parseUnifiedDiff("diff --git a/text b/text\n--- a/text\n+++ b/text\n@@ -1 +1,2 @@\n-old\n+one\n+two\n");
+    app.state.snapshot = { revisionId: "r1", files: [...files, ...text] };
+    const folderHead = app.run<string>('folderView("").split("</div>")[0]');
+    assert.match(folderHead, /class="add">\+2<\/span> <span class="del">−1<\/span>/);
+});
+
+test("the tree keeps the binary label beside symlink line counts and preserves the oversized-file note", async () => {
+    const app = await loadApp();
+    app.state.review = reviewFixture();
+    const files = parseUnifiedDiff([
+        "diff --git a/chart b/chart", "deleted file mode 120000", "--- a/chart", "+++ /dev/null", "@@ -1 +0,0 @@", "-target.png",
+        "diff --git a/chart b/chart", "new file mode 100644", "Binary files /dev/null and b/chart differ",
+    ].join("\n"));
+    app.state.snapshot = { revisionId: "r1", files: [...files, {
+        path: "large.txt", status: "added", untracked: true, additions: 0, deletions: 0,
+        binary: true, hunks: [], note: "File too large to display",
+    }] };
+    const tree = app.run<string>('(() => { const out = []; treeHtml(buildTree(state.snapshot.files), 0, out, new Map()); return out.join(""); })()');
+    assert.match(tree, /binary <span class="add">\+0<\/span> <span class="del">−1<\/span>/);
+    assert.match(tree, /<span class="stat">File too large to display<\/span>/);
+});
+
 const OLD_IMAGE = "1".repeat(40);
 const NEW_IMAGE = "2".repeat(40);
 const IMAGE_PATH = "art/logo.png";

@@ -6,6 +6,7 @@ import { REVIEW_COMMANDS, reviewCommandSuggestions } from "./review-commands.mjs
 import { agentReviewsView, FINDING_SEVERITIES, findingApproval, isActiveAgentRun } from "./agent-reviews-view.mjs";
 import { agentRunView, CRITICALITY_LABELS, FIX_POLICY_LABELS, isAgentRunFilter } from "./agent-run-view.mjs";
 import { agentRunModelsHtml, setAgentRunModel } from "./agent-run-models.mjs";
+import { fileStatView, type FileStats } from "./file-stats-view.mjs";
 import {
     categoryLabel, discussionCountView, lessonStatus, lessonStatusTitle, lineLabel, locationLabel as locLabel,
     sidebarCounts, sumDiscussionCounts, threadView,
@@ -45,15 +46,10 @@ type DiffHunk = {
     rows: DiffRow[];
     gap?: boolean;
 };
-type DiffFile = {
+type DiffFile = FileStats & {
     path: string;
     oldPath?: string | null;
-    status: "modified" | "added" | "deleted" | "renamed";
-    additions: number;
-    deletions: number;
-    binary: boolean;
     imageSides?: Partial<Record<DiffSide, string>>;
-    note?: string | null;
     untracked?: boolean;
     oldMode?: string | null;
     newMode?: string | null;
@@ -1662,7 +1658,7 @@ function renderTop() {
         separated ? `<span class="muted">vs</span><span class="pill mono" title="Showing work after pull request #${git.delivered!.pullRequestNumber}'s head ${esc(git.baseCommit ?? "")}. Its delivered changes are in Review history.">PR #${git.delivered!.pullRequestNumber} head</span>`
             : scope === "all" ? `<span class="muted">vs</span><span class="pill mono" title="merge-base ${esc(git.baseCommit ?? "")}">${esc(r.base)}</span>`
             : `<span class="muted">uncommitted changes only</span>`,
-        rev ? `<span class="pill" title="Revision captured ${esc(rev.createdAt)}">${esc(rev.revisionId)} · ${rev.files} files · <span class="add">+${rev.additions}</span> <span class="del">−${rev.deletions}</span></span>` : "",
+        rev ? `<span class="pill" title="Revision captured ${esc(rev.createdAt)}">${esc(rev.revisionId)} · ${rev.files} files · ${lineStatHtml(rev.additions, rev.deletions)}</span>` : "",
         prStatus.heading,
         `</div><div class="change-context-details">`,
     ];
@@ -2847,7 +2843,15 @@ function revealButtonHtml(path: string, place: "tree" | "head"): string {
     return `<button type="button" class="reveal-file ${place}" data-action="reveal-file" data-path="${esc(path)}" title="${label}" aria-label="${esc(`${label}: ${path}`)}"${place === "tree" ? ' tabindex="-1"' : ""}>${REVEAL_ICON}</button>`;
 }
 
-const statHtml = (adds: number, dels: number) => `<span class="stat"><span class="add">+${adds}</span> <span class="del">−${dels}</span></span>`;
+function lineStatHtml(adds: number, dels: number): string {
+    return adds || dels ? `<span class="add">+${adds}</span> <span class="del">−${dels}</span>` : "0 text lines changed";
+}
+
+function fileStatHtml(file: DiffFile): string {
+    const { label, hasLines } = fileStatView(file);
+    const parts = [esc(label), hasLines ? lineStatHtml(file.additions, file.deletions) : ""];
+    return `<span class="stat">${parts.filter(Boolean).join(" ")}</span>`;
+}
 
 function treeHtml(node: FileTreeNode, depth: number, out: string[], counts: ReadonlyMap<string, DiscussionCounts>): void {
     const review = state.review;
@@ -2871,7 +2875,7 @@ function treeHtml(node: FileTreeNode, depth: number, out: string[], counts: Read
             + `<span class="status-letter ${letter}">${letter}</span>`
             + navLabelHtml(f.path.slice(f.path.lastIndexOf("/") + 1), counts.get(f.path))
             + revealButtonHtml(f.path, "tree")
-            + `${statHtml(f.additions, f.deletions)}</div>`);
+            + `${fileStatHtml(f)}</div>`);
     }
 }
 
@@ -3551,7 +3555,7 @@ function historyFileHtml(revisionId: string, file: DiffFile): string {
             + `</tbody></table>`).join("");
     const name = file.oldPath && file.oldPath !== file.path ? `${file.oldPath} → ${file.path}` : file.path;
     return `<details class="history-file" data-history-key="${esc(`${revisionId}\n${file.path}`)}"><summary><span class="badge">${STATUS_LETTER[file.status] ?? "M"}</span><span class="mono">${esc(name)}</span>`
-        + `<span class="add">+${file.additions}</span><span class="del">−${file.deletions}</span></summary><div class="diff">${body}</div></details>`;
+        + `${fileStatHtml(file)}</summary><div class="diff">${body}</div></details>`;
 }
 
 function historySectionHtml(completion: ReviewCompletion): string {
@@ -3879,7 +3883,7 @@ function fileView(
         + (stacked ? `<span class="twisty${folded ? "" : " open"}" data-action="fold-file" data-path="${esc(file.path)}" title="${folded ? "Show diff" : "Hide diff"}">${CHEVRON}</span>` : "")
         + `<span class="status-letter ${letter}">${letter}</span><span class="path">${pathHtml}${file.oldPath && file.oldPath !== file.path ? ` <span class="muted">(from ${esc(file.oldPath)})</span>` : ""}${file.untracked ? ` <span class="badge">untracked</span>` : ""}</span>`
         + (stacked && folded ? discussionCountsHtml(counts) : "")
-        + `<span class="stat"><span class="add">+${file.additions}</span> <span class="del">−${file.deletions}</span></span>`
+        + fileStatHtml(file)
         + revealButtonHtml(file.path, "head")
         + `<button data-action="open" data-key="${esc(fileKey)}" data-path="${esc(file.path)}">Comment on file</button></div>`];
     if (folded) {
@@ -3895,7 +3899,7 @@ function fileView(
     }
     if (file.binary) html.push(imageDiffHtml(file) || `<div class="card muted">${esc(file.note ?? "Binary file not shown.")}</div>`);
     else {
-        if (!file.hunks.length) html.push(`<div class="card muted">No textual changes (mode or rename only).</div>`);
+        if (!file.hunks.length) html.push(`<div class="card muted">No textual changes.</div>`);
         html.push(imageDiffHtml(file));
     }
     if (!stacked && !file.full && needsContent(file)) {
@@ -3969,7 +3973,7 @@ function folderView(dir: string, context: ThreadViewContext = threadViewContext(
     const dels = files.reduce((s, f) => s + f.deletions, 0);
     const html = [`<div class="folder-head">${FOLDER_ICON}<span class="path">${esc(dir === "" ? repoName() : dir)}</span>`
         + `<span class="muted">${files.length} file${files.length === 1 ? "" : "s"}</span>`
-        + `<span class="stat"><span class="add">+${adds}</span> <span class="del">−${dels}</span></span>`
+        + `<span class="stat">${lineStatHtml(adds, dels)}</span>`
         + `<span class="spacer"></span><button class="link" data-action="fold-all" data-fold="1">Collapse all</button><button class="link" data-action="fold-all" data-fold="0">Expand all</button></div>`];
     let rows = 0;
     for (const f of files) {
