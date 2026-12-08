@@ -1,4 +1,4 @@
-import { appendFile, readFile, readdir, rm, stat } from "node:fs/promises";
+import { appendFile, cp, mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import path from "node:path";
@@ -6,17 +6,19 @@ import { fileURLToPath } from "node:url";
 import {
     AgentReview, Delivery, ReviewService, ReviewSkills, SettingsService, Store, startReviewServer,
 } from "../test/modules.mjs";
-import { restoreFile, runWithCleanup } from "./check-cleanup.mjs";
+import { runWithCleanup } from "./check-cleanup.mjs";
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../");
 const extensionRoot = path.join(repositoryRoot, "extensions", "self-review");
-const webRoot = path.join(extensionRoot, "dist", "web");
+const fixtureRoot = await mkdtemp(path.join(repositoryRoot, ".build", "watcher-check-"));
+const fixtureDist = path.join(fixtureRoot, "dist");
+const webRoot = path.join(fixtureDist, "web");
 const styleFile = path.join(webRoot, "styles.css");
 const buildScript = path.join(repositoryRoot, ".build", "extensions", "self-review", "scripts", "build.mjs");
 
 function runBuild() {
     return new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, [buildScript], { cwd: repositoryRoot, stdio: "inherit" });
+        const child = spawn(process.execPath, [buildScript, "--out-dir", fixtureDist], { cwd: repositoryRoot, stdio: "inherit" });
         child.once("error", reject);
         child.once("exit", (code, signal) => {
             if (code === 0) resolve(undefined);
@@ -37,7 +39,7 @@ function waitFor(predicate: () => boolean, message: string, timeoutMs = 5000): P
     });
 }
 
-const watcherDataRoot = path.join(repositoryRoot, ".build", "watcher-data");
+const watcherDataRoot = path.join(fixtureRoot, "data");
 const store = new Store(watcherDataRoot);
 const service = new ReviewService({ store });
 const settings = new SettingsService({ store });
@@ -58,23 +60,25 @@ const agentReview = new AgentReview({
 });
 const delivery = new Delivery({ service, send: async () => "watcher", log: () => {}, reviewIds: () => [] });
 delivery.busy = null;
-const server = await startReviewServer({
-    instanceId: "build-watch-regression",
-    getReviewId: () => "build-watch-regression",
-    service,
-    delivery,
-    settings,
-    agentReview,
-    reviewSkills,
-    webRoot,
-});
+let server: Awaited<ReturnType<typeof startReviewServer>> | undefined;
 const controller = new AbortController();
 let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 let pump: Promise<void> | undefined;
 const events: string[] = [];
-let originalStyles: Buffer | undefined;
 
 await runWithCleanup(async () => {
+    await cp(path.join(extensionRoot, "dist"), fixtureDist, { recursive: true });
+    console.log(`Build watcher fixture: ${styleFile}`);
+    server = await startReviewServer({
+        instanceId: "build-watch-regression",
+        getReviewId: () => "build-watch-regression",
+        service,
+        delivery,
+        settings,
+        agentReview,
+        reviewSkills,
+        webRoot,
+    });
     const eventsUrl = new URL(server.url);
     eventsUrl.pathname = "/api/events";
     const response = await fetch(eventsUrl, { signal: controller.signal });
@@ -125,7 +129,6 @@ await runWithCleanup(async () => {
     await new Promise((resolve) => setTimeout(resolve, 400));
 
     const previousAssetEvents = events.filter((event) => event === "assets").length;
-    originalStyles = await readFile(styleFile);
     await appendFile(styleFile, "\n");
     await waitFor(
         () => events.filter((event) => event === "assets").length > previousAssetEvents,
@@ -136,12 +139,9 @@ await runWithCleanup(async () => {
     async () => {
         controller.abort();
         await reader?.cancel().catch(() => {});
-        await server.close();
+        await server?.close();
         await pump?.catch(() => {});
     },
-    // Restore the fixture and rebuild even if an earlier step failed, so the
-    // checkout never keeps the edit and the original failure is still reported.
-    async () => { if (originalStyles) await restoreFile(styleFile, originalStyles); },
-    runBuild,
-    () => rm(watcherDataRoot, { recursive: true, force: true }),
+    // A lasting lock can prevent cleanup, but cannot strand edits in tracked output.
+    () => rm(fixtureRoot, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 }),
 ]);

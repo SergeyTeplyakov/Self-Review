@@ -7,7 +7,10 @@ import { publishDirectory } from "./publish-distribution.mjs";
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../");
 const extensionRoot = path.join(repositoryRoot, "extensions", "self-review");
-const distributionRoot = path.join(extensionRoot, "dist");
+const outputIndex = process.argv.indexOf("--out-dir");
+const output = outputIndex < 0 ? undefined : process.argv[outputIndex + 1];
+if (outputIndex >= 0 && (!output || output.startsWith("--"))) throw new Error("--out-dir requires a directory.");
+const distributionRoot = output ? path.resolve(output) : path.join(extensionRoot, "dist");
 const toolsDistributionRoot = path.join(repositoryRoot, ".build", "extensions", "self-review");
 const compiler = path.join(repositoryRoot, "node_modules", "typescript", "bin", "tsc");
 
