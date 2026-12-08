@@ -1733,16 +1733,31 @@ function restoreSelection(main: HTMLElement, saved: ViewSelection | null): void 
     if (anchor && focus) document.getSelection()?.setBaseAndExtent(anchor.node, anchor.offset, focus.node, focus.offset);
 }
 
-type ActionFocus = { tag: string; data: [string, string | undefined][] };
+type LinkFocus = { key: SelectionKey | null; href: string; text: string; index: number };
+type ActionFocus = { tag: string; data: [string, string | undefined][] } | { link: LinkFocus };
+
+function matchingFocusLinks(root: HTMLElement, link: Omit<LinkFocus, "index">): HTMLElement[] {
+    const box = link.key ? selectionText(root, link.key)?.box : root;
+    return box ? Array.from(box.querySelectorAll<HTMLElement>("a[href]"))
+        .filter((el) => el.getAttribute("href") === link.href && el.textContent === link.text) : [];
+}
 
 function captureActionFocus(root: HTMLElement): ActionFocus | null {
     const active = document.activeElement;
-    return active instanceof HTMLElement && root.contains(active) && active.dataset.action
-        ? { tag: active.tagName, data: Object.entries(active.dataset) } : null;
+    if (!(active instanceof HTMLElement) || !root.contains(active)) return null;
+    if (active.dataset.action) return { tag: active.tagName, data: Object.entries(active.dataset) };
+    const href = active.tagName === "A" ? active.getAttribute("href") : null;
+    if (href === null) return null;
+    const link = { key: selectionPoint(root, active, 0), href, text: active.textContent ?? "" };
+    return { link: { ...link, index: matchingFocusLinks(root, link).indexOf(active) } };
 }
 
 function restoreActionFocus(root: HTMLElement, focus: ActionFocus | null): void {
     if (!focus) return;
+    if ("link" in focus) {
+        matchingFocusLinks(root, focus.link)[focus.link.index]?.focus({ preventScroll: true });
+        return;
+    }
     Array.from(root.querySelectorAll<HTMLElement>("[data-action]"))
         .find((el) => el.tagName === focus.tag && focus.data.every(([key, value]) => el.dataset[key] === value))
         ?.focus({ preventScroll: true });
