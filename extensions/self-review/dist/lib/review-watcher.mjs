@@ -33,6 +33,18 @@ function fileInventory(files) {
 function matchesPaths(inventories, paths) {
     return paths.some((file) => inventories.some((inventory) => inventory.files.has(file) || inventory.directories.has(file)));
 }
+// Unlike Promise.all, fail only after every Git read has finished. A Git process that outlives the call keeps
+// its working directory busy, and on Windows that stops the checkout from being deleted.
+async function allFinished(reads) {
+    const results = await Promise.allSettled(reads);
+    const values = [];
+    for (const result of results) {
+        if (result.status === "rejected")
+            throw result.reason;
+        values.push(result.value);
+    }
+    return values;
+}
 const createDirectoryWatcher = (root, changed, failed) => {
     const watcher = watch(root, { recursive: true, persistent: false }, (event, file) => changed(file?.toString() ?? null, event));
     watcher.on("error", failed);
@@ -52,6 +64,8 @@ export class ReviewWatcher {
     candidates = new Map();
     closed = false;
     running = Promise.resolve();
+    // Work outside the serialized refresh chain that close must still wait for, so no Git process outlives it.
+    tasks = new Set();
     constructor(service, log, debounceMs = DEBOUNCE_MS, watchDirectory = createDirectoryWatcher, git = runGit) {
         this.service = service;
         this.log = log;
@@ -59,7 +73,16 @@ export class ReviewWatcher {
         this.watchDirectory = watchDirectory;
         this.git = git;
     }
-    async setReview(reviewId) {
+    setReview(reviewId) {
+        return this.track(this.watch(reviewId));
+    }
+    track(work) {
+        this.tasks.add(work);
+        const done = () => { this.tasks.delete(work); };
+        work.then(done, done);
+        return work;
+    }
+    async watch(reviewId) {
         if (this.closed || this.reviewId === reviewId)
             return;
         this.release();
@@ -81,11 +104,11 @@ export class ReviewWatcher {
                     || (included.length > 0 && !included.some((root) => within(lower, root) || within(root, lower)));
             };
             const submoduleInventory = async (submodule) => {
-                const result = await runGit(path.join(review.repoRoot, submodule), ["ls-files", "--cached", "--others", "--exclude-standard", "-z"]);
+                const result = await this.git(path.join(review.repoRoot, submodule), ["ls-files", "--cached", "--others", "--exclude-standard", "-z"]);
                 return fileInventory(result.stdout.split("\0").filter(Boolean));
             };
             const inventory = async () => {
-                const result = await runGit(review.repoRoot, ["ls-files", "--stage", "--cached", "--others", "--exclude-standard", "-z"]);
+                const result = await this.git(review.repoRoot, ["ls-files", "--stage", "--cached", "--others", "--exclude-standard", "-z"]);
                 const submodules = new Set();
                 const files = [];
                 for (const entry of result.stdout.split("\0").filter(Boolean)) {
@@ -97,11 +120,11 @@ export class ReviewWatcher {
                 }
                 return { ...fileInventory(files), submodules, submoduleFiles: new Map() };
             };
-            const [dirs, initialFiles] = await Promise.all([
-                runGit(review.repoRoot, ["rev-parse", "--absolute-git-dir", "--path-format=absolute", "--git-common-dir"]),
+            const [dirs, initialFiles] = await allFinished([
+                this.git(review.repoRoot, ["rev-parse", "--absolute-git-dir", "--path-format=absolute", "--git-common-dir"]),
                 inventory(),
             ]);
-            for (const [submodule, files] of await Promise.all([...initialFiles.submodules].map(async (submodule) => [submodule, await submoduleInventory(submodule)]))) {
+            for (const [submodule, files] of await allFinished([...initialFiles.submodules].map(async (submodule) => [submodule, await submoduleInventory(submodule)]))) {
                 initialFiles.submoduleFiles.set(submodule, files);
             }
             let known = initialFiles;
@@ -355,7 +378,7 @@ export class ReviewWatcher {
                             unchecked.set(file, ++pathVersion);
                         if (!classifying) {
                             classifying = true;
-                            queueMicrotask(() => { void classify(); });
+                            queueMicrotask(() => { void this.track(classify()); });
                         }
                     }
                 }, (error) => {
@@ -393,6 +416,7 @@ export class ReviewWatcher {
     async close() {
         this.closed = true;
         this.release();
+        await Promise.allSettled([...this.tasks]);
         await this.running;
     }
 }

@@ -152,6 +152,86 @@ test("debounce waits for the last event and releases every watcher and pending t
     assert.ok([...sources.values()].every((entry) => entry.closed));
 });
 
+test("a failed startup read waits for the other Git reads so none outlives the watcher", async (t) => {
+    const f = await fixture(t);
+    let releaseInventory = () => {};
+    const inventoryGate = new Promise<void>((resolve) => { releaseInventory = resolve; });
+    let revParseFailed = () => {};
+    const failed = new Promise<void>((resolve) => { revParseFailed = resolve; });
+    let inventoryDone = false;
+    const watcher = new ReviewWatcher({
+        getReview: (id) => f.service.getReview(id),
+        refresh: async () => assert.fail("a watcher that failed to start must not refresh"),
+    }, (text) => f.logs.push(text), 100, () => ({ close() {} }), async (root, args, options) => {
+        if (args[0] === "rev-parse") {
+            revParseFailed();
+            throw new Error("fatal: not a git repository");
+        }
+        if (args[0] === "ls-files") {
+            await inventoryGate;
+            inventoryDone = true;
+        }
+        return runGit(root, args, options);
+    });
+    t.after(() => watcher.close());
+    let settled = false;
+    const started = watcher.setReview(f.id).then(() => { settled = true; });
+    await failed;
+    await realDelay(50);
+    assert.equal(settled, false, "setReview must not return while the inventory read is still running");
+    releaseInventory();
+    await started;
+    assert.equal(inventoryDone, true);
+    assert.match(f.logs.join("\n"), /not a git repository.*Manual Refresh remains available/);
+});
+
+test("close waits for startup reads and ignore checks so no Git process outlives the watcher", async (t) => {
+    const f = await fixture(t);
+    await mkdir(path.join(f.repo, "build"));
+    for (const held of ["ls-files", "check-ignore"]) {
+        let change: (file: string) => void = () => assert.fail("checkout watcher not registered");
+        let release = () => {};
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        let entered = () => {};
+        const running = new Promise<void>((resolve) => { entered = resolve; });
+        let finished = false;
+        const watcher = new ReviewWatcher({
+            getReview: (id) => f.service.getReview(id),
+            refresh: (id, current) => f.service.refresh(id, current),
+        }, (text) => f.logs.push(text), 100, (root, callback) => {
+            if (root === f.repo) change = callback;
+            return { close() {} };
+        }, async (root, args, options) => {
+            if (args[0] !== held) return runGit(root, args, options);
+            entered();
+            await gate;
+            const result = await runGit(root, args, options);
+            finished = true;
+            return result;
+        });
+        try {
+            const opened = watcher.setReview(f.id);
+            if (held === "check-ignore") {
+                await opened;
+                change("build/noise.log");
+            }
+            await running;
+            let closed = false;
+            const closing = watcher.close().then(() => { closed = true; });
+            await realDelay(50);
+            assert.equal(closed, false, `close must not return while ${held} is running`);
+            release();
+            await closing;
+            assert.equal(finished, true);
+            await opened;
+        } finally {
+            release();
+            await watcher.close();
+        }
+    }
+    assert.deepEqual(f.logs, []);
+});
+
 test("ignored writes do not delay publication of a settled tracked edit", async (t) => {
     const f = await fixture(t);
     await mkdir(path.join(f.repo, "build"));
@@ -170,7 +250,7 @@ test("ignored writes do not delay publication of a settled tracked edit", async 
         if (root === f.repo) change = callback;
         return { close() {} };
     }, (root, args, options) => {
-        checks.push(options?.input ?? "");
+        if (args[0] === "check-ignore") checks.push(options?.input ?? "");
         return runGit(root, args, options);
     });
     t.after(() => watcher.close());
