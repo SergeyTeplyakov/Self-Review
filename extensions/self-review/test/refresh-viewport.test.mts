@@ -64,14 +64,15 @@ async function startServer(f: Awaited<ReturnType<typeof fixture>>, instanceId: s
 type Sample = { kind: string; offset: number | null; at: number };
 
 // Records where the anchor line sits in the main pane after every DOM change and every painted frame.
-async function watchAnchor(page: Page) {
-    await page.evaluate((anchor) => {
+async function watchAnchor(page: Page, threadId?: string) {
+    await page.evaluate(({ anchor, threadId }) => {
         const main = document.querySelector<HTMLElement>("#main");
         if (!main) throw new Error("Main content pane is missing.");
         const samples: Array<{ kind: string; offset: number | null; at: number }> = [];
         let renders = 0;
         const measure = (kind: string) => {
-            const cell = [...main.querySelectorAll("tr.row td.code")].find((td) => td.textContent === anchor);
+            const cell = threadId ? main.querySelector(`[data-thread-id="${threadId}"]`)
+                : [...main.querySelectorAll("tr.row td.code")].find((td) => td.textContent === anchor);
             const offset = cell ? cell.getBoundingClientRect().top - main.getBoundingClientRect().top : null;
             samples.push({ kind, offset, at: performance.now() });
         };
@@ -83,7 +84,7 @@ async function watchAnchor(page: Page) {
         };
         requestAnimationFrame(frame);
         Object.assign(window, { anchorSamples: samples, anchorRenders: () => renders });
-    }, ANCHOR);
+    }, { anchor: ANCHOR, threadId });
     return {
         samples: () => page.evaluate(() => (window as unknown as { anchorSamples: Sample[] }).anchorSamples.slice()),
         renders: () => page.evaluate(() => (window as unknown as { anchorRenders: () => number }).anchorRenders()),
@@ -120,7 +121,7 @@ async function selectInAnchor(page: Page, part: string) {
             throw new Error("The offset is outside the anchor line.");
         };
         const from = anchor.indexOf(part);
-        document.getSelection()?.setBaseAndExtent(...point(from), ...point(from + part.length));
+        document.getSelection()?.setBaseAndExtent(...point(from + part.length), ...point(from));
         return document.getSelection()?.toString();
     }, { anchor: ANCHOR, part });
 }
@@ -171,6 +172,15 @@ test("a burst of checkout updates keeps the line being read in place without red
     const anchor = await watchAnchor(page);
     const selected = "const line250 = 250";
     assert.equal(await selectInAnchor(page, selected), selected);
+    const sideButton = page.locator('#side button[data-action="fold-tree"][data-fold="1"]');
+    await sideButton.focus();
+    const originalButton = await sideButton.elementHandle();
+    const reloaded = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/state");
+    f.service.changed(f.reviewId, "store");
+    await (await reloaded).finished();
+    await settle(f, page, anchor);
+    assert.ok(await originalButton?.evaluate((button) => button.isConnected && button === document.activeElement),
+        "an unchanged background update preserves the sidebar node and focus");
     // Edits below the anchor, above it (shifting it down by inserted lines), and in another file.
     const steps = [
         () => f.put(FILE, lines((l) => {
@@ -189,9 +199,18 @@ test("a burst of checkout updates keeps the line being read in place without red
     ];
     for (const [index, step] of steps.entries()) {
         phase = `applying update ${index + 1}`;
+        if (index === 2) await settle(f, page, anchor);
+        const unchanged = index === 2 ? await page.locator("#main .diff.full").elementHandle() : null;
         await step();
         await f.service.refresh(f.reviewId);
         await delay(300);
+        if (unchanged) {
+            await settle(f, page, anchor);
+            assert.ok(await unchanged.evaluate((table) => table.isConnected),
+                "an unrelated-file update does not replace the open file");
+            assert.ok(await sideButton.evaluate((button) => button === document.activeElement),
+                "a changed sidebar restores focus to the same control");
+        }
     }
     phase = "waiting for the canvas to settle";
     await settle(f, page, anchor);
@@ -205,5 +224,42 @@ test("a burst of checkout updates keeps the line being read in place without red
     assert.ok(renders <= steps.length, `the file view was rebuilt ${renders} times for ${steps.length} updates`);
     assert.ok(renders > 0, "the updated file view is redrawn");
     assert.equal(await page.evaluate(() => document.getSelection()?.toString()), selected, "the selected text stays selected");
+    assert.ok(await page.evaluate(() => {
+        const selection = document.getSelection();
+        const range = selection?.getRangeAt(0);
+        return range && selection?.anchorNode === range.endContainer && selection.anchorOffset === range.endOffset;
+    }), "a backward selection keeps its active end");
+    assert.equal(await page.locator("#main tr.row.add td.code").filter({ hasText: "export const line30 = 3000;" }).count(), 1,
+        "the final in-file edit appears automatically");
+    phase = "checking a discussion and its unposted reply";
+    const { thread } = await f.service.createThread(f.reviewId, {
+        kind: "line", path: FILE, side: "new", startLine: 255, endLine: 255,
+        author: "agent", body: "A discussion to keep in view.\n\nRead this explanation while the checkout changes.\n\nThe reply below is not posted.",
+    });
+    const discussion = page.locator(`#main [data-thread-id="${thread.threadId}"]`);
+    const reply = discussion.locator("textarea");
+    await reply.fill("Keep this unposted reply");
+    await reply.evaluate((textarea: HTMLTextAreaElement) => textarea.setSelectionRange(5, 9));
+    await discussion.evaluate((el) => {
+        const main = document.querySelector<HTMLElement>("#main");
+        if (!main) throw new Error("Main content pane is missing.");
+        main.scrollTop += el.getBoundingClientRect().top - main.getBoundingClientRect().top + 20;
+    });
+    const discussionAnchor = await watchAnchor(page, thread.threadId);
+    await f.put(FILE, lines((l) => {
+        l[19] = "export const line20 = 2000;"; l[29] = "export const line30 = 3000;";
+        l[299] = "export const line300 = 30000;"; l[379] = "export const line380 = 38000;";
+        l.splice(100, 0, ...Array.from({ length: 10 }, (_, i) => `// inserted ${i}`));
+    }));
+    await f.service.refresh(f.reviewId);
+    await settle(f, page, discussionAnchor);
+    const discussionSamples = await discussionAnchor.samples();
+    assert.ok(discussionSamples.length > 0);
+    assert.deepEqual(discussionSamples.filter((s) => s.offset === null || Math.abs(s.offset + 20) > 1).slice(0, 10), [],
+        "the visible discussion stays at its viewport offset");
+    assert.deepEqual(await reply.evaluate((textarea: HTMLTextAreaElement) => ({
+        focused: textarea === document.activeElement, value: textarea.value,
+        start: textarea.selectionStart, end: textarea.selectionEnd,
+    })), { focused: true, value: "Keep this unposted reply", start: 5, end: 9 });
     phase = "done";
 });

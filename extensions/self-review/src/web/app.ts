@@ -1630,7 +1630,7 @@ function restoreAnchor(main: HTMLElement, anchor: ViewAnchor | null): void {
 // Selected text in the main pane, kept by the code line or message each end is in and the text offset there,
 // since a redraw replaces the selected nodes.
 type SelectionPoint = { row?: RowKey; messageId?: string; offset: number };
-type ViewSelection = { view: string; start: SelectionPoint; end: SelectionPoint };
+type ViewSelection = { view: string; anchor: SelectionPoint; focus: SelectionPoint };
 
 // The text that holds a selection end: a code line's code, or a message after its header, whose relative time changes.
 function selectionText(main: HTMLElement, key: { row?: RowKey; messageId?: string }): { box: HTMLElement; skip: Element | null } | null {
@@ -1659,11 +1659,10 @@ function selectionPoint(main: HTMLElement, node: Node, offset: number): Selectio
 
 function captureSelection(main: HTMLElement): ViewSelection | null {
     const selection = typeof document.getSelection === "function" ? document.getSelection() : null;
-    if (!selection?.rangeCount || selection.isCollapsed) return null;
-    const range = selection.getRangeAt(0);
-    const start = selectionPoint(main, range.startContainer, range.startOffset);
-    const end = start && selectionPoint(main, range.endContainer, range.endOffset);
-    return start && end ? { view: renderedView, start, end } : null;
+    if (!selection?.rangeCount || selection.isCollapsed || !selection.anchorNode || !selection.focusNode) return null;
+    const anchor = selectionPoint(main, selection.anchorNode, selection.anchorOffset);
+    const focus = anchor && selectionPoint(main, selection.focusNode, selection.focusOffset);
+    return anchor && focus ? { view: renderedView, anchor, focus } : null;
 }
 
 function selectionNode(main: HTMLElement, point: SelectionPoint): { node: Node; offset: number } | null {
@@ -1682,9 +1681,9 @@ function selectionNode(main: HTMLElement, point: SelectionPoint): { node: Node; 
 
 function restoreSelection(main: HTMLElement, saved: ViewSelection | null): void {
     if (!saved || saved.view !== renderedView) return;
-    const start = selectionNode(main, saved.start);
-    const end = start && selectionNode(main, saved.end);
-    if (start && end) document.getSelection()?.setBaseAndExtent(start.node, start.offset, end.node, end.offset);
+    const anchor = selectionNode(main, saved.anchor);
+    const focus = anchor && selectionNode(main, saved.focus);
+    if (anchor && focus) document.getSelection()?.setBaseAndExtent(anchor.node, anchor.offset, focus.node, focus.offset);
 }
 
 // A background render follows an update the reader did not ask for, such as a new capture or loaded content;
@@ -1705,7 +1704,7 @@ function render(options: { background?: boolean } = {}) {
     renderTop();
     renderLoadStatus();
     renderBanner();
-    renderSide();
+    renderSide(options.background);
     if (!renderMain(options.background)) {
         renderRuler();
         syncAgentActivityTimer();
@@ -3088,7 +3087,9 @@ function descriptionHtml(): string {
         + `</div>${d ? md(d.body) : `<div class="empty">No saved description. Descriptions are not generated automatically. Ask Copilot below to describe the purpose, behavior, scope, verification, and risks.</div>`}</div>`;
 }
 
-function renderSide(): void {
+let renderedSide = "";
+
+function renderSide(background = false): void {
     const r = state.review;
     if (!r) return;
     const files = state.snapshot?.files ?? [];
@@ -3115,7 +3116,18 @@ function renderSide(): void {
         const after = scopeOf(r) === "all" && r.git?.delivered?.separation === "separated" ? r.git.delivered.pullRequestNumber : null;
         html.push(`<div class="side-empty">${scopeOf(r) === "pending" ? "No uncommitted changes." : after ? `No changes after PR #${after}.` : "No changes against the base."}</div>`);
     }
-    requiredElement("#side").innerHTML = html.join("");
+    const markup = html.join("");
+    if (background && markup === renderedSide) return;
+    const side = requiredElement("#side");
+    const active = document.activeElement;
+    const focus = active instanceof HTMLElement && side.contains(active) && active.dataset.action
+        ? Object.entries(active.dataset) : null;
+    side.innerHTML = markup;
+    renderedSide = markup;
+    if (focus) {
+        Array.from(side.querySelectorAll<HTMLElement>("[data-action]"))
+            .find((el) => focus.every(([key, value]) => el.dataset[key] === value))?.focus({ preventScroll: true });
+    }
 }
 
 // Markup for the main pane's view; a file or folder that is no longer part of the review falls back to the overview.
