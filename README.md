@@ -336,9 +336,15 @@ together with source changes; CI checks that the distribution is up to date.
 For a local provider installation, `npm run deploy:provider -- deploy --backup
 <new-backup-directory> --receipt <new-receipt.json>` checks that the checkout's
 distribution matches a fresh build, verifies a hash-checked backup, and replaces
-only the installed `dist`. Reload the provider through the host afterward, then
-run `npm run deploy:provider -- verify --receipt <new-receipt.json> --url
-<provider-url>` to compare files and the served build ID. To roll back, use
+only the installed `dist`. It publishes file by file into the existing
+directories, removing obsolete files and writing `version.json` last, so it
+works while a running provider or open canvas watches them, including on
+Windows. If the new files cannot be installed and verified, it restores the
+previous distribution; if that rollback also fails, the error names a verified
+copy of the previous distribution that it keeps. Reload the provider through
+the host afterward, then run `npm run deploy:provider -- verify --receipt
+<new-receipt.json> --url <provider-url>` to compare files and the served build
+ID. To roll back, use
 `npm run deploy:provider -- restore --backup <backup-directory> --receipt
 <new-receipt.json>` and reload again. Verify the restored build against the
 backup with `npm run deploy:provider -- verify --backup <backup-directory>
@@ -346,8 +352,11 @@ backup with `npm run deploy:provider -- verify --backup <backup-directory>
 compares against the checkout. The provider URL can be the canvas URL, including
 its `t` authentication parameter. Each operation writes a JSON receipt with
 file hashes, build IDs, Git commit, and before/after data-directory manifests; it
-reports changes to that directory but does not modify reviews, settings, or
-learned rules. Receipts and backups must not already exist. `--checkout`,
+reports changes to that directory, listing the added, removed, and modified
+paths in the error and the receipt's `dataChanges`, but does not modify reviews,
+settings, or learned rules. An open review rewrites its `review.json` only when
+the refreshed review differs, so files read during deployment do not register
+as data changes. Receipts and backups must not already exist. `--checkout`,
 `--install`, and `--data` select alternative paths; defaults are the current
 checkout and the user's Copilot installation and data directories. Keep backups
 and receipts outside all three directories. This is separate from the build and

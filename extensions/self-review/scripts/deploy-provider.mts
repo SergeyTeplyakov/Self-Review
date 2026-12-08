@@ -1,12 +1,15 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { publishDirectory } from "./publish-distribution.mjs";
 
 type Manifest = Record<string, string>;
 type Snapshot = { exists: boolean; files: Manifest };
+type Changes = { added: string[]; removed: string[]; modified: string[] };
+type Publish = (staged: string, destination: string) => void;
 type Operation = "deploy" | "verify" | "restore";
 export type Options = {
     operation: Operation;
@@ -58,6 +61,24 @@ function same(a: Snapshot, b: Snapshot): boolean {
     return JSON.stringify(a) === JSON.stringify(b);
 }
 
+function changes(before: Snapshot, after: Snapshot): Changes {
+    const result: Changes = { added: [], removed: [], modified: [] };
+    for (const file of Object.keys(after.files)) {
+        if (!Object.hasOwn(before.files, file)) result.added.push(file);
+        else if (before.files[file] !== after.files[file]) result.modified.push(file);
+    }
+    result.removed = Object.keys(before.files).filter((file) => !Object.hasOwn(after.files, file));
+    return result;
+}
+
+function describeChanges(before: Snapshot, after: Snapshot): string {
+    const { added, removed, modified } = changes(before, after);
+    const parts = Object.entries({ added, removed, modified }).filter(([, files]) => files.length)
+        .map(([kind, files]) => `${kind} ${files.slice(0, 5).join(", ")}${files.length > 5 ? ` and ${files.length - 5} more` : ""}`);
+    if (before.exists !== after.exists) parts.unshift(after.exists ? "directory created" : "directory removed");
+    return parts.join("; ");
+}
+
 function optionalVersion(dist: string): string | null {
     let text: string;
     try {
@@ -96,47 +117,54 @@ function verifiedBackup(backup: string): Snapshot {
     return actual;
 }
 
-function replaceDist(install: string, source: string, expected: Snapshot): void {
+function errorText(error: unknown): string | null {
+    if (error instanceof AggregateError) return `${error.message}: ${error.errors.map(errorText).join("; ")}`;
+    return error instanceof Error ? error.message : error ? String(error) : null;
+}
+
+// Publish file by file into the existing directories: on Windows a running provider's watcher
+// blocks renaming the whole dist. publish() moves files out of its source, so it only receives copies.
+function replaceDist(install: string, source: string, expected: Snapshot, publish: Publish): void {
     const target = path.join(install, "dist");
     const staging = mkdtempSync(path.join(install, ".self-review-deploy-"));
-    const staged = path.join(staging, "new");
     const previous = path.join(staging, "previous");
-    let moved = false;
-    let installed = false;
+    let keepStaging = false;
     try {
+        const staged = path.join(staging, "new");
         cpSync(source, staged, { recursive: true, errorOnExist: true });
         requireSame(expected, snapshot(staged), "Staged distribution");
-        if (existsSync(target)) {
-            renameSync(target, previous);
-            moved = true;
+        const original = snapshot(target);
+        if (original.exists) {
+            cpSync(target, previous, { recursive: true, errorOnExist: true });
+            requireSame(original, snapshot(previous), "Previous distribution copy");
         }
         try {
-            renameSync(staged, target);
-            installed = true;
+            publish(staged, target);
             requireSame(expected, snapshot(target), "Installed distribution");
         } catch (error) {
             try {
-                if (installed) rmSync(target, { recursive: true });
-                if (moved) {
-                    renameSync(previous, target);
-                    moved = false;
+                if (original.exists) {
+                    const rollback = path.join(staging, "rollback");
+                    cpSync(previous, rollback, { recursive: true, errorOnExist: true });
+                    publish(rollback, target);
+                } else {
+                    rmSync(target, { recursive: true, force: true });
                 }
+                if (!same(original, snapshot(target))) throw new Error("Restored distribution hash mismatch");
             } catch (rollbackError) {
-                throw new AggregateError([error, rollbackError], `Install failed and rollback failed; previous distribution remains at ${previous}`);
+                keepStaging = original.exists;
+                throw new AggregateError([error, rollbackError], original.exists
+                    ? `Install failed and rollback failed; previous distribution remains at ${previous}`
+                    : "Install failed and removing the partial installation failed");
             }
             throw error;
         }
-        if (moved) {
-            rmSync(previous, { recursive: true });
-            moved = false;
-        }
     } finally {
-        // Keep the previous distribution if rollback itself failed.
-        if (!moved) rmSync(staging, { recursive: true, force: true });
+        if (!keepStaging) rmSync(staging, { recursive: true, force: true });
     }
 }
 
-export async function run(options: Options, checkBuild?: () => void): Promise<void> {
+export async function run(options: Options, checkBuild?: () => void, publish: Publish = publishDirectory): Promise<void> {
     if (existsSync(options.install) && lstatSync(options.install).isSymbolicLink()) throw new Error("Installation must not be a symlink");
     const checkout = canonical(options.checkout);
     const install = canonical(options.install);
@@ -183,10 +211,10 @@ export async function run(options: Options, checkBuild?: () => void): Promise<vo
             cpSync(dist, path.join(backup!, "dist"), { recursive: true, errorOnExist: true });
             requireSame(before, snapshot(path.join(backup!, "dist")), "Backup");
             writeFileSync(path.join(backup!, "manifest.json"), `${JSON.stringify(before, null, 2)}\n`, { flag: "wx" });
-            replaceDist(install, built, sourceManifest);
+            replaceDist(install, built, sourceManifest, publish);
         } else if (options.operation === "restore") {
             sourceManifest = verifiedBackup(backup!);
-            replaceDist(install, path.join(backup!, "dist"), sourceManifest);
+            replaceDist(install, path.join(backup!, "dist"), sourceManifest, publish);
         } else {
             const reference = backup ? path.join(backup, "dist") : built;
             sourceManifest = backup ? verifiedBackup(backup) : snapshot(built);
@@ -215,7 +243,8 @@ export async function run(options: Options, checkBuild?: () => void): Promise<vo
             dataAfter = snapshot(data);
             installedAfter = snapshot(dist);
             buildIdAfter = error && options.operation === "restore" ? optionalVersion(dist) : version(dist);
-            if (!same(dataBefore, dataAfter)) throw new Error("Data directory changed during operation");
+            // Only other writers, such as a running provider, change data; name the paths so receipts show which.
+            if (!same(dataBefore, dataAfter)) throw new Error(`Data directory changed during operation: ${describeChanges(dataBefore, dataAfter)}`);
             if (!error && options.operation === "verify" && sourceManifest) requireSame(sourceManifest, installedAfter, "Installed distribution");
         } catch (caught) {
             error = error ? new AggregateError([error, caught], "Operation and final verification failed") : caught;
@@ -225,7 +254,8 @@ export async function run(options: Options, checkBuild?: () => void): Promise<vo
             install, data, backup: backup ?? null, buildIdBefore, buildIdAfter, providerBuildId,
             sourceManifest, installedBefore: before, installedAfter, dataBefore, dataAfter,
             dataChanged: dataAfter ? !same(dataBefore, dataAfter) : null,
-            error: error instanceof Error ? error.message : error ? String(error) : null,
+            dataChanges: dataAfter ? changes(dataBefore, dataAfter) : null,
+            error: errorText(error),
         }, null, 2)}\n`);
     }
     if (error) throw error;
