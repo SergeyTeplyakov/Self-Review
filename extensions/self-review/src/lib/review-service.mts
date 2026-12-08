@@ -945,9 +945,14 @@ export class ReviewService extends EventEmitter {
     // its immutable base and saved hunks, so a burst of edits never collapses the open file to its changes.
     async getRevisionContent(reviewId: string, revisionId: string | null | undefined, filePath: string | null): Promise<FileContent> {
         const content = await this.getFileContent(reviewId, revisionId, filePath);
-        if (content.available || !content.stale) return content;
-        const lines = await this.revisionLines(reviewId, content.revisionId, content.path).catch(() => null);
-        return lines ? { revisionId: content.revisionId, path: content.path, available: true, lines } : content;
+        if (content.available || (!content.stale && content.reason !== "too-large")) return content;
+        try {
+            const lines = await this.revisionLines(reviewId, content.revisionId, content.path);
+            return { revisionId: content.revisionId, path: content.path, available: true, lines };
+        } catch (error) {
+            if (error instanceof ReviewError && error.code === "conflict") return content;
+            throw error;
+        }
     }
 
     async buildAnchor(review: Review, { kind, path: filePath, side, startLine, endLine, revisionId }: Omit<ThreadInput, "body">): Promise<{ anchor: ReviewAnchor | null; location: ReviewLocation | null }> {
