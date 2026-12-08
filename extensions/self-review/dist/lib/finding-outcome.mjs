@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("39833b683aaa3e18e5bc287334b8e4480d023cd7381e5e930b23dacc65fd641b");
+__selfReviewAssertBuild("b3c51fba1ae9b0bcc3031d41174ee8caa5754e4b5c8b64fe2a8f0c0b397e636b");
 import { randomUUID } from "node:crypto";
 import { ReviewError, assertNotArchived } from "./review-service.mjs";
 import { automaticApprovalStatus, isActionableFinding } from "./agent-review.mjs";

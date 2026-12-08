@@ -30,6 +30,7 @@ const agentRunViewModule = await loadModule<typeof import("../src/web/agent-run-
 const agentRunModelsModule = await loadModule<typeof import("../src/web/agent-run-models.mjs")>("../dist/web/agent-run-models.mjs");
 const markdownInlineModule = await loadModule<typeof import("../src/web/markdown-inline.mjs")>("../dist/web/markdown-inline.mjs");
 const threadViewModule = await loadModule<typeof import("../src/web/thread-view.mjs")>("../dist/web/thread-view.mjs");
+const fileStatsViewModule = await loadModule<typeof import("../src/web/file-stats-view.mjs")>("../dist/web/file-stats-view.mjs");
 const completionGuidance = await loadModule<typeof import("../src/lib/completion-guidance.mjs")>("../dist/lib/completion-guidance.mjs");
 const reviewWatcher = await loadModule<typeof import("../src/lib/review-watcher.mjs")>("../dist/lib/review-watcher.mjs");
 const revealFileModule = await loadModule<typeof import("../src/lib/reveal-file.mjs")>("../dist/lib/reveal-file.mjs");
@@ -79,6 +80,7 @@ export const rendererModuleExports: Readonly<Record<string, Readonly<Record<stri
     "./agent-run-models.mjs": agentRunModelsModule,
     "./markdown-inline.mjs": markdownInlineModule,
     "./thread-view.mjs": threadViewModule,
+    "./file-stats-view.mjs": fileStatsViewModule,
 };
 export const { completionHooks, COMPLETION_REVIEW_GUIDANCE } = completionGuidance;
 export const { ReviewWatcher } = reviewWatcher;
