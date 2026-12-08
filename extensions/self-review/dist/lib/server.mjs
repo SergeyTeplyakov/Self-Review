@@ -1,3 +1,5 @@
+import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
+__selfReviewAssertBuild("39833b683aaa3e18e5bc287334b8e4480d023cd7381e5e930b23dacc65fd641b");
 // Per-canvas-instance loopback HTTP server: static UI + JSON API + SSE change feed.
 // Bound to 127.0.0.1 on an ephemeral port; every /api call needs the per-instance token,
 // and POSTs need it as a header (cross-origin pages cannot set it without a preflight we never answer).
@@ -25,6 +27,7 @@ const STATIC = {
     "/app.js": ["app.js", "text/javascript; charset=utf-8"],
     "/styles.css": ["styles.css", "text/css; charset=utf-8"],
     "/contracts.mjs": ["contracts.mjs", "text/javascript; charset=utf-8"],
+    "/provider-build.mjs": ["provider-build.mjs", "text/javascript; charset=utf-8"],
     "/settings-api.mjs": ["settings-api.mjs", "text/javascript; charset=utf-8"],
     "/review-commands.mjs": ["review-commands.mjs", "text/javascript; charset=utf-8"],
     "/agent-reviews-view.mjs": ["agent-reviews-view.mjs", "text/javascript; charset=utf-8"],
@@ -150,6 +153,7 @@ export async function startReviewServer({ instanceId, getReviewId, service, deli
         for (const res of clients)
             res.write(frame);
     };
+    const unsubscribeAssets = assets.subscribe(() => broadcast("assets", {}));
     const onChanged = (e) => {
         if (e.reason === "agent-review-settings")
             broadcast("changed", e);
@@ -169,6 +173,14 @@ export async function startReviewServer({ instanceId, getReviewId, service, deli
     }, 20000);
     heartbeat.unref?.();
     // Only completed UI-only builds can replace the provider's pinned assets.
+    const refreshAssets = async () => {
+        try {
+            await assets.refresh();
+        }
+        catch (error) {
+            log(`self-review: keeping compatible browser assets: ${errorMessage(error)}`, "warning");
+        }
+    };
     // Directory watchers also fire on reads (last-access), so only broadcast when mtime/size really changed.
     const assetSignature = async () => (await Promise.all([...ASSET_FILES, "../browser-assets.json"].map((file) => stat(path.join(webRoot, file)).then((s) => `${file}:${s.mtimeMs}:${s.size}`, () => `${file}:missing`)))).join("|");
     let signature = await assetSignature();
@@ -182,13 +194,7 @@ export async function startReviewServer({ instanceId, getReviewId, service, deli
                 if (next === signature)
                     return;
                 signature = next;
-                try {
-                    if (await assets.refresh())
-                        broadcast("assets", {});
-                }
-                catch (error) {
-                    log(`self-review: keeping compatible browser assets: ${errorMessage(error)}`, "warning");
-                }
+                await refreshAssets();
             }, ASSET_DEBOUNCE_MS);
             assetTimer.unref?.();
         };
@@ -201,6 +207,7 @@ export async function startReviewServer({ instanceId, getReviewId, service, deli
     catch (error) {
         log(`self-review: asset watcher unavailable: ${errorMessage(error)}`, "warning");
     }
+    await refreshAssets();
     // Another provider process (a review sub-session's root) can write this review; watch its
     // review.json so the canvas and the automatic-fix policy see those writes.
     let storeWatcher;
@@ -621,6 +628,7 @@ export async function startReviewServer({ instanceId, getReviewId, service, deli
         notify: broadcast,
         watchReview: setReview,
         async close() {
+            unsubscribeAssets();
             await reviewWatcher.close();
             clearInterval(heartbeat);
             clearTimeout(assetTimer);

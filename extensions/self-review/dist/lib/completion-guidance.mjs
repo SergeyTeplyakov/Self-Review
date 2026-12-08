@@ -1,3 +1,5 @@
+import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
+__selfReviewAssertBuild("39833b683aaa3e18e5bc287334b8e4480d023cd7381e5e930b23dacc65fd641b");
 // Advisory context only: the owning agent decides when a coding task is complete.
 export const COMPLETION_REVIEW_GUIDANCE = [
     "Self Review Canvas completion workflow:",

@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, rm, writeFile, readFile, realpath, cp, appendFile } fro
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Delivery, ReviewService, SettingsService, Store, git as gitModule, runGit, startReviewServer, loadWebAssets } from "./modules.mjs";
 import type { FileContent, ReviewMessage, ReviewService as ReviewServiceType, ReviewThread } from "../src/lib/review-service.mjs";
 import type { SendOptions } from "../src/lib/delivery.mjs";
@@ -602,6 +602,49 @@ async function updateAssetManifest(distribution: string, providerFiles: string[]
     await writeFile(file, JSON.stringify(manifest));
 }
 
+async function replaceProviderDistribution(distribution: string): Promise<void> {
+    const file = path.join(distribution, "browser-assets.json");
+    const manifest = JSON.parse(await readFile(file, "utf8")) as {
+        providerBuildId?: string; provider: Record<string, string>; web: Record<string, string>;
+    };
+    const nextBuildId = "b".repeat(64);
+    for (const name of Object.keys(manifest.provider)) {
+        const module = path.join(distribution, name);
+        const contents = await readFile(module, "utf8");
+        if (manifest.providerBuildId) await writeFile(module, contents.replaceAll(manifest.providerBuildId, nextBuildId));
+    }
+    await appendFile(path.join(distribution, "lib", "server.mjs"), "\n// replacement provider\n");
+    await writeFile(path.join(distribution, "web", "app.js"), "// replacement client\n");
+    manifest.providerBuildId = nextBuildId;
+    await writeFile(file, JSON.stringify(manifest));
+    await updateAssetManifest(distribution, Object.keys(manifest.provider), Object.keys(manifest.web));
+}
+
+test("a loaded provider refuses a complete replacement before initial asset capture", async () => {
+    const distribution = path.join(tmp, "startup-replacement-dist");
+    await cp(path.dirname(WEB_ROOT), distribution, { recursive: true });
+    const loaded: typeof import("../src/lib/server.mjs") =
+        await import(pathToFileURL(path.join(distribution, "lib", "server.mjs")).href);
+    await replaceProviderDistribution(distribution);
+    const id = await service.ensureReview({ repoPath: repo, base: "main" });
+    await assert.rejects(async () => {
+        const server = await loaded.startReviewServer({
+            instanceId: "startup-replacement", getReviewId: () => id, service, delivery,
+            webRoot: path.join(distribution, "web"),
+        });
+        await server.close();
+    }, /Reload extensions in this session/);
+});
+
+test("provider imports reject a mixture of loaded module generations", async () => {
+    const distribution = path.join(tmp, "mixed-provider-dist");
+    await cp(path.dirname(WEB_ROOT), distribution, { recursive: true });
+    await import(pathToFileURL(path.join(distribution, "web", "contracts.mjs")).href);
+    await replaceProviderDistribution(distribution);
+    await assert.rejects(import(pathToFileURL(path.join(distribution, "lib", "server.mjs")).href),
+        /Reload extensions in this session/);
+});
+
 test("a completed UI-only rebuild hot reloads; partial writes and asset reads do not", async () => {
     const distribution = path.join(tmp, "dev-dist");
     await cp(path.dirname(WEB_ROOT), distribution, { recursive: true });
@@ -633,6 +676,87 @@ test("a completed UI-only rebuild hot reloads; partial writes and asset reads do
         await server.close();
     }
 });
+
+test("staggered canvas watchers notify every client of a shared compatible rebuild", async () => {
+    const distribution = path.join(tmp, "two-canvas-dist");
+    await cp(path.dirname(WEB_ROOT), distribution, { recursive: true });
+    const webRoot = path.join(distribution, "web");
+    const assets = await loadWebAssets(webRoot);
+    const id = await service.ensureReview({ repoPath: repo, base: "main" });
+    let releaseLater!: () => void;
+    const later = new Promise<void>((resolve) => { releaseLater = resolve; });
+    let stagger = false;
+    const options = { getReviewId: () => id, service, delivery, webRoot };
+    const first = await startReviewServer({ ...options, instanceId: "first-canvas", webAssets: assets });
+    const second = await startReviewServer({
+        ...options, instanceId: "second-canvas", webAssets: {
+            ...assets, refresh: async () => {
+                if (stagger) await later;
+                return assets.refresh();
+            },
+        },
+    });
+    const seen = ["", ""];
+    const errors: Error[] = [];
+    const requests = [first, second].map((server, index) => {
+        const url = new URL(server.url);
+        const req = http.get({ host: "127.0.0.1", port: url.port, path: `/api/events?t=${url.searchParams.get("t")}` },
+            (res) => res.on("data", (chunk: Buffer) => { seen[index] += chunk.toString("utf8"); }));
+        req.on("error", (error) => { errors.push(error); });
+        return req;
+    });
+    try {
+        await waitFor(() => seen.every((events) => events.includes("event: hello")), "both canvas connections");
+        stagger = true;
+        await appendFile(path.join(webRoot, "app.js"), "\n// shared rebuild\n");
+        await updateAssetManifest(distribution, [], ["app.js"]);
+        await waitFor(() => seen[0].includes("event: assets"), "first canvas rebuild");
+        releaseLater();
+        await waitFor(() => seen[1].includes("event: assets"), "second canvas rebuild after the first refresh settled");
+        for (const server of [first, second]) {
+            assert.match((await request(Number(new URL(server.url).port), { pathName: "/app.js" })).text, /shared rebuild/);
+        }
+        assert.deepEqual(errors, []);
+    } finally {
+        releaseLater();
+        for (const req of requests) req.destroy();
+        await first.close();
+        await second.close();
+    }
+});
+
+for (const build of ["complete", "incomplete", "incompatible"] as const) {
+    test(`opening a canvas reconciles a ${build} rebuild made with no canvases open`, async () => {
+        const distribution = path.join(tmp, `closed-canvas-${build}`);
+        await cp(path.dirname(WEB_ROOT), distribution, { recursive: true });
+        const webRoot = path.join(distribution, "web");
+        const webAssets = await loadWebAssets(webRoot);
+        const original = webAssets.get("app.js").toString("utf8");
+        const updated = `${original}\n// rebuilt while closed\n`;
+        await writeFile(path.join(webRoot, "app.js"), updated);
+        await updateAssetManifest(distribution, [], ["app.js"]);
+        if (build === "incomplete") await appendFile(path.join(webRoot, "app.js"), "// partial write\n");
+        if (build === "incompatible") {
+            await appendFile(path.join(distribution, "lib", "server.mjs"), "// changed provider\n");
+            await updateAssetManifest(distribution, ["lib/server.mjs"], []);
+        }
+        const id = await service.ensureReview({ repoPath: repo, base: "main" });
+        const logs: string[] = [];
+        const server = await startReviewServer({
+            instanceId: `closed-canvas-${build}`, getReviewId: () => id, service, delivery, webRoot, webAssets,
+            log: (message) => { logs.push(message); },
+        });
+        try {
+            const response = await request(Number(new URL(server.url).port), { pathName: "/app.js" });
+            assert.equal(response.status, 200);
+            assert.ok(response.text === (build === "complete" ? updated : original),
+                "first GET serves the latest complete compatible snapshot");
+            if (build !== "complete") assert.ok(logs.some((message) => message.includes("keeping compatible browser assets")));
+        } finally {
+            await server.close();
+        }
+    });
+}
 
 test("shared provider/browser dependencies require a provider reload", async () => {
     const distribution = path.join(tmp, "shared-dist");

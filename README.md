@@ -339,7 +339,9 @@ sessions serving their compatible snapshot, including on manual page reload.
 Reload extensions in each session to use the new provider. A checkout rebuilt
 in place still hot reloads completed UI-only changes: the generated
 `browser-assets.json` checks every browser file and all Node compiler outputs,
-including shared contract modules. Changes to provider code or shared contracts
+including shared contract modules. Each emitted provider module checks the same
+compiled build identity, so replacement during startup fails closed rather than
+mixing loaded code with a newer asset snapshot. Changes to provider code or shared contracts
 require a provider reload; incomplete builds keep the last compatible assets
 and log the reason. This intentionally favors compatibility over showing a
 partially installed update.

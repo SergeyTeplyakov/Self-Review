@@ -1,3 +1,5 @@
+import { assertProviderBuild as __selfReviewAssertBuild } from "./web/provider-build.mjs";
+__selfReviewAssertBuild("39833b683aaa3e18e5bc287334b8e4480d023cd7381e5e930b23dacc65fd641b");
 // Extension: self-review
 // PR-style inline review of local git changes. Comments are delivered to the agent as
 // conversation messages; the agent answers in-thread with the `reply` action and, depending on the

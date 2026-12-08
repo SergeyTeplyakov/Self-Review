@@ -1,3 +1,5 @@
+import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
+__selfReviewAssertBuild("39833b683aaa3e18e5bc287334b8e4480d023cd7381e5e930b23dacc65fd641b");
 import { readFileSync } from "node:fs";
 import { parseReviewCommand } from "../web/review-commands.mjs";
 export function reviewCommandGuidance(body, messageId, autoSave, repoFile, personalFile) {

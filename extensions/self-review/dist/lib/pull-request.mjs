@@ -1,3 +1,5 @@
+import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
+__selfReviewAssertBuild("39833b683aaa3e18e5bc287334b8e4480d023cd7381e5e930b23dacc65fd641b");
 import { execFile } from "node:child_process";
 const OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const STATES = { OPEN: "open", MERGED: "merged", CLOSED: "closed" };

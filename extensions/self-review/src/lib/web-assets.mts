@@ -2,8 +2,10 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { isRecord } from "../web/contracts.mjs";
+import { assertProviderBuild } from "../web/provider-build.mjs";
 
 interface AssetManifest {
+    providerBuildId: string;
     provider: Record<string, string>;
     web: Record<string, string>;
 }
@@ -11,6 +13,7 @@ interface AssetManifest {
 export interface WebAssets {
     get(file: string): Buffer;
     refresh(): Promise<boolean>;
+    subscribe(listener: () => void): () => void;
 }
 
 function hashes(value: unknown): value is Record<string, string> {
@@ -31,10 +34,12 @@ export async function loadWebAssets(webRoot: string): Promise<WebAssets> {
     const root = path.dirname(webRoot);
     async function manifest(): Promise<AssetManifest> {
         const value: unknown = JSON.parse(await readFile(path.join(root, "browser-assets.json"), "utf8"));
-        if (!isRecord(value) || !hashes(value.provider) || !hashes(value.web)) {
+        if (!isRecord(value) || typeof value.providerBuildId !== "string"
+            || !/^[a-f0-9]{64}$/.test(value.providerBuildId) || !hashes(value.provider) || !hashes(value.web)) {
             throw new Error("Invalid Self-Review browser asset manifest. Rebuild and reload extensions in this session.");
         }
-        return { provider: value.provider, web: value.web };
+        assertProviderBuild(value.providerBuildId);
+        return { providerBuildId: value.providerBuildId, provider: value.provider, web: value.web };
     }
     async function verifiedFiles(files: Record<string, string>, directory: string): Promise<Map<string, Buffer>> {
         return new Map(await Promise.all(Object.entries(files).map(async ([file, hash]) => {
@@ -57,7 +62,12 @@ export async function loadWebAssets(webRoot: string): Promise<WebAssets> {
     let current = initial;
     let files = await capture(initial);
     let refreshing: Promise<boolean> | undefined;
+    const listeners = new Set<() => void>();
     return {
+        subscribe(listener) {
+            listeners.add(listener);
+            return () => { listeners.delete(listener); };
+        },
         get(file) {
             const bytes = files.get(file);
             if (!bytes) throw new Error(`Self-Review browser asset is missing: ${file}`);
@@ -73,6 +83,7 @@ export async function loadWebAssets(webRoot: string): Promise<WebAssets> {
                 const candidate = await capture(next);
                 files = candidate;
                 current = next;
+                for (const listener of listeners) listener();
                 return true;
             })().finally(() => { refreshing = undefined; });
         },

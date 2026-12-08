@@ -1,7 +1,10 @@
+import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
+__selfReviewAssertBuild("39833b683aaa3e18e5bc287334b8e4480d023cd7381e5e930b23dacc65fd641b");
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { isRecord } from "../web/contracts.mjs";
+import { assertProviderBuild } from "../web/provider-build.mjs";
 function hashes(value) {
     return isRecord(value) && Object.keys(value).length > 0
         && Object.entries(value).every(([file, hash]) => !path.isAbsolute(file) && !file.includes("\\") && !file.includes(":")
@@ -17,10 +20,12 @@ export async function loadWebAssets(webRoot) {
     const root = path.dirname(webRoot);
     async function manifest() {
         const value = JSON.parse(await readFile(path.join(root, "browser-assets.json"), "utf8"));
-        if (!isRecord(value) || !hashes(value.provider) || !hashes(value.web)) {
+        if (!isRecord(value) || typeof value.providerBuildId !== "string"
+            || !/^[a-f0-9]{64}$/.test(value.providerBuildId) || !hashes(value.provider) || !hashes(value.web)) {
             throw new Error("Invalid Self-Review browser asset manifest. Rebuild and reload extensions in this session.");
         }
-        return { provider: value.provider, web: value.web };
+        assertProviderBuild(value.providerBuildId);
+        return { providerBuildId: value.providerBuildId, provider: value.provider, web: value.web };
     }
     async function verifiedFiles(files, directory) {
         return new Map(await Promise.all(Object.entries(files).map(async ([file, hash]) => {
@@ -42,7 +47,12 @@ export async function loadWebAssets(webRoot) {
     let current = initial;
     let files = await capture(initial);
     let refreshing;
+    const listeners = new Set();
     return {
+        subscribe(listener) {
+            listeners.add(listener);
+            return () => { listeners.delete(listener); };
+        },
         get(file) {
             const bytes = files.get(file);
             if (!bytes)
@@ -60,6 +70,8 @@ export async function loadWebAssets(webRoot) {
                 const candidate = await capture(next);
                 files = candidate;
                 current = next;
+                for (const listener of listeners)
+                    listener();
                 return true;
             })().finally(() => { refreshing = undefined; });
         },

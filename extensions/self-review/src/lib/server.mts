@@ -37,6 +37,7 @@ const STATIC: Record<string, [file: string, contentType: string]> = {
     "/app.js": ["app.js", "text/javascript; charset=utf-8"],
     "/styles.css": ["styles.css", "text/css; charset=utf-8"],
     "/contracts.mjs": ["contracts.mjs", "text/javascript; charset=utf-8"],
+    "/provider-build.mjs": ["provider-build.mjs", "text/javascript; charset=utf-8"],
     "/settings-api.mjs": ["settings-api.mjs", "text/javascript; charset=utf-8"],
     "/review-commands.mjs": ["review-commands.mjs", "text/javascript; charset=utf-8"],
     "/agent-reviews-view.mjs": ["agent-reviews-view.mjs", "text/javascript; charset=utf-8"],
@@ -211,6 +212,7 @@ export async function startReviewServer({
         const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
         for (const res of clients) res.write(frame);
     };
+    const unsubscribeAssets = assets.subscribe(() => broadcast("assets", {}));
     const onChanged = (e: { reason: string; reviewId: string }): void => {
         if (e.reason === "agent-review-settings") broadcast("changed", e);
         else if (e.reviewId === getReviewId()) {
@@ -227,6 +229,13 @@ export async function startReviewServer({
     heartbeat.unref?.();
 
     // Only completed UI-only builds can replace the provider's pinned assets.
+    const refreshAssets = async (): Promise<void> => {
+        try {
+            await assets.refresh();
+        } catch (error) {
+            log(`self-review: keeping compatible browser assets: ${errorMessage(error)}`, "warning");
+        }
+    };
     // Directory watchers also fire on reads (last-access), so only broadcast when mtime/size really changed.
     const assetSignature = async () => (await Promise.all([...ASSET_FILES, "../browser-assets.json"].map((file) => stat(path.join(webRoot, file)).then(
         (s) => `${file}:${s.mtimeMs}:${s.size}`,
@@ -242,11 +251,7 @@ export async function startReviewServer({
                 const next = await assetSignature();
                 if (next === signature) return;
                 signature = next;
-                try {
-                    if (await assets.refresh()) broadcast("assets", {});
-                } catch (error) {
-                    log(`self-review: keeping compatible browser assets: ${errorMessage(error)}`, "warning");
-                }
+                await refreshAssets();
             }, ASSET_DEBOUNCE_MS);
             assetTimer.unref?.();
         };
@@ -258,6 +263,7 @@ export async function startReviewServer({
     } catch (error) {
         log(`self-review: asset watcher unavailable: ${errorMessage(error)}`, "warning");
     }
+    await refreshAssets();
 
     // Another provider process (a review sub-session's root) can write this review; watch its
     // review.json so the canvas and the automatic-fix policy see those writes.
@@ -649,6 +655,7 @@ export async function startReviewServer({
         notify: broadcast,
         watchReview: setReview,
         async close() {
+            unsubscribeAssets();
             await reviewWatcher.close();
             clearInterval(heartbeat);
             clearTimeout(assetTimer);

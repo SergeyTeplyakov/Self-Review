@@ -55,8 +55,22 @@ function build(staged: string) {
         path.relative(root, file).split(path.sep).join("/"),
         createHash("sha256").update(readFileSync(file)).digest("hex"),
     ]));
+    const providerBuildId = createHash("sha256").update(JSON.stringify(hashes(staged, providerFiles))).digest("hex");
+    const guard = path.join(webOutput, "provider-build.mjs");
+    const marker = "__SELF_REVIEW_PROVIDER_BUILD__";
+    const guardSource = readFileSync(guard, "utf8");
+    if (!guardSource.includes(marker)) throw new Error("Provider build identity marker is missing.");
+    writeFileSync(guard, guardSource.replace(marker, providerBuildId));
+    for (const file of providerFiles) {
+        if (file === guard) continue;
+        const relative = path.relative(path.dirname(file), guard).split(path.sep).join("/");
+        const specifier = relative.startsWith(".") ? relative : `./${relative}`;
+        writeFileSync(file, `import { assertProviderBuild as __selfReviewAssertBuild } from ${JSON.stringify(specifier)};\n`
+            + `__selfReviewAssertBuild(${JSON.stringify(providerBuildId)});\n` + readFileSync(file, "utf8"));
+    }
     // The Node compiler's outputs include shared browser modules imported by the provider.
     writeFileSync(path.join(staged, "browser-assets.json"), `${JSON.stringify({
+        providerBuildId,
         provider: hashes(staged, providerFiles),
         web: hashes(webOutput, distributionFiles(webOutput)),
     }, null, 2)}\n`);
