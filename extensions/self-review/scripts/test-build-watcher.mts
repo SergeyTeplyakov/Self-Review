@@ -24,6 +24,22 @@ function runBuild(fixtureRoot: string) {
     });
 }
 
+const transientRemovalErrors = new Set(["EBUSY", "EMFILE", "ENFILE", "ENOTEMPTY", "EPERM"]);
+
+// rm's own maxRetries applies again at every directory level, so a lasting lock d levels
+// deep costs (maxRetries + 1) ** d attempts. Retry the whole removal to keep the budget fixed.
+async function removeFixture(root: string, retries = 2, retryDelayMs = 100) {
+    for (let attempt = 1; ; attempt++) {
+        try {
+            return await rm(root, { recursive: true, force: true });
+        } catch (error) {
+            const code = error instanceof Error ? (error as NodeJS.ErrnoException).code : undefined;
+            if (attempt > retries || code === undefined || !transientRemovalErrors.has(code)) throw error;
+            await new Promise((resolve) => setTimeout(resolve, attempt * retryDelayMs));
+        }
+    }
+}
+
 function waitFor(predicate: () => boolean, message: string, timeoutMs = 5000): Promise<void> {
     return new Promise<void>((resolve, reject) => {
         const startedAt = Date.now();
@@ -142,7 +158,7 @@ export async function checkBuildWatcher(fixtureRoot: string, afterAppend?: (styl
             await pump?.catch(() => {});
         },
         // A lasting lock can prevent cleanup, but cannot strand edits in tracked output.
-        () => rm(fixtureRoot, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 }),
+        () => removeFixture(fixtureRoot),
     ]);
 }
 
