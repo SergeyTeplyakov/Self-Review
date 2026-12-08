@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,16 +26,32 @@ function distributionFiles(directory: string): string[] {
     });
 }
 
-function build(staged: string) {
-    const webOutput = path.join(staged, "web");
-    for (const [project, output] of [
-        ["tsconfig.node.build.json", staged],
-        ["tsconfig.web.build.json", webOutput],
-    ]) {
-        execFileSync(process.execPath, [
+function compile(project: string, output: string): Promise<void> {
+    return new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [
             compiler, "-p", path.join(extensionRoot, project), "--outDir", output,
         ], { cwd: repositoryRoot, stdio: "inherit" });
-    }
+        child.once("error", reject);
+        child.once("exit", (code, signal) => {
+            if (code === 0) resolve();
+            else reject(new Error(`Compiling ${project} failed (${signal ?? code}).`));
+        });
+    });
+}
+
+async function build(staged: string) {
+    const webOutput = path.join(staged, "web");
+    const webStaged = `${staged}-web`;
+    // Both projects compile at once. The node project also emits the shared web modules
+    // it imports; the web project emits all of them, so its output replaces that directory.
+    const compiled = await Promise.allSettled([
+        compile("tsconfig.node.build.json", staged),
+        compile("tsconfig.web.build.json", webStaged),
+    ]);
+    const failure = compiled.find((result) => result.status === "rejected");
+    if (failure) throw failure.reason;
+    rmSync(webOutput, { recursive: true, force: true });
+    renameSync(webStaged, webOutput);
 
     for (const asset of ["index.html", "styles.css"]) {
         copyFileSync(path.join(extensionRoot, "web", asset), path.join(webOutput, asset));
@@ -64,7 +80,7 @@ const stagingRoot = mkdtempSync(path.join(repositoryRoot, ".build", "self-review
 try {
     const staged = path.join(stagingRoot, "dist");
     const stagedTools = path.join(stagingRoot, "tools");
-    build(staged);
+    await build(staged);
     if (process.argv.includes("--check")) {
         const relativeFiles = (root: string) => distributionFiles(root)
             .map((file) => path.relative(root, file)).sort();
