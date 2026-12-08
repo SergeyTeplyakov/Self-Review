@@ -88,6 +88,7 @@ test("the installation-shaped distribution contains executable modules and all b
         "dist/lib/server.mjs",
         "dist/lib/settings.mjs",
         "dist/version.json",
+        "dist/browser-assets.json",
         "dist/review-commands/explain/SKILL.md",
         "dist/review-commands/learn/SKILL.md",
         "dist/web/app.js",
@@ -128,6 +129,14 @@ test("the installation-shaped distribution contains executable modules and all b
         models: ["model-a"], focus: "both", intent: "",
     });
     assert.throws(() => reviewOptions({ models: ["model-a"], focus: "unsupported" }), /focus must be/);
+
+    const { loadWebAssets }: typeof import("../src/lib/web-assets.mjs") =
+        await import(pathToFileURL(path.join(installedDist, "lib", "web-assets.mjs")).href);
+    for (const file of installedFiles.filter((candidate) => /\.(?:mjs|js|css|html)$/.test(candidate))) {
+        await writeFile(file, (await readFile(file, "utf8")).replace(/\r?\n/g, "\r\n"));
+    }
+    const assets = await loadWebAssets(path.join(installedDist, "web"));
+    assert.match(assets.get("app.js").toString("utf8"), /createSettingsApi/);
 
     const { reviewCommandGuidance }: typeof import("../src/lib/review-command-skills.mjs") =
         await import(pathToFileURL(path.join(installedDist, "lib", "review-command-skills.mjs")).href);

@@ -1,6 +1,7 @@
 import { appendFile, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -11,6 +12,7 @@ const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url))
 const extensionRoot = path.join(repositoryRoot, "extensions", "self-review");
 const webRoot = path.join(extensionRoot, "dist", "web");
 const styleFile = path.join(webRoot, "styles.css");
+const assetManifestFile = path.join(extensionRoot, "dist", "browser-assets.json");
 const buildScript = path.join(repositoryRoot, ".build", "extensions", "self-review", "scripts", "build.mjs");
 
 function runBuild() {
@@ -72,6 +74,7 @@ let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 let pump: Promise<void> | undefined;
 const events: string[] = [];
 let originalStyles: Buffer | undefined;
+let originalAssetManifest: string | undefined;
 let stylesTouched = false;
 
 try {
@@ -126,8 +129,12 @@ try {
 
     const previousAssetEvents = events.filter((event) => event === "assets").length;
     originalStyles = await readFile(styleFile);
+    originalAssetManifest = await readFile(assetManifestFile, "utf8");
     await appendFile(styleFile, "\n");
     stylesTouched = true;
+    const manifest = JSON.parse(originalAssetManifest) as { web: Record<string, string> };
+    manifest.web["styles.css"] = createHash("sha256").update(await readFile(styleFile)).digest("hex");
+    await writeFile(assetManifestFile, JSON.stringify(manifest));
     await waitFor(
         () => events.filter((event) => event === "assets").length > previousAssetEvents,
         "The open canvas did not report an asset change after a build.",
@@ -139,6 +146,7 @@ try {
     await server.close();
     await pump?.catch(() => {});
     if (stylesTouched && originalStyles) await writeFile(styleFile, originalStyles);
+    if (originalAssetManifest) await writeFile(assetManifestFile, originalAssetManifest);
     await runBuild();
     await rm(watcherDataRoot, { recursive: true, force: true });
 }

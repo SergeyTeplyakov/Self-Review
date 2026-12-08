@@ -7,7 +7,7 @@ import { execFile } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { watch } from "node:fs";
 import type { FSWatcher } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import { isRecord } from "../web/contracts.mjs";
 import { SCOPES } from "./review-service.mjs";
@@ -26,6 +26,8 @@ import { ReviewWatcher } from "./review-watcher.mjs";
 import { MAX_IMAGE_BYTES, readCommentImage, saveCommentImage } from "./comment-images.mjs";
 import { resolveRevealTarget, revealInFileManager } from "./reveal-file.mjs";
 import type { ExtensionVersion } from "./extension-version.mjs";
+import { loadWebAssets } from "./web-assets.mjs";
+import type { WebAssets } from "./web-assets.mjs";
 
 const MAX_JSON = 1024 * 1024;
 const PULL_REQUEST_CACHE_MS = 30_000;
@@ -111,6 +113,7 @@ interface StartReviewServerOptions {
     service: ReviewService;
     delivery: Delivery;
     webRoot: string;
+    webAssets?: WebAssets;
     extensionVersion?: ExtensionVersion;
     log?: Log;
     settings?: SettingsService;
@@ -178,6 +181,7 @@ export async function startReviewServer({
     service,
     delivery,
     webRoot,
+    webAssets,
     extensionVersion,
     log = () => {},
     settings,
@@ -194,6 +198,7 @@ export async function startReviewServer({
     watchReview(reviewId: string): Promise<void>;
     close(): Promise<void>;
 }> {
+    const assets = webAssets ?? await loadWebAssets(webRoot);
     const settingsHttp = new SettingsHttp(settings, log);
     const reviewWatcher = new ReviewWatcher(service, log);
     const token = randomBytes(24).toString("base64url");
@@ -221,27 +226,35 @@ export async function startReviewServer({
     }, 20000);
     heartbeat.unref?.();
 
-    // Dev hot reload: when the UI files change on disk, tell open pages to reload themselves.
+    // Only completed UI-only builds can replace the provider's pinned assets.
     // Directory watchers also fire on reads (last-access), so only broadcast when mtime/size really changed.
-    const assetSignature = async () => (await Promise.all(ASSET_FILES.map((file) => stat(path.join(webRoot, file)).then(
+    const assetSignature = async () => (await Promise.all([...ASSET_FILES, "../browser-assets.json"].map((file) => stat(path.join(webRoot, file)).then(
         (s) => `${file}:${s.mtimeMs}:${s.size}`,
         () => `${file}:missing`,
     )))).join("|");
     let signature = await assetSignature();
     let assetTimer: ReturnType<typeof setTimeout> | undefined;
-    let watcher: FSWatcher | undefined;
+    const assetWatchers: FSWatcher[] = [];
     try {
-        watcher = watch(webRoot, { persistent: false }, () => {
+        const changed = () => {
             clearTimeout(assetTimer);
             assetTimer = setTimeout(async () => {
                 const next = await assetSignature();
                 if (next === signature) return;
                 signature = next;
-                broadcast("assets", {});
+                try {
+                    if (await assets.refresh()) broadcast("assets", {});
+                } catch (error) {
+                    log(`self-review: keeping compatible browser assets: ${errorMessage(error)}`, "warning");
+                }
             }, ASSET_DEBOUNCE_MS);
             assetTimer.unref?.();
-        });
-        watcher.on("error", (error: Error) => log(`self-review: asset watcher stopped: ${error.message}`, "warning"));
+        };
+        for (const directory of [webRoot, path.dirname(webRoot)]) {
+            const watcher = watch(directory, { persistent: false }, changed);
+            assetWatchers.push(watcher);
+            watcher.on("error", (error: Error) => log(`self-review: asset watcher stopped: ${error.message}`, "warning"));
+        }
     } catch (error) {
         log(`self-review: asset watcher unavailable: ${errorMessage(error)}`, "warning");
     }
@@ -609,7 +622,7 @@ export async function startReviewServer({
             }
             const asset = STATIC[url.pathname];
             if (req.method !== "GET" || !asset) throw new HttpError(404, "not_found", "Not found.");
-            send(res, 200, await readFile(path.join(webRoot, asset[0])), asset[1]);
+            send(res, 200, assets.get(asset[0]), asset[1]);
         } catch (error: unknown) {
             const code = error instanceof HttpError
                 ? error.code
@@ -640,7 +653,7 @@ export async function startReviewServer({
             clearInterval(heartbeat);
             clearTimeout(assetTimer);
             clearTimeout(storeTimer);
-            watcher?.close();
+            for (const watcher of assetWatchers) watcher.close();
             storeWatcher?.close();
             service.off("changed", onChanged);
             delivery.off("session", onSession);

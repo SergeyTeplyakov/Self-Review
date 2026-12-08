@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,6 +25,7 @@ function distributionFiles(directory: string): string[] {
 
 function build(staged: string) {
     const webOutput = path.join(staged, "web");
+    let providerFiles: string[] = [];
     for (const [project, output] of [
         ["tsconfig.node.build.json", staged],
         ["tsconfig.web.build.json", webOutput],
@@ -31,6 +33,7 @@ function build(staged: string) {
         execFileSync(process.execPath, [
             compiler, "-p", path.join(extensionRoot, project), "--outDir", output,
         ], { cwd: repositoryRoot, stdio: "inherit" });
+        if (output === staged) providerFiles = distributionFiles(staged);
     }
 
     for (const asset of ["index.html", "styles.css"]) {
@@ -47,8 +50,17 @@ function build(staged: string) {
     if (!isRecord(selfReviewPlugin) || typeof selfReviewPlugin.version !== "string" || !selfReviewPlugin.version.trim()) {
         throw new Error("The Self-Review plugin metadata has no valid version.");
     }
+    normalizeDistributionLineEndings(distributionFiles(staged));
+    const hashes = (root: string, files: string[]) => Object.fromEntries(files.sort().map((file) => [
+        path.relative(root, file).split(path.sep).join("/"),
+        createHash("sha256").update(readFileSync(file)).digest("hex"),
+    ]));
+    // The Node compiler's outputs include shared browser modules imported by the provider.
+    writeFileSync(path.join(staged, "browser-assets.json"), `${JSON.stringify({
+        provider: hashes(staged, providerFiles),
+        web: hashes(webOutput, distributionFiles(webOutput)),
+    }, null, 2)}\n`);
     const files = distributionFiles(staged);
-    normalizeDistributionLineEndings(files);
     const buildId = distributionBuildId(staged, files);
     writeFileSync(path.join(staged, "version.json"), `${JSON.stringify({
         version: selfReviewPlugin.version,

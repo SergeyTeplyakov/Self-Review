@@ -333,6 +333,17 @@ installation-shaped copy. A test (including its hooks) that runs longer than two
 minutes fails instead of stalling the run. Commit generated `dist/` changes
 together with source changes; CI checks that the distribution is up to date.
 
+The provider captures a verified browser-asset snapshot at startup, shared by
+every canvas it opens. Installing a different provider build leaves existing
+sessions serving their compatible snapshot, including on manual page reload.
+Reload extensions in each session to use the new provider. A checkout rebuilt
+in place still hot reloads completed UI-only changes: the generated
+`browser-assets.json` checks every browser file and all Node compiler outputs,
+including shared contract modules. Changes to provider code or shared contracts
+require a provider reload; incomplete builds keep the last compatible assets
+and log the reason. This intentionally favors compatibility over showing a
+partially installed update.
+
 For a local provider installation, `npm run deploy:provider -- deploy --backup
 <new-backup-directory> --receipt <new-receipt.json>` checks that the checkout's
 distribution matches a fresh build, verifies a hash-checked backup, and replaces

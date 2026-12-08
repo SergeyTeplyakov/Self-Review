@@ -1,11 +1,12 @@
 import { test, before, after } from "node:test";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile, readFile, realpath, cp, appendFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Delivery, ReviewService, SettingsService, Store, git as gitModule, runGit, startReviewServer } from "./modules.mjs";
+import { Delivery, ReviewService, SettingsService, Store, git as gitModule, runGit, startReviewServer, loadWebAssets } from "./modules.mjs";
 import type { FileContent, ReviewMessage, ReviewService as ReviewServiceType, ReviewThread } from "../src/lib/review-service.mjs";
 import type { SendOptions } from "../src/lib/delivery.mjs";
 import type { Store as StoreType } from "../src/lib/store.mjs";
@@ -561,10 +562,52 @@ test("HTTP server enforces token/host/origin and delivers posted comments", asyn
     }
 });
 
-test("editing a web asset broadcasts 'assets' to open pages; serving the files does not", async () => {
-    const webCopy = path.join(tmp, "web-copy");
-    await cp(WEB_ROOT, webCopy, { recursive: true });
-    const server = await startReviewServer({ instanceId: "inst-assets", getReviewId: () => reviewId, service, delivery, webRoot: webCopy });
+test("replacing an installed client never changes the assets of a running provider, even on manual reload", async () => {
+    const distribution = path.join(tmp, "replacement-dist");
+    await cp(path.dirname(WEB_ROOT), distribution, { recursive: true });
+    const webRoot = path.join(distribution, "web");
+    const original = await readFile(path.join(webRoot, "app.js"), "utf8");
+    const id = await service.ensureReview({ repoPath: repo, base: "main" });
+    const webAssets = await loadWebAssets(webRoot);
+    const options = { instanceId: "replacement", getReviewId: () => id, service, delivery, webRoot, webAssets };
+    const server = await startReviewServer(options);
+    let laterServer: Awaited<ReturnType<typeof startReviewServer>> | undefined;
+    try {
+        await appendFile(path.join(distribution, "lib", "server.mjs"), "\n// incompatible provider\n");
+        await writeFile(path.join(webRoot, "app.js"), "// incompatible newer client\n");
+        const response = await request(Number(new URL(server.url).port), { pathName: "/app.js" });
+        assert.equal(response.status, 200);
+        assert.ok(response.text === original, "manual reload must serve the original compatible client");
+        await updateAssetManifest(distribution, ["lib/server.mjs"], ["app.js"]);
+        await assert.rejects(webAssets.refresh(), /Reload extensions in this session/);
+        assert.ok((await request(Number(new URL(server.url).port), { pathName: "/app.js" })).text === original);
+        laterServer = await startReviewServer({ ...options, instanceId: "later-canvas" });
+        assert.ok((await request(Number(new URL(laterServer.url).port), { pathName: "/app.js" })).text === original,
+            "a canvas opened after installation also uses the provider-startup snapshot");
+    } finally {
+        await laterServer?.close();
+        await server.close();
+    }
+});
+
+async function updateAssetManifest(distribution: string, providerFiles: string[], webFiles: string[]): Promise<void> {
+    const file = path.join(distribution, "browser-assets.json");
+    const manifest = JSON.parse(await readFile(file, "utf8")) as { provider: Record<string, string>; web: Record<string, string> };
+    for (const [section, root, files] of [
+        [manifest.provider, distribution, providerFiles],
+        [manifest.web, path.join(distribution, "web"), webFiles],
+    ] as const) {
+        for (const name of files) section[name] = createHash("sha256").update(await readFile(path.join(root, name))).digest("hex");
+    }
+    await writeFile(file, JSON.stringify(manifest));
+}
+
+test("a completed UI-only rebuild hot reloads; partial writes and asset reads do not", async () => {
+    const distribution = path.join(tmp, "dev-dist");
+    await cp(path.dirname(WEB_ROOT), distribution, { recursive: true });
+    const webCopy = path.join(distribution, "web");
+    const id = await service.ensureReview({ repoPath: repo, base: "main" });
+    const server = await startReviewServer({ instanceId: "inst-assets", getReviewId: () => id, service, delivery, webRoot: webCopy });
     let req;
     try {
         const url = new URL(server.url);
@@ -579,11 +622,26 @@ test("editing a web asset broadcasts 'assets' to open pages; serving the files d
         assert.doesNotMatch(seen, /event: assets/, "reads of the assets are not changes");
 
         await appendFile(path.join(webCopy, "app.js"), "\n// edited\n");
+        await new Promise((r) => setTimeout(r, 700));
+        assert.doesNotMatch(seen, /event: assets/, "partial builds do not reload the page");
+        assert.doesNotMatch((await request(port, { pathName: "/app.js" })).text, /\/\/ edited/);
+        await updateAssetManifest(distribution, [], ["app.js"]);
         await waitFor(() => /event: assets/.test(seen), "assets event after an edit");
+        assert.match((await request(port, { pathName: "/app.js" })).text, /\/\/ edited/);
     } finally {
         req?.destroy();
         await server.close();
     }
+});
+
+test("shared provider/browser dependencies require a provider reload", async () => {
+    const distribution = path.join(tmp, "shared-dist");
+    await cp(path.dirname(WEB_ROOT), distribution, { recursive: true });
+    const assets = await loadWebAssets(path.join(distribution, "web"));
+    await appendFile(path.join(distribution, "web", "contracts.mjs"), "\n// changed contract\n");
+    await updateAssetManifest(distribution, ["web/contracts.mjs"], ["contracts.mjs"]);
+    await assert.rejects(assets.refresh(), /Reload extensions in this session/);
+    assert.doesNotMatch(assets.get("contracts.mjs").toString("utf8"), /changed contract/);
 });
 
 test("review data never leaves the data root and the repo is untouched", async () => {
