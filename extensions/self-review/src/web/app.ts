@@ -6,7 +6,7 @@ import { REVIEW_COMMANDS, reviewCommandSuggestions } from "./review-commands.mjs
 import { agentReviewsView, FINDING_SEVERITIES, findingApproval, isActiveAgentRun } from "./agent-reviews-view.mjs";
 import { agentRunView, CRITICALITY_LABELS, FIX_POLICY_LABELS, isAgentRunFilter } from "./agent-run-view.mjs";
 import { agentRunModelsHtml, setAgentRunModel } from "./agent-run-models.mjs";
-import { fileStatLabel, type FileStats } from "./file-stats-view.mjs";
+import { fileStatView, type FileStats } from "./file-stats-view.mjs";
 import {
     categoryLabel, discussionCountView, lessonStatus, lessonStatusTitle, lineLabel, locationLabel as locLabel,
     sidebarCounts, sumDiscussionCounts, threadView,
@@ -2848,8 +2848,9 @@ function lineStatHtml(adds: number, dels: number): string {
 }
 
 function fileStatHtml(file: DiffFile): string {
-    const label = fileStatLabel(file);
-    return `<span class="stat">${label === null ? lineStatHtml(file.additions, file.deletions) : esc(label)}</span>`;
+    const { label, hasLines } = fileStatView(file);
+    const parts = [esc(label), hasLines ? lineStatHtml(file.additions, file.deletions) : ""];
+    return `<span class="stat">${parts.filter(Boolean).join(" ")}</span>`;
 }
 
 function treeHtml(node: FileTreeNode, depth: number, out: string[], counts: ReadonlyMap<string, DiscussionCounts>): void {

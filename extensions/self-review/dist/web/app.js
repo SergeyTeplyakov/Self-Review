@@ -6,7 +6,7 @@ import { REVIEW_COMMANDS, reviewCommandSuggestions } from "./review-commands.mjs
 import { agentReviewsView, FINDING_SEVERITIES, findingApproval, isActiveAgentRun } from "./agent-reviews-view.mjs";
 import { agentRunView, CRITICALITY_LABELS, FIX_POLICY_LABELS, isAgentRunFilter } from "./agent-run-view.mjs";
 import { agentRunModelsHtml, setAgentRunModel } from "./agent-run-models.mjs";
-import { fileStatLabel } from "./file-stats-view.mjs";
+import { fileStatView } from "./file-stats-view.mjs";
 import { categoryLabel, discussionCountView, lessonStatus, lessonStatusTitle, lineLabel, locationLabel as locLabel, sidebarCounts, sumDiscussionCounts, threadView, } from "./thread-view.mjs";
 import { closingCodeRun, closingInlineDelimiter, MD_RENDER_DESTINATION, MD_RENDER_TOKENS } from "./markdown-inline.mjs";
 function isRecord(value) {
@@ -2710,8 +2710,9 @@ function lineStatHtml(adds, dels) {
     return adds || dels ? `<span class="add">+${adds}</span> <span class="del">−${dels}</span>` : "0 text lines changed";
 }
 function fileStatHtml(file) {
-    const label = fileStatLabel(file);
-    return `<span class="stat">${label === null ? lineStatHtml(file.additions, file.deletions) : esc(label)}</span>`;
+    const { label, hasLines } = fileStatView(file);
+    const parts = [esc(label), hasLines ? lineStatHtml(file.additions, file.deletions) : ""];
+    return `<span class="stat">${parts.filter(Boolean).join(" ")}</span>`;
 }
 function treeHtml(node, depth, out, counts) {
     const review = state.review;

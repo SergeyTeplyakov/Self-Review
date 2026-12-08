@@ -1,9 +1,8 @@
-export function fileStatLabel(file) {
-    if (file.additions || file.deletions)
-        return null;
+export function fileStatView(file) {
+    const hasLines = file.additions !== 0 || file.deletions !== 0;
     if (file.binary)
-        return file.note ?? "binary";
-    if (file.status === "added" || file.status === "deleted")
-        return "empty file";
-    return "no text changes";
+        return { label: file.note ?? "binary", hasLines };
+    if (hasLines)
+        return { label: "", hasLines };
+    return { label: file.status === "added" || file.status === "deleted" ? "empty file" : "no text changes", hasLines };
 }

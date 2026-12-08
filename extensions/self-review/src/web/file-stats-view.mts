@@ -6,9 +6,9 @@ export type FileStats = {
     note?: string | null;
 };
 
-export function fileStatLabel(file: FileStats): string | null {
-    if (file.additions || file.deletions) return null;
-    if (file.binary) return file.note ?? "binary";
-    if (file.status === "added" || file.status === "deleted") return "empty file";
-    return "no text changes";
+export function fileStatView(file: FileStats) {
+    const hasLines = file.additions !== 0 || file.deletions !== 0;
+    if (file.binary) return { label: file.note ?? "binary", hasLines };
+    if (hasLines) return { label: "", hasLines };
+    return { label: file.status === "added" || file.status === "deleted" ? "empty file" : "no text changes", hasLines };
 }

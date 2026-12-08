@@ -4444,6 +4444,22 @@ test("binary and empty file stats identify the change in the tree, file, folder 
     assert.match(folderHead, /class="add">\+2<\/span> <span class="del">−1<\/span>/);
 });
 
+test("the tree keeps the binary label beside symlink line counts and preserves the oversized-file note", async () => {
+    const app = await loadApp();
+    app.state.review = reviewFixture();
+    const files = parseUnifiedDiff([
+        "diff --git a/chart b/chart", "deleted file mode 120000", "--- a/chart", "+++ /dev/null", "@@ -1 +0,0 @@", "-target.png",
+        "diff --git a/chart b/chart", "new file mode 100644", "Binary files /dev/null and b/chart differ",
+    ].join("\n"));
+    app.state.snapshot = { revisionId: "r1", files: [...files, {
+        path: "large.txt", status: "added", untracked: true, additions: 0, deletions: 0,
+        binary: true, hunks: [], note: "File too large to display",
+    }] };
+    const tree = app.run<string>('(() => { const out = []; treeHtml(buildTree(state.snapshot.files), 0, out, new Map()); return out.join(""); })()');
+    assert.match(tree, /binary <span class="add">\+0<\/span> <span class="del">−1<\/span>/);
+    assert.match(tree, /<span class="stat">File too large to display<\/span>/);
+});
+
 const OLD_IMAGE = "1".repeat(40);
 const NEW_IMAGE = "2".repeat(40);
 const IMAGE_PATH = "art/logo.png";
