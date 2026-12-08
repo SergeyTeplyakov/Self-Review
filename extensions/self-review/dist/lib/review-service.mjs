@@ -707,6 +707,8 @@ export class ReviewService extends EventEmitter {
                 return { write: false, value: null };
             if (!review)
                 throw notFound(`Review ${reviewId} not found.`);
+            const stored = JSON.stringify(review);
+            const previousCapturedAt = review.git?.capturedAt;
             const git = {
                 branch: snapshot.branch,
                 headCommit: snapshot.headCommit,
@@ -741,11 +743,18 @@ export class ReviewService extends EventEmitter {
             const moved = await this.relocateThreads(review, revisionId, snapshot.baseCommit, snapshot);
             if (isCurrent && !isCurrent())
                 return { write: false, value: null };
+            const value = { revisionId: revisionId, created, moved };
+            // Watchers refresh on events that change nothing, such as Windows access-time updates when
+            // another process only reads the checkout. Keep review.json byte-identical in that case.
+            if (!created && previousCapturedAt !== undefined &&
+                JSON.stringify({ ...review, git: { ...git, capturedAt: previousCapturedAt } }) === stored) {
+                return { write: false, value };
+            }
             if (created)
                 await this.store.writeSnapshot(reviewId, revisionId, { revisionId, ...snapshot });
             return {
                 review,
-                value: { revisionId: revisionId, created, moved },
+                value,
                 publication: isCurrent ? {
                     isCurrent,
                     discardedValue: null,
