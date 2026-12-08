@@ -168,6 +168,15 @@ test("full-file content matches the revision and reports stale working trees", a
     await writeFile(path.join(repo, "a.cs"), original.replace("line 10 CHANGED", "line 10 EDITED"));
     try {
         assert.deepEqual(await service.getFileContent(reviewId, "r2", "a.cs"), { revisionId: "r2", path: "a.cs", available: false, reason: "stale", stale: true });
+        const shown = availableContent(await service.getRevisionContent(reviewId, "r2", "a.cs"));
+        assert.equal(shown.lines.length, 23, "the canvas keeps the revision's whole file");
+        assert.equal(shown.lines[12], "line 10 CHANGED");
+        await writeFile(path.join(repo, "a.cs"), original + "later\n".repeat(20001));
+        assert.deepEqual(await service.getFileContent(reviewId, "r2", "a.cs"), {
+            revisionId: "r2", path: "a.cs", available: false, reason: "too-large",
+        });
+        assert.deepEqual(availableContent(await service.getRevisionContent(reviewId, "r2", "a.cs")).lines, shown.lines,
+            "a larger live checkout does not hide a small captured revision");
     } finally {
         await writeFile(path.join(repo, "a.cs"), original);
     }
