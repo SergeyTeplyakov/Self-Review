@@ -2958,6 +2958,8 @@ function renderMain(): void {
         (d) => [d.dataset.historyKey, { open: d.open, defaultOpen: d.dataset.defaultOpen === "true" }] as const));
     const focused = document.activeElement?.closest<HTMLDetailsElement>("details[data-history-key]");
     const focusedKey = focused && main.contains(focused) ? focused.dataset.historyKey : undefined;
+    const focusedVote = focusedKey?.startsWith("ar-votes:")
+        ? document.activeElement?.closest<HTMLElement>('[data-action="agent-run-show"]')?.dataset.value : undefined;
     // An agent finding row keeps keyboard focus too; its key is the finding's stable value.
     const focusedRow = document.activeElement?.closest<HTMLElement>(".ar-issue[data-value]");
     const focusedRowValue = focusedRow && main.contains(focusedRow) ? focusedRow.dataset.value : undefined;
@@ -2966,7 +2968,11 @@ function renderMain(): void {
     for (const details of Array.from(main.querySelectorAll<HTMLDetailsElement>("details[data-history-key]"))) {
         const fold = folds.get(details.dataset.historyKey);
         if (fold) details.open = fold.open || (details.dataset.defaultOpen === "true" && !fold.defaultOpen);
-        if (focusedKey && details.dataset.historyKey === focusedKey) details.querySelector("summary")?.focus();
+        if (focusedKey && details.dataset.historyKey === focusedKey) {
+            const button = focusedVote === undefined ? null
+                : details.querySelector<HTMLElement>(`[data-action="agent-run-show"][data-value="${CSS.escape(focusedVote)}"]`);
+            (button ?? details.querySelector("summary"))?.focus({ preventScroll: true });
+        }
     }
     if (focusedRowValue !== undefined) {
         main.querySelector<HTMLElement>(`.ar-issue[data-value="${CSS.escape(focusedRowValue)}"]`)?.focus({ preventScroll: true });

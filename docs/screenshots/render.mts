@@ -1242,7 +1242,11 @@ async function checkAgentReviewsScenario(context: BrowserContext, url: string, t
     const contribution = runs.locator('tr[data-model="mai-code-2"] .ar-contribution');
     assert.match(await contribution.innerText(), /6 proposed · 5 published/);
     await contribution.getByText("1 vote-only").click();
-    await contribution.locator('[data-action="agent-run-show"]').click();
+    const voteButton = contribution.locator('[data-action="agent-run-show"]');
+    await voteButton.focus();
+    await runs.clock.fastForward(30_000);
+    assert.ok(await voteButton.evaluate((el) => el === document.activeElement), "a background render keeps the vote-only finding focused");
+    await runs.keyboard.press("Enter");
     assert.equal(await runs.locator(".ar-detail").getAttribute("data-thread-id"), "demo-finding-past-date");
     await runs.locator('.ar-issue[data-value="demo-finding-past-date"]').click();
     await contribution.getByText("1 vote-only").click();

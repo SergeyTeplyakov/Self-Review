@@ -314,10 +314,11 @@ function runDetail(review: Review, all: AgentReviewsView, selectedRun: AgentRevi
         // A sub-session reviewer is timed once it reports; until then its working time is still growing.
         const untimed = run.transport === "sessions" && active && !result?.finishedAt;
         const session = sessionFigures(run, untimed ? undefined : run.sessions?.reviewers[model]);
-        const reportMs = elapsed(run.createdAt, result?.finishedAt);
+        const reportMs = result?.state === "completed" ? elapsed(run.createdAt, result.finishedAt) : null;
         const billing = run.reviewerUsage?.[model];
         const proposals = result?.candidates?.length ?? run.consensus?.filter((g) =>
-            g.kind === "finding" && g.sources.some((s) => s.model === model)).length ?? null;
+            g.kind === "finding" && g.sources.some((s) => s.model === model)).length
+            ?? (run.protocol !== "consensus-v1" && result?.state === "completed" ? result.threadIds.length : null);
         const others = findings.filter((f) => !f.contributors.includes(model));
         // A legacy consensus thread can name its lead author without listing its coauthors.
         const authorsKnown = Boolean(result?.threadIds) || others.every((f) => f.thread.agentReview?.contributions?.length
@@ -325,8 +326,7 @@ function runDetail(review: Review, all: AgentReviewsView, selectedRun: AgentRevi
         const publishedKnown = authorsKnown && (decided || (complete && result?.state === "completed"))
             && !result?.threadIds.some((id) => !contributed.some((f) => f.id === id));
         const voteOnly = others.filter((f) => f.thread.agentReview?.votes?.some((v) => v.model === model && v.decision === "agree"));
-        const votesKnown = publishedKnown && (run.consensus !== undefined || findings.some((f) => f.thread.agentReview?.votes?.length))
-            && others.every((f) => f.thread.agentReview?.votes?.some((v) => v.model === model));
+        const votesKnown = publishedKnown && others.every((f) => f.thread.agentReview?.votes?.some((v) => v.model === model));
         const opportunities = unified ? contributed.filter((f) => f.estimate !== null).length
             : selectedRun.simplifications.filter((s) => s.threadId && s.reporters.includes(model)).length;
         const useful = contributed.filter((f) => f.rating === "useful").length;

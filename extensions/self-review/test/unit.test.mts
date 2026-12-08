@@ -857,6 +857,20 @@ test("completed run separates shared proposals from vote-only findings and missi
     const voter = old.models[2]!;
     assert.deepEqual([voter.proposals, voter.published, voter.voteOnly, voter.reportMs, voter.credits, old.selectedRun.durationMs],
         [null, null, null, null, null, null]);
+    const direct: AgentReviewRun = { ...legacy, protocol: undefined, results: run.results.map((r) => ({ ...r, candidates: undefined })) };
+    const proposed = (r: AgentReviewRun) => required(runDetail(reviewFixture({ agentReviews: [r], threads }), state)).models.map((m) => m.proposals);
+    assert.deepEqual(proposed(direct), [2, 2, 0], "legacy reports published each proposal directly");
+    assert.deepEqual(proposed({ ...direct, results: [{ ...direct.results[0]!, state: "failed" }] }), [null, null, null]);
+    assert.deepEqual(proposed({ ...direct, protocol: "consensus-v1" }), [null, null, null], "published IDs do not count rejected candidates");
+    const solo = { ...direct, results: [{ ...direct.results[0]!, threadIds: [threads[0]!.threadId] }, direct.results[2]!] };
+    const ballotless = required(runDetail(reviewFixture({ agentReviews: [solo], threads: [threads[0]!] }), state));
+    assert.deepEqual(ballotless.models[0]?.voteOnly, [], "the only author cannot have vote-only findings");
+    assert.equal(ballotless.models[2]?.voteOnly, null, "another author's finding requires this reviewer's ballot");
+    const failed: AgentReviewRun = { ...run, state: "failed", transport: "sessions",
+        sessions: { reviewers: { a: "session-a" } }, sessionUsage: { "session-a": { role: "reviewer", status: "unavailable", requestMs: [1200] } },
+        consensus: undefined, results: [{ ...run.results[0]!, state: "failed", finishedAt: "2026-01-01T00:00:20Z" }] };
+    const failure = required(runDetail(reviewFixture({ agentReviews: [failed] }), state));
+    assert.deepEqual([failure.models[0]?.reportMs, failure.models[0]?.ms, failure.selectedRun.durationMs], [null, 1200, 30_000]);
 });
 
 test("discussion totals retain closed and stale threads without treating replies or reports as new discussions", () => {
