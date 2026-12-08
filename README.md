@@ -109,7 +109,7 @@ After review and consensus, **Agent reviews** follows the remaining fix work: **
   <img alt="Agent reviews with fixes in progress: findings by merge priority, simplification estimate, AI credits and duration above a per-model table, then findings with one expanded to its problem, reviewed code and reported fix." src="docs/images/agent-reviews-light.png">
 </picture>
 
-Changed images get a visual diff. Compare **Before** and **After** side by side, swipe a divider across them, or fade one over the other; each side lists its dimensions and size.
+Changed images get a visual diff. Compare **Before** and **After** side by side, swipe a divider across them, or fade one over the other; each side lists its dimensions and size. In the file tree, file headers and review history, `A`, `M` and `D` still identify the change. Binary files show `binary` rather than a zero line count, and added or deleted empty text files show `empty file`. Folder and revision totals count text lines only.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/image-diff-dark.png">
