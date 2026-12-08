@@ -5,19 +5,16 @@
  */
 export async function runWithCleanup(check: () => Promise<void>, cleanup: (() => Promise<unknown>)[]) {
     const failures: unknown[] = [];
-    try {
-        await check();
-    } catch (error) {
-        failures.push(error);
-    }
-    const checkFailed = failures.length > 0;
-    for (const step of cleanup) {
+    const attempt = async (operation: () => Promise<unknown>) => {
         try {
-            await step();
+            await operation();
         } catch (error) {
             failures.push(error);
         }
-    }
+    };
+    await attempt(check);
+    const checkFailed = failures.length > 0;
+    for (const step of cleanup) await attempt(step);
     if (failures.length === 1) throw failures[0];
     if (failures.length > 1) {
         throw new AggregateError(failures, checkFailed ? "The check failed, and so did its cleanup." : "Cleanup failed.");
