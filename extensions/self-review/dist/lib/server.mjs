@@ -384,7 +384,7 @@ export async function startReviewServer({ instanceId, getReviewId, service, deli
         // The page names the review it is showing; after a scope switch an older page must not write into the new review.
         const pageReview = req.headers["x-mr-review"];
         if (pageReview !== undefined && pageReview !== reviewId) {
-            throw new HttpError(409, "conflict", "This canvas now shows a different review. Your comment was not saved; reload and try again.");
+            throw new HttpError(409, "conflict", "This canvas now shows a different review. Reload and try again.");
         }
         if (parts[0] === "comment-images" && parts.length === 1) {
             if (pageReview !== reviewId)

@@ -416,7 +416,9 @@ test("comment links use the browser launcher only for authenticated web URLs in 
         assert.equal((await request(port, { pathName: `${pathName}?t=${token}` })).status, 404);
         assert.equal((await post(body, { "X-MR-Token": "invalid" })).status, 403);
         assert.equal((await post(body, { Origin: "https://example.test" })).status, 403);
-        assert.equal((await post(body, { "X-MR-Review": "old-review" })).status, 409);
+        const stale = await post(body, { "X-MR-Review": "old-review" });
+        assert.equal(stale.status, 409);
+        assert.match(stale.text, /This canvas now shows a different review\. Reload and try again\./);
         for (const url of ["https://", "//example.test/path", "file:///temp/notes"]) {
             assert.equal((await post({ url })).status, 400);
         }
