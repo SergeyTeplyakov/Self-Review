@@ -1160,7 +1160,8 @@ async function capture(
         await runs.close();
     }
 
-    // The per-repository settings: switch delivery to Batch before saving.
+    // The per-repository settings: switch delivery to Batch before saving. The shot shows the first-run
+    // concurrency default; serial is selected again before saving so the later shots keep the fixture's serial setting.
     await page.setViewportSize({ width: WIDTH, height: 1200 });
     await openSettingsMenu();
     await page.locator('#top [data-action="configure"]').click();
@@ -1170,7 +1171,10 @@ async function capture(
     await page.setViewportSize({ width: WIDTH, height: Math.ceil(modal.height + 64) });
     await page.waitForTimeout(250);
     await page.locator('#dialog input[name="delivery"][value="batch"]').check();
+    const concurrency = page.locator('#dialog select[name="commentConcurrency"]');
+    await concurrency.selectOption("4");
     await shot("configure");
+    await concurrency.selectOption("1");
     await page.locator('#dialog [data-action="dialog-save"]').click();
     await page.locator("#dialog .modal").waitFor({ state: "detached" });
     await page.locator("#toast").waitFor({ state: "hidden" });
@@ -1480,7 +1484,7 @@ try {
             sessionStopped: async () => false,
         } });
         // Every theme starts like a first run: the repository has no learning setting yet. The demo Delivery
-        // has no parallel wiring, so the fixture saves serial processing rather than showing the parallel default.
+        // has no parallel wiring, so the fixture saves serial processing; only the Configure shot shows the parallel default.
         const resetLearning = async () => {
             await rm(seeded.store.settingsFile(), { force: true });
             await settings.update(seeded.repo, { commentConcurrency: 1 });

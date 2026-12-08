@@ -56,7 +56,7 @@ export const { SettingsService, DEFAULT_DELIVERY, DELIVERY_MODES, resolveDeliver
 export const { settingsActions } = settingsActionsModule;
 export const { SettingsHttp } = settingsHttp;
 export const { Store, migrateLegacyDataRoot, defaultDataRoot } = store;
-export const { agentReviewDefaults, commentConcurrencyLimit, DEFAULT_COMMENT_CONCURRENCY, isCriticality, isLineEstimate, isTriageMode, TRIAGE_MODES, repoSettings, reviewOptions, settingsDocument, settingsPatch } = contracts;
+export const { agentReviewDefaults, commentConcurrencyLimit, isCriticality, isLineEstimate, isTriageMode, TRIAGE_MODES, repoSettings, reviewOptions, settingsDocument, settingsPatch } = contracts;
 export const { createSettingsApi } = settingsApi;
 export const { REVIEW_COMMANDS, reviewCommandSuggestions, parseReviewCommand } = reviewCommands;
 export const { agentReviewsView, FINDING_SEVERITIES, findingApproval, isActiveAgentRun } = agentReviewsViewModule;
