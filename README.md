@@ -330,8 +330,12 @@ copies static browser assets and bundled skill snapshots into
 `extensions/self-review/dist/`.
 `npm test` performs that build first, then exercises the emitted modules and an
 installation-shaped copy. A test (including its hooks) that runs longer than two
-minutes fails instead of stalling the run. Commit generated `dist/` changes
-together with source changes; CI checks that the distribution is up to date.
+minutes fails instead of stalling the run. It ends with a build-watcher check
+that temporarily appends to `dist/web/styles.css` to confirm an open canvas
+still hot-reloads assets after a rebuild. Pass or fail, the check then restores
+that file, waiting out brief locks from sync clients or scanners, and rebuilds.
+Commit generated `dist/` changes together with source changes; CI checks that
+the distribution is up to date.
 
 For a local provider installation, `npm run deploy:provider -- deploy --backup
 <new-backup-directory> --receipt <new-receipt.json>` checks that the checkout's

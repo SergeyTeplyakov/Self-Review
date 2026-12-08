@@ -1,4 +1,4 @@
-import { appendFile, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, readFile, readdir, rm, stat } from "node:fs/promises";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import path from "node:path";
@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
     AgentReview, Delivery, ReviewService, ReviewSkills, SettingsService, Store, startReviewServer,
 } from "../test/modules.mjs";
+import { restoreFile, runWithCleanup } from "./check-cleanup.mjs";
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../");
 const extensionRoot = path.join(repositoryRoot, "extensions", "self-review");
@@ -72,9 +73,8 @@ let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 let pump: Promise<void> | undefined;
 const events: string[] = [];
 let originalStyles: Buffer | undefined;
-let stylesTouched = false;
 
-try {
+await runWithCleanup(async () => {
     const eventsUrl = new URL(server.url);
     eventsUrl.pathname = "/api/events";
     const response = await fetch(eventsUrl, { signal: controller.signal });
@@ -127,18 +127,21 @@ try {
     const previousAssetEvents = events.filter((event) => event === "assets").length;
     originalStyles = await readFile(styleFile);
     await appendFile(styleFile, "\n");
-    stylesTouched = true;
     await waitFor(
         () => events.filter((event) => event === "assets").length > previousAssetEvents,
         "The open canvas did not report an asset change after a build.",
     );
     console.log("Verified asset hot reload remains active after rebuilding the watched distribution.");
-} finally {
-    controller.abort();
-    await reader?.cancel().catch(() => {});
-    await server.close();
-    await pump?.catch(() => {});
-    if (stylesTouched && originalStyles) await writeFile(styleFile, originalStyles);
-    await runBuild();
-    await rm(watcherDataRoot, { recursive: true, force: true });
-}
+}, [
+    async () => {
+        controller.abort();
+        await reader?.cancel().catch(() => {});
+        await server.close();
+        await pump?.catch(() => {});
+    },
+    // Restore the fixture and rebuild even if an earlier step failed, so the
+    // checkout never keeps the edit and the original failure is still reported.
+    async () => { if (originalStyles) await restoreFile(styleFile, originalStyles); },
+    runBuild,
+    () => rm(watcherDataRoot, { recursive: true, force: true }),
+]);
