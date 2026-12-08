@@ -1092,6 +1092,36 @@ test("SettingsService defaults learned-rule auto-save off and stores the boolean
     assert.equal(Object.keys(saved.repos).length, 2);
 });
 
+test("SettingsService reads a remote-less identity once until its Git metadata changes", async () => {
+    const { store } = fresh();
+    const checkout = path.join(tmp, "identity-reuse");
+    const elsewhere = path.join(tmp, "identity-reuse-main");
+    await runGit(tmp, ["init", "-q", "-b", "main", checkout]);
+    await mkdir(elsewhere);
+    const calls: string[] = [];
+    const settings = new SettingsService({
+        store,
+        git: { runGit: (cwd: string, args: string[], options?: { allowFail?: boolean }) => (calls.push(args.join(" ")), runGit(cwd, args, options)) },
+    });
+    const gitCalls = async (action: () => Promise<unknown>) => {
+        calls.length = 0;
+        await action();
+        return [...calls];
+    };
+    const remote = "config --get remote.origin.url";
+
+    assert.equal((await gitCalls(() => settings.get(checkout))).length, 4, "the first read resolves the local identity");
+    assert.deepEqual(await gitCalls(() => settings.get(checkout)), [remote], "later reads only check the remote");
+    assert.deepEqual(await gitCalls(() => settings.update(checkout, { delivery: "batch" })), [remote], "an update returns settings for the identity it wrote");
+
+    await git(checkout, "config", "core.worktree", elsewhere);
+    assert.equal((await settings.get(checkout)).repoName, "identity-reuse-main", "a config change is read again");
+    assert.deepEqual(await gitCalls(() => settings.get(checkout)), [remote]);
+
+    await git(checkout, "remote", "add", "origin", "https://github.com/owner/renamed.git");
+    assert.equal((await settings.get(checkout)).repoName, "renamed", "a new origin applies at once");
+});
+
 test("SettingsService shares a choice between clones of the same remote", async () => {
     const { store } = fresh();
     const settings = new SettingsService({ store });
