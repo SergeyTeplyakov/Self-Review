@@ -1142,6 +1142,17 @@ test("SettingsService rejects invalid updates without writing anything", async (
     await assert.rejects(() => access(store.settingsFile()), { code: "ENOENT" });
 });
 
+test("SettingsService keeps every explicit comment concurrency, including serial", async () => {
+    const { store } = fresh();
+    const settings = new SettingsService({ store });
+    for (const limit of [2, 4, 1]) {
+        await settings.update(repo, { commentConcurrency: limit });
+        assert.equal((await new SettingsService({ store: new Store(store.root) }).get(repo)).commentConcurrency, limit);
+    }
+    await settings.update(repo, { delivery: "batch" });
+    assert.equal((await settings.get(repo)).commentConcurrency, 1, "other updates keep the serial choice");
+});
+
 test("an unreadable or hand-edited settings file never blocks reading the effective settings", async () => {
     const { store } = fresh();
     await mkdir(store.root, { recursive: true });

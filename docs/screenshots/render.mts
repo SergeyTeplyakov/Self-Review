@@ -1479,8 +1479,12 @@ try {
             sessionActivity: async () => undefined,
             sessionStopped: async () => false,
         } });
-        // Every theme starts like a first run: the repository has no learning setting yet.
-        const resetLearning = () => rm(seeded.store.settingsFile(), { force: true });
+        // Every theme starts like a first run: the repository has no learning setting yet. The demo Delivery
+        // has no parallel wiring, so the fixture saves serial processing rather than showing the parallel default.
+        const resetLearning = async () => {
+            await rm(seeded.store.settingsFile(), { force: true });
+            await settings.update(seeded.repo, { commentConcurrency: 1 });
+        };
         server = await startReviewServer({
             instanceId: "screenshots",
             getReviewId: () => reviewId,
@@ -1505,7 +1509,7 @@ try {
             console.log("Refresh layout stable during progress, error, and retry.");
         } else if (scenario === "agent-reviews") {
             // The full renderer reaches Agent reviews after choosing manual saving; start the scenario in that state.
-            await settings.update(seeded.repo, { autoSaveLearnedRules: false });
+            await settings.update(seeded.repo, { autoSaveLearnedRules: false, commentConcurrency: 1 });
             for (const theme of THEMES) {
                 console.log(`${theme}:`);
                 const context = await newScreenshotContext(browser, theme);

@@ -18,7 +18,7 @@ import { FindingOutcome } from "./lib/finding-outcome.mjs";
 import { startReviewServer } from "./lib/server.mjs";
 import { settingsActions } from "./lib/settings-actions.mjs";
 import { completionHooks } from "./lib/completion-guidance.mjs";
-import { CRITICALITY_LEVELS, isRecord, TRIAGE_MODES } from "./web/contracts.mjs";
+import { commentConcurrencyLimit, CRITICALITY_LEVELS, isRecord, TRIAGE_MODES } from "./web/contracts.mjs";
 import { ReviewSkills } from "./lib/review-skills.mjs";
 
 const CANVAS_ID = "self-review";
@@ -71,7 +71,7 @@ const delivery = new Delivery({
     send,
     reviewIds: openReviewIds,
     autoSaveLearnedRules,
-    commentConcurrency: async (repoRoot) => (await settings.get(repoRoot)).commentConcurrency ?? 1,
+    commentConcurrency: async (repoRoot) => commentConcurrencyLimit(await settings.get(repoRoot)),
     sessionId: () => session?.sessionId,
 });
 const reviewSkills = new ReviewSkills({ store });

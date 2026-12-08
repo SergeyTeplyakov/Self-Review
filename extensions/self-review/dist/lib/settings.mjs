@@ -311,9 +311,8 @@ export class SettingsService {
             }
             if (patch.delivery !== undefined)
                 entry.delivery = patch.delivery;
-            if (patch.commentConcurrency === 1)
-                delete entry.commentConcurrency;
-            else if (patch.commentConcurrency !== undefined)
+            // Store every explicit choice, including serial (1), so it survives the parallel default.
+            if (patch.commentConcurrency !== undefined)
                 entry.commentConcurrency = patch.commentConcurrency;
             if (patch.dismissed !== undefined)
                 entry.promptDismissed = patch.dismissed;

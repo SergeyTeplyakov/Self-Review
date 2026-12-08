@@ -65,7 +65,8 @@ test("a busy canvas delivers a second independent reply while the first worker i
                     reply ? [[comment.messageId, reply]] : []);
             }
 
-            await api("settings", { commentConcurrency: 2, delivery: "immediate" });
+            // Nothing saves a concurrency limit here: the provider's parallel default must admit both comments.
+            await api("settings", { delivery: "immediate" });
             host.events.emit("assistant.turn_start");
             assert.equal((await state()).session.busy, true);
             const first = await startComment("Explain the first line.");
