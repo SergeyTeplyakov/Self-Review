@@ -48,9 +48,13 @@ const errorCode = (error: unknown) => error && typeof error === "object" && "cod
 
 const MAX_UNTRACKED_BYTES = 2 * 1024 * 1024;
 
-export async function resolveRepoRoot(repoPath: string) {
-    const { stdout } = await runGit(repoPath, ["rev-parse", "--show-toplevel"]);
-    return path.resolve(stdout.trim());
+export async function findRepoRoot(repoPath: string) {
+    const result = await runGit(repoPath, ["rev-parse", "--show-toplevel"], {
+        env: { LC_ALL: "C" },
+        // Git uses exit 128 for both ordinary discovery misses and broken or inaccessible repositories.
+        allowFail: (code, stderr) => code === 128 && /^fatal: not a git repository \(or (?:any of the parent directories\): \.git|any parent up to mount point )/.test(stderr),
+    });
+    return result.ok ? path.resolve(result.stdout.trim()) : null;
 }
 
 export async function defaultBase(repoRoot: string) {
