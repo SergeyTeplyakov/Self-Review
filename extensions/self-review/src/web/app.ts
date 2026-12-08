@@ -1146,6 +1146,7 @@ async function loadState() {
             const checkPullRequest = pullRequestCheckDue;
             pullRequestCheckDue = false;
             const data = parseState(await api("GET", checkPullRequest ? "state?pullRequest=refresh" : "state"));
+            const settingsState = settingsApi.readState(data.settingsPayload);
             if (checkPullRequest) lastPullRequestCheck = Date.now();
             const rev = data.review.currentRevisionId;
             const snapshot = !rev ? null : state.review?.reviewId !== data.review.reviewId || state.snapshot?.revisionId !== rev
@@ -1170,7 +1171,6 @@ async function loadState() {
             state.reviewSkillsAvailable = data.reviewSkillsAvailable === true;
             state.pullRequest = data.pullRequest ?? null;
             state.pullRequestStatus = data.pullRequestStatus ?? null;
-            const settingsState = settingsApi.readState(data.settingsPayload);
             state.settings = settingsState.settings;
             state.agentReviewAvailable = data.agentReviewAvailable;
             state.agentReviewSettings = settingsState.agentReviewSettings;

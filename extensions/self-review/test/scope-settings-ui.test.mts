@@ -455,6 +455,31 @@ test("refresh progress and load failure preserve the current view and composer D
     assert.equal(app.node("#review-status").hidden, true);
 });
 
+test("invalid settings never commit a partial initial or replacement state", async () => {
+    for (const alreadyLoaded of [false, true]) {
+        const app = await loadApp({ fetch: async (url) => {
+            if (url === "/api/state") return jsonResponse({
+                review: reviewFixture({ reviewId: "new-review", currentRevisionId: "r2" }),
+                settings: { ...settingsFixture(), delivery: "invalid" },
+                extensionVersion: { version: "9.0.0", buildId: "abcdef012345" },
+            });
+            if (url === "/api/snapshot/r2") return jsonResponse({ revisionId: "r2", files: [] });
+            throw new Error(`Unexpected request ${url}`);
+        } });
+        if (alreadyLoaded) {
+            app.state.review = reviewFixture();
+            app.state.snapshot = { revisionId: "r1", files: [] };
+            app.state.settings = settingsFixture();
+        }
+        const before = app.read("JSON.stringify(state)");
+        await assert.rejects(app.run<Promise<void>>("loadState()"), /Invalid repository settings response/);
+        assert.equal(app.read("JSON.stringify(state)"), before, "all rendered state remains unchanged");
+        const status = app.node("#review-status").innerHTML;
+        assert.doesNotMatch(status, /response\.\./);
+        assert.equal(status.includes("Showing the last loaded data."), alreadyLoaded);
+    }
+});
+
 test("manual refresh shows progress before the server responds and reports capture failure", async () => {
     const response = deferred<ReturnType<typeof jsonResponse>>();
     const app = await loadApp({ fetch: async () => response.promise });
