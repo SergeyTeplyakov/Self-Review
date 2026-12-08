@@ -330,8 +330,14 @@ copies static browser assets and bundled skill snapshots into
 `extensions/self-review/dist/`.
 `npm test` performs that build first, then exercises the emitted modules and an
 installation-shaped copy. A test (including its hooks) that runs longer than two
-minutes fails instead of stalling the run. Commit generated `dist/` changes
-together with source changes; CI checks that the distribution is up to date.
+minutes fails instead of stalling the run. It ends with a build-watcher check
+that rebuilds and edits a disposable distribution under `.build/` to confirm an
+open canvas still hot-reloads assets after a rebuild. It uses the same publisher
+as a normal build, restricted to a marked watcher fixture, but never appends to the
+checkout's tracked CSS. Even a lock that prevents fixture cleanup cannot leave
+tracked output dirty; cleanup errors retain any original assertion failure.
+Commit generated `dist/` changes together with source changes; CI checks that
+the distribution is up to date.
 
 For a local provider installation, `npm run deploy:provider -- deploy --backup
 <new-backup-directory> --receipt <new-receipt.json>` checks that the checkout's
