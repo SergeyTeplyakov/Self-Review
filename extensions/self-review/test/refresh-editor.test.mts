@@ -167,3 +167,60 @@ test("an active file comment editor in a folder keeps its screen coordinate when
         },
     });
 });
+
+test("an active line comment editor whose line is replaced waits above the view, not beside an identical line", { timeout: 300_000 }, async (t) => {
+    const browser = await launch();
+    if (!browser) {
+        t.skip("No Chromium-based browser is available.");
+        return;
+    }
+    // Two identical blocks of unchanged lines, 151-157 and 301-307.
+    const repeated = (l: string[]) => {
+        for (const at of [150, 300]) l.splice(at, 7, ...Array.from({ length: 7 }, (_, i) => `// repeated ${i}`));
+    };
+    const f = await fixture(repeated);
+    const server = await startServer(f, "viewport-replaced");
+    t.after(async () => {
+        await browser.close().catch(() => undefined);
+        await server.close().catch(() => undefined);
+        await rm(f.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    });
+    const page = await browser.newPage({ viewport: { width: 1000, height: 700 } });
+    await openAnchor(page, server.url);
+    const revision = (await f.service.getReview(f.reviewId)).currentRevisionId ?? "";
+    // The middle line of the second block, line 304.
+    await page.locator("#main tr.row").filter({ has: page.locator("td.code", { hasText: "// repeated 3" }) }).nth(1).locator("td.ln").nth(1).click();
+    await page.locator(`#main textarea[data-composer="line:${FILE}:new:304-304"]`).waitFor();
+    const draft = "Keep writing about this line";
+    await page.keyboard.type(draft);
+    await page.evaluate(() => (document.activeElement as HTMLTextAreaElement).setSelectionRange(5, 12, "backward"));
+    const editor = () => page.evaluate(() => {
+        const el = document.activeElement;
+        if (!(el instanceof HTMLTextAreaElement)) return null;
+        const box = el.closest<HTMLElement>(".composer");
+        const file = document.querySelector("#main .file-section");
+        return {
+            value: el.value, start: el.selectionStart, end: el.selectionEnd, direction: el.selectionDirection,
+            line: box?.dataset.start ?? "", revision: box?.dataset.revision ?? "",
+            beside: el.closest("tr.inline") !== null,
+            above: file !== null && (el.compareDocumentPosition(file) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
+            note: box?.closest(".thread")?.querySelector(":scope > .muted")?.textContent ?? "",
+        };
+    });
+    const kept = { value: draft, start: 5, end: 12, direction: "backward", line: "304", revision };
+    assert.deepEqual(await editor(), { ...kept, beside: true, above: false, note: "" });
+    const position = await watchAnchor(page, "focused-editor");
+    await f.put(FILE, lines((l) => {
+        repeated(l);
+        l[19] = "export const line20 = 2000;";
+        l[379] = "export const line380 = 38000;";
+        l[303] = "// replaced";
+    }));
+    await f.service.refresh(f.reviewId);
+    await settle(f, page, position);
+    assert.equal(await page.locator("#main tr.row.add td.code").filter({ hasText: /^\/\/ replaced$/ }).count(), 1,
+        "the replacement appears automatically");
+    assert.deepEqual(await editor(), {
+        ...kept, beside: false, above: true, note: `Diff changed. This comment keeps its original location in ${revision}.`,
+    }, "the editor keeps its draft, focus, selection and original line above the view instead of moving beside the identical line");
+});

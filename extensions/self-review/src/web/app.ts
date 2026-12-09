@@ -57,7 +57,7 @@ type DiffFile = FileStats & {
     hunks: DiffHunk[];
     full?: boolean;
 };
-type Snapshot = { revisionId: string; files: DiffFile[] };
+type Snapshot = { revisionId: string; baseCommit?: string | null; files: DiffFile[] };
 type ImageEntry =
     | { status: "loading" }
     | { status: "failed" }
@@ -487,7 +487,7 @@ function isThreadStatus(value: string): value is ThreadStatus {
 }
 
 function isSnapshot(value: unknown): value is Snapshot {
-    return isRecord(value) && typeof value.revisionId === "string"
+    return isRecord(value) && typeof value.revisionId === "string" && isOptionalString(value.baseCommit)
         && Array.isArray(value.files) && value.files.every(isDiffFile);
 }
 
@@ -1643,22 +1643,29 @@ function findAnchor(main: HTMLElement, anchor: ViewAnchor): { el: HTMLElement; e
 }
 
 // Where a comment being written sits in a diff, so it can stay there after the diff changes. Unlike the reader's
-// place, it is only found again from unambiguous evidence: a line by its base line number or the lines next to it,
-// since an identical line added above can take its new line number; a change by its exact changed lines.
-type LinePlace = { line: string; o: string; above: string[]; below: string[] };
+// place, it is only found again from unambiguous evidence, never by its new line number, which an identical line added
+// above can take: a line by its base line number while the diff keeps that base, otherwise by the lines next to it;
+// a change by its exact changed lines.
+type LinePlace = { line: string; o: string; base: string; above: string[]; below: string[] };
 const PLACE_CONTEXT = 3;
 const rowLine = (row: DiffRow) => `${row.t} ${row.s}`;
 const isLinePlace = (value: unknown): value is LinePlace => isRecord(value) && typeof value.line === "string"
-    && typeof value.o === "string" && isStringArray(value.above) && isStringArray(value.below);
+    && typeof value.o === "string" && typeof value.base === "string" && isStringArray(value.above) && isStringArray(value.below);
 const placeAbove = (rows: DiffRow[], i: number) => rows.slice(Math.max(0, i - PLACE_CONTEXT), i).reverse().map((row) => row.s);
 const placeBelow = (rows: DiffRow[], i: number) => rows.slice(i + 1, i + 1 + PLACE_CONTEXT).map((row) => row.s);
+// The commit whose lines the current diff's base line numbers count.
+const diffBase = () => state.snapshot?.baseCommit ?? "";
 
-function linePlace(hunk: DiffHunk, i: number): LinePlace {
-    return { line: rowLine(hunk.rows[i]), o: `${hunk.rows[i].o ?? ""}`, above: placeAbove(hunk.rows, i), below: placeBelow(hunk.rows, i) };
+function linePlace(hunk: DiffHunk, i: number, base: string): LinePlace {
+    return { line: rowLine(hunk.rows[i]), o: `${hunk.rows[i].o ?? ""}`, base, above: placeAbove(hunk.rows, i), below: placeBelow(hunk.rows, i) };
 }
 
-// The row key (`r<hunk>:<row>`) of a remembered line, or null when no row is unambiguously that line.
-function findLine(want: LinePlace, hunks: DiffHunk[]): string | null {
+// The row key (`r<hunk>:<row>`) of a remembered line in a diff against `base`, or null when no row is unambiguously
+// that line.
+function findLine(want: LinePlace, hunks: DiffHunk[], base: string): string | null {
+    // A base line number names one line of the base, which lines added above do not change. When that line is deleted
+    // or replaced, an identical line elsewhere with the same neighbours is a different line, so nothing is found.
+    const identity = want.o && want.base && want.base === base ? want.o : "";
     const agree = (wanted: string[], near: string[]) => {
         let count = 0;
         while (count < wanted.length && count < near.length && near[count] === wanted[count]) count++;
@@ -1670,8 +1677,10 @@ function findLine(want: LinePlace, hunks: DiffHunk[]): string | null {
         const rows = hunks[h].rows;
         for (let i = 0; i < rows.length; i++) {
             if (rowLine(rows[i]) !== want.line) continue;
-            // A base line number names one line of the base, which lines added above do not change.
-            if (want.o && `${rows[i].o ?? ""}` === want.o) return `r${h}:${i}`;
+            if (identity) {
+                if (`${rows[i].o ?? ""}` === identity) return `r${h}:${i}`;
+                continue;
+            }
             const score = agree(want.above, placeAbove(rows, i)) + agree(want.below, placeBelow(rows, i));
             if (best && score === best.score) tied = true;
             else if (!best || score > best.score) {
@@ -3425,7 +3434,7 @@ function pinComposers(): void {
         const hunk = sel?.path === file.path ? file.hunks[sel.hunk] : undefined;
         if (d.kind !== "line" || !sel || !hunk?.rows[sel.to]) return {};
         const range = selectionRange(file, sel);
-        return d.key === `line:${file.path}:${range.side}:${range.startLine}-${range.endLine}` ? { line: linePlace(hunk, sel.to) } : {};
+        return d.key === `line:${file.path}:${range.side}:${range.startLine}-${range.endLine}` ? { line: linePlace(hunk, sel.to, diffBase()) } : {};
     };
     const pin = (key: string, options: ComposerOptions): string | null => {
         if (pinnedComposers.has(key)) return null;
@@ -4301,7 +4310,7 @@ function fileView(
         if (options.path !== file.path) continue;
         const where = options.kind === "file" ? "file"
             : options.kind === "change" && options.change ? findChange(options.change, file.hunks)
-            : options.kind === "line" && options.line ? findLine(options.line, file.hunks) : null;
+            : options.kind === "line" && options.line ? findLine(options.line, file.hunks, diffBase()) : null;
         if (!where) continue;
         pinnedHere.set(where, [...pinnedHere.get(where) ?? [], key]);
         inlinePinnedComposers.add(key);

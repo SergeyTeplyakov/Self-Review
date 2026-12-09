@@ -28,7 +28,8 @@ export async function launch(): Promise<Browser | null> {
     return null;
 }
 
-export async function fixture() {
+// `shared` edits the long file in place on both branches, so it adds no change to the diff and keeps every line number.
+export async function fixture(shared: (lines: string[]) => void = () => {}) {
     const tmp = await mkdtemp(path.join(os.tmpdir(), "refresh-viewport-"));
     const repo = path.join(tmp, "repo");
     await mkdir(path.join(repo, "src"), { recursive: true });
@@ -36,11 +37,12 @@ export async function fixture() {
         "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", ...args]);
     const put = (file: string, text: string) => writeFile(path.join(repo, ...file.split("/")), text);
     await git("init", "-q", "-b", "main");
-    await put(FILE, lines());
+    await put(FILE, lines(shared));
     await git("add", ".");
     await git("commit", "-qm", "base");
     await git("checkout", "-qb", "feature");
     await put(FILE, lines((l) => {
+        shared(l);
         l[19] = "export const line20 = 2000;";
         l[379] = "export const line380 = 38000;";
     }));

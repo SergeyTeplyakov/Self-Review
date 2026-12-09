@@ -290,7 +290,7 @@ function isThreadStatus(value) {
     return value === "active" || value === "resolved" || value === "wontfix" || value === "closed";
 }
 function isSnapshot(value) {
-    return isRecord(value) && typeof value.revisionId === "string"
+    return isRecord(value) && typeof value.revisionId === "string" && isOptionalString(value.baseCommit)
         && Array.isArray(value.files) && value.files.every(isDiffFile);
 }
 function parseSnapshot(value) {
@@ -1512,14 +1512,20 @@ function findAnchor(main, anchor) {
 const PLACE_CONTEXT = 3;
 const rowLine = (row) => `${row.t} ${row.s}`;
 const isLinePlace = (value) => isRecord(value) && typeof value.line === "string"
-    && typeof value.o === "string" && isStringArray(value.above) && isStringArray(value.below);
+    && typeof value.o === "string" && typeof value.base === "string" && isStringArray(value.above) && isStringArray(value.below);
 const placeAbove = (rows, i) => rows.slice(Math.max(0, i - PLACE_CONTEXT), i).reverse().map((row) => row.s);
 const placeBelow = (rows, i) => rows.slice(i + 1, i + 1 + PLACE_CONTEXT).map((row) => row.s);
-function linePlace(hunk, i) {
-    return { line: rowLine(hunk.rows[i]), o: `${hunk.rows[i].o ?? ""}`, above: placeAbove(hunk.rows, i), below: placeBelow(hunk.rows, i) };
+// The commit whose lines the current diff's base line numbers count.
+const diffBase = () => state.snapshot?.baseCommit ?? "";
+function linePlace(hunk, i, base) {
+    return { line: rowLine(hunk.rows[i]), o: `${hunk.rows[i].o ?? ""}`, base, above: placeAbove(hunk.rows, i), below: placeBelow(hunk.rows, i) };
 }
-// The row key (`r<hunk>:<row>`) of a remembered line, or null when no row is unambiguously that line.
-function findLine(want, hunks) {
+// The row key (`r<hunk>:<row>`) of a remembered line in a diff against `base`, or null when no row is unambiguously
+// that line.
+function findLine(want, hunks, base) {
+    // A base line number names one line of the base, which lines added above do not change. When that line is deleted
+    // or replaced, an identical line elsewhere with the same neighbours is a different line, so nothing is found.
+    const identity = want.o && want.base && want.base === base ? want.o : "";
     const agree = (wanted, near) => {
         let count = 0;
         while (count < wanted.length && count < near.length && near[count] === wanted[count])
@@ -1533,9 +1539,11 @@ function findLine(want, hunks) {
         for (let i = 0; i < rows.length; i++) {
             if (rowLine(rows[i]) !== want.line)
                 continue;
-            // A base line number names one line of the base, which lines added above do not change.
-            if (want.o && `${rows[i].o ?? ""}` === want.o)
-                return `r${h}:${i}`;
+            if (identity) {
+                if (`${rows[i].o ?? ""}` === identity)
+                    return `r${h}:${i}`;
+                continue;
+            }
             const score = agree(want.above, placeAbove(rows, i)) + agree(want.below, placeBelow(rows, i));
             if (best && score === best.score)
                 tied = true;
@@ -3277,7 +3285,7 @@ function pinComposers() {
         if (d.kind !== "line" || !sel || !hunk?.rows[sel.to])
             return {};
         const range = selectionRange(file, sel);
-        return d.key === `line:${file.path}:${range.side}:${range.startLine}-${range.endLine}` ? { line: linePlace(hunk, sel.to) } : {};
+        return d.key === `line:${file.path}:${range.side}:${range.startLine}-${range.endLine}` ? { line: linePlace(hunk, sel.to, diffBase()) } : {};
     };
     const pin = (key, options) => {
         if (pinnedComposers.has(key))
@@ -4139,7 +4147,7 @@ function fileView(file, { stacked = false, folded = false, counts } = {}, contex
             continue;
         const where = options.kind === "file" ? "file"
             : options.kind === "change" && options.change ? findChange(options.change, file.hunks)
-                : options.kind === "line" && options.line ? findLine(options.line, file.hunks) : null;
+                : options.kind === "line" && options.line ? findLine(options.line, file.hunks, diffBase()) : null;
         if (!where)
             continue;
         pinnedHere.set(where, [...pinnedHere.get(where) ?? [], key]);
