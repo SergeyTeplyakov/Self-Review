@@ -140,7 +140,7 @@ and [comment delivery](docs/comment-processing.md).
 - **Windows voice typing.** On Windows, focus the comment or reply and press **Win+H** to open the operating system’s voice typing. Self-Review displays the shortcut but does not record audio itself.
 
 The command prompts live in [`/explain`](extensions/self-review/review-commands/explain/SKILL.md) and [`/learn`](extensions/self-review/review-commands/learn/SKILL.md). The build bundles these Markdown files, and Self-Review loads the applicable sections when delivering a command.
-- **Refresh.** Open panels wait for a quiet interval after relevant checkout events before automatically capturing a new revision, whether the changes come from an agent, an editor, or Git. Git-ignored output does not restart this interval. If relevant checkout activity is detected before the new revision is published, the last good revision stays visible and the capture is retried once activity settles. Refresh progress and errors appear in the fixed bottom status bar; long errors remain contained there with **Retry** available. The provider watches the working tree and relevant Git metadata (including linked-worktree HEAD/index, shared refs, and submodules) and stops watching when the panel closes. The uncommitted count skips files Git reports as modified only because of stale index metadata, without rewriting the index. Scope, base, filters, threads, and composer text stay intact. In-progress file, line, and change comments stay visible against their original revision, even if a file leaves the diff, while the refreshed diff accepts new comments on the same lines. Pinned comment text and its original location survive reloads and scope switches. Full-file selections outside saved hunks recover their original content from the saved diff and immutable base. Threads follow their code when lines shift; if the code is gone, the original snippet is marked outdated, not resolved. **Refresh** remains available while changes are ongoing or if watching fails; watcher errors are logged.
+- **Refresh.** Open panels wait for a quiet interval after relevant checkout events before automatically capturing a new revision, whether the changes come from an agent, an editor, or Git. Git-ignored output does not restart this interval. If relevant checkout activity is detected before the new revision is published, the last good revision stays visible and the capture is retried once activity settles. New revisions appear without moving what you are reading: the code line or discussion at the top of the view stays at the same place on screen, even when content above it grows or shrinks. Text you have selected in code or a discussion stays selected. An open file loads the new revision's whole file before it is shown, rebuilt from the saved diff and base if the working tree has already moved on, so a burst of edits never collapses it to only its changes. An update that leaves the open view unchanged, such as a change to a file you are not viewing or the same update reported again by a second panel on the review, does not redraw it. Refresh progress and errors appear in the fixed bottom status bar; long errors remain contained there with **Retry** available. The provider watches the working tree and relevant Git metadata (including linked-worktree HEAD/index, shared refs, and submodules) and stops watching when the panel closes. The uncommitted count skips files Git reports as modified only because of stale index metadata, without rewriting the index. Scope, base, filters, threads, and composer text stay intact. In-progress file, line, and change comments stay visible against their original revision, even if a file leaves the diff, while the refreshed diff accepts new comments on the same lines. Pinned comment text and its original location survive reloads and scope switches. Full-file selections outside saved hunks recover their original content from the saved diff and immutable base. Threads follow their code when lines shift; if the code is gone, the original snippet is marked outdated, not resolved. **Refresh** remains available while changes are ongoing or if watching fails; watcher errors are logged.
   Unposted replies stay with their threads, even when the original code becomes outdated. If a thread is outside the current view, choose **Resume reply** to return to it.
 - **Statuses.** Threads are active, resolved, won't fix, or closed. Verified fixes resolve automatically; **Resolve** remains available for an explicit decision. **Reactivate** or a new user reply reopens a completed discussion without deleting its history. For a finding, an old fixed outcome no longer masks the reopened request, and the previous automatic decision is not replayed. On an agent finding, the status button sits beside **Approve** and **Discuss**, above the reply box. The button shows progress while saving and reports a failure without changing the status. Use the status dropdown for won't fix and closed. Collapse or expand any thread without changing its status or losing its replies. See [Completion and reopening](docs/workflows/agentic-findings.md#completion-and-reopening).
 - **Review controls.** The revision badge sits with the review title, branch, and base; Git state and Copilot status follow. When GitHub CLI finds a pull request for the reviewed branch, the header shows its state and links to its reported URL (see **Pull request status**); no link appears without a matching PR, and more than one open PR for the branch is reported as an unknown status. The header offers **Run agentic review** and a compact **Settings** menu for agent-review and manual-review settings. Delivery mode, auto-save status, and draft submission remain visible below. Scope controls sit above **Files** in the sidebar. **Run agentic review** is the only launcher; the **Agent reviews** view does not repeat it.
@@ -331,15 +331,28 @@ copies static browser assets and bundled skill snapshots into
 `extensions/self-review/dist/`.
 `npm test` performs that build first, then exercises the emitted modules and an
 installation-shaped copy. A test (including its hooks) that runs longer than two
-minutes fails instead of stalling the run. Commit generated `dist/` changes
-together with source changes; CI checks that the distribution is up to date.
+minutes fails instead of stalling the run. It ends with a build-watcher check
+that rebuilds and edits a disposable distribution under `.build/` to confirm an
+open canvas still hot-reloads assets after a rebuild. It uses the same publisher
+as a normal build, restricted to a marked watcher fixture, but never appends to the
+checkout's tracked CSS. Even a lock that prevents fixture cleanup cannot leave
+tracked output dirty; cleanup errors retain any original assertion failure.
+Commit generated `dist/` changes together with source changes; CI checks that
+the distribution is up to date.
 
 For a local provider installation, `npm run deploy:provider -- deploy --backup
 <new-backup-directory> --receipt <new-receipt.json>` checks that the checkout's
 distribution matches a fresh build, verifies a hash-checked backup, and replaces
-only the installed `dist`. Reload the provider through the host afterward, then
-run `npm run deploy:provider -- verify --receipt <new-receipt.json> --url
-<provider-url>` to compare files and the served build ID. To roll back, use
+only the installed `dist`. It publishes file by file into the existing
+directories, removing obsolete files and writing `version.json` last, so it
+works while a running provider or open canvas watches them, including on
+Windows. If the new files cannot be installed and verified, it restores the
+previous distribution; if that rollback also fails, the error names a verified
+copy of the previous distribution that it keeps. Reload the provider through
+the host afterward, then run `npm run deploy:provider -- verify --receipt
+<new-receipt.json> --url <provider-url>` to compare files and the served build
+ID. If that served-build verification fails, restore the retained backup rather
+than leaving the unverified build installed. To roll back, use
 `npm run deploy:provider -- restore --backup <backup-directory> --receipt
 <new-receipt.json>` and reload again. Verify the restored build against the
 backup with `npm run deploy:provider -- verify --backup <backup-directory>
@@ -347,8 +360,11 @@ backup with `npm run deploy:provider -- verify --backup <backup-directory>
 compares against the checkout. The provider URL can be the canvas URL, including
 its `t` authentication parameter. Each operation writes a JSON receipt with
 file hashes, build IDs, Git commit, and before/after data-directory manifests; it
-reports changes to that directory but does not modify reviews, settings, or
-learned rules. Receipts and backups must not already exist. `--checkout`,
+reports changes to that directory, listing the added, removed, and modified
+paths in the error and the receipt's `dataChanges`, but does not modify reviews,
+settings, or learned rules. An open review rewrites its `review.json` only when
+the refreshed review differs, so files read during deployment do not register
+as data changes. Receipts and backups must not already exist. `--checkout`,
 `--install`, and `--data` select alternative paths; defaults are the current
 checkout and the user's Copilot installation and data directories. Keep backups
 and receipts outside all three directories. This is separate from the build and
