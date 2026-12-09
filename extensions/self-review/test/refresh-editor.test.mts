@@ -224,3 +224,67 @@ test("an active line comment editor whose line is replaced waits above the view,
         ...kept, beside: false, above: true, note: `Diff changed. This comment keeps its original location in ${revision}.`,
     }, "the editor keeps its draft, focus, selection and original line above the view instead of moving beside the identical line");
 });
+
+test("an active file comment editor at the top of the view keeps its screen coordinate, draft, focus and selection when only the header grows", { timeout: 300_000 }, async (t) => {
+    const browser = await launch();
+    if (!browser) {
+        t.skip("No Chromium-based browser is available.");
+        return;
+    }
+    const f = await fixture();
+    const server = await startServer(f, "viewport-editor-header");
+    t.after(async () => {
+        await browser.close().catch(() => undefined);
+        await server.close().catch(() => undefined);
+        await rm(f.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    });
+    const page = await browser.newPage({ viewport: { width: 1000, height: 700 } });
+    await page.goto(server.url);
+    await page.locator(`#side [data-action="nav"][data-view="file"][data-path="${FILE}"]`).first().click();
+    await page.locator(`#main .file-section[data-file="${FILE}"] .diff.full`).waitFor();
+    await page.locator(`#main .file-section[data-file="${FILE}"] button[data-action="open"][data-key="file:${FILE}"]`).click();
+    const field = page.locator(`#main textarea[data-composer="file:${FILE}"]`);
+    await field.focus();
+    const draft = "Keep writing about this file";
+    await page.keyboard.type(draft);
+    await page.evaluate(() => (document.activeElement as HTMLTextAreaElement).setSelectionRange(5, 12, "backward"));
+    const editor = () => page.evaluate(() => {
+        const el = document.activeElement;
+        return el instanceof HTMLTextAreaElement
+            ? { key: el.dataset.composer ?? "", value: el.value, start: el.selectionStart, end: el.selectionEnd, direction: el.selectionDirection }
+            : null;
+    });
+    const expected = { key: `file:${FILE}`, value: draft, start: 5, end: 12, direction: "backward" };
+    assert.deepEqual(await editor(), expected);
+    const position = await watchAnchor(page, "focused-editor");
+    // A background render first records the typed draft, so the header-only update below leaves the main pane's markup unchanged.
+    const primed = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/state");
+    f.service.changed(f.reviewId, "store");
+    await (await primed).finished();
+    await settle(f, page, position);
+    const kept = await field.elementHandle();
+    const [initial] = await position.samples();
+    const start = initial.offset;
+    assert.ok(start !== null && start >= 0 && start < 600, `the editor starts on screen at ${start}`);
+    const paneTop = () => page.evaluate(() => document.querySelector<HTMLElement>("#main")?.getBoundingClientRect().top ?? 0);
+    const top = await paneTop();
+    assert.equal(await page.evaluate(() => document.querySelector<HTMLElement>("#main")?.scrollTop), 0,
+        "the view is at its top, where no line being read is kept in place");
+    const longer = "A longer review title that wraps while the current file stays unchanged. ".repeat(4);
+    await f.service.store.updateReview(f.reviewId, (review) => {
+        assert.ok(review);
+        review.title = longer;
+        return { review };
+    });
+    f.service.changed(f.reviewId, "store");
+    await page.waitForFunction((title) => document.querySelector("#top .title")?.textContent === title, longer);
+    await settle(f, page, position);
+    assert.ok(await kept.evaluate((el) => el.isConnected), "a header-only update keeps the editor's DOM");
+    assert.ok(await paneTop() > top + 1, "the wrapped title moves the main pane down");
+    const samples = await position.samples();
+    assert.deepEqual(samples.filter((s) => s.offset === null || Math.abs(s.offset - start) > 1).slice(0, 10), [],
+        `the focused editor left its screen coordinate ${start} in ${samples.length} samples`);
+    assert.deepEqual(await editor(), expected, "the editor keeps its draft, focus and selection");
+    await page.keyboard.type("X");
+    assert.equal((await editor())?.value, `${draft.slice(0, 5)}X${draft.slice(12)}`, "typing continues at the same selection");
+});

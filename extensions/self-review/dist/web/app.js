@@ -1582,6 +1582,17 @@ function restoreAnchor(main, anchor) {
     if (!match?.exact)
         heldAnchor = { anchor, scrollTop: main.scrollTop };
 }
+// Puts the comment being written back where it was on screen, ahead of the reader's place; false when it is not showing.
+function keepEditorInPlace(main, focusKey, editorTop) {
+    if (!focusKey || editorTop === null)
+        return false;
+    const editor = main.querySelector(`textarea[data-composer="${CSS.escape(focusKey)}"]`);
+    if (!editor)
+        return false;
+    heldAnchor = null;
+    main.scrollTop += editor.getBoundingClientRect().top - editorTop;
+    return true;
+}
 // The text that holds a selection end: a code line's code, or a message after its header, whose relative time changes.
 function selectionText(main, key) {
     if (key.evidenceKey) {
@@ -1717,7 +1728,8 @@ function render(options = {}) {
     renderBanner();
     renderSide(options.background);
     if (!renderMain(options.background)) {
-        restoreAnchor(main, anchor);
+        if (!keepEditorInPlace(main, focusKey, editorTop))
+            restoreAnchor(main, anchor);
         refreshDestinationPreviews();
         renderRuler();
         syncAgentActivityTimer();
@@ -1734,12 +1746,7 @@ function render(options = {}) {
     if (anchor?.view !== view)
         heldAnchor = null;
     renderedView = view;
-    const editor = editorTop !== null && focusKey ? main.querySelector(`textarea[data-composer="${CSS.escape(focusKey)}"]`) : null;
-    if (editor && editorTop !== null) {
-        heldAnchor = null;
-        main.scrollTop += editor.getBoundingClientRect().top - editorTop;
-    }
-    else
+    if (!keepEditorInPlace(main, focusKey, editorTop))
         restoreAnchor(main, anchor);
     restoreSelection(main, selection);
     renderRuler();
