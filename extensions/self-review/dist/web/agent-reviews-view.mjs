@@ -155,7 +155,8 @@ function runCost(run) {
     const usage = parts.flatMap((report) => report && report.status !== "unavailable" && report.totalNanoAiu !== undefined ? [report] : []);
     const complete = usage.length === parts.length && usage.every((r) => r.status === "complete") && !isActiveAgentRun(run);
     return {
-        label: !usage.length ? "AI credits unavailable" : complete ? "Total AI credits" : "AI credits subtotal (partial)",
+        label: !usage.length ? "Cost unavailable" : complete ? "Total AI credits" : "AI credits subtotal (partial)",
+        partial: usage.length > 0 && !complete,
         amount: usage.length ? usage.reduce((sum, r) => sum + (r.totalNanoAiu ?? 0), 0) : null,
         detail: sessions ? "Root, reviewer, and consensus sub-sessions. Excludes this conversation and implementing fixes."
             : "Selected reviewers across review, discussion, and voting. Excludes the separate child discussion and implementing fixes.",

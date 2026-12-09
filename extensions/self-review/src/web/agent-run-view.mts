@@ -125,7 +125,7 @@ function estimateView(estimate: LineEstimate | undefined): NonNullable<RunFindin
         detail: `Replaces ${replaced} added lines with an estimated ${estimate.replacementLines}: the most conservative reviewer estimate. Not a measured saving.` };
 }
 
-function findingView(thread: ReviewThread, estimatesLines: boolean, currentRevisionId: string | null, outstanding: boolean): RunFinding {
+function findingView(thread: AgentFinding, run: AgentReviewRun, currentRevisionId: string | null, outstanding: boolean): RunFinding {
     const finding = thread.agentReview!;
     const body = (thread.messages[0]?.body ?? "").trim();
     // A finding row is a button, so its title cannot hold a clickable link.
@@ -135,7 +135,8 @@ function findingView(thread: ReviewThread, estimatesLines: boolean, currentRevis
     const resolution = findingResolution(thread);
     const resolutionLabel = resolution?.outcome === "changed" ? "Fixed"
         : resolution?.outcome === "already-fixed" ? "Already fixed" : "No longer applies";
-    const contributors = [...new Set(finding.contributions?.length ? finding.contributions.map((c) => c.model) : [finding.model])].filter(Boolean);
+    const contributors = [...new Set([finding.model, ...(finding.contributions ?? []).map((c) => c.model),
+        ...run.results.filter((r) => r.threadIds.includes(thread.threadId)).map((r) => r.model)])].filter(Boolean);
     return {
         id: thread.threadId,
         // Drop only a marker the renderer reads as a heading, since the title is the only copy of this text.
@@ -163,7 +164,7 @@ function findingView(thread: ReviewThread, estimatesLines: boolean, currentRevis
         rating: finding.usefulness ?? (finding.triage?.decision === "fix" ? "useful" : finding.triage?.decision === "skip" ? "not-useful" : "unrated"),
         assessmentLabel: ASSESSMENTS[finding.assessment] ?? "Assessment not recorded",
         ...confidenceOf(finding),
-        estimate: estimatesLines && finding.category === "simplification" ? estimateView(finding.lineEstimate) : null,
+        estimate: run.unifiedSimplification && run.focus !== "review" && finding.category === "simplification" ? estimateView(finding.lineEstimate) : null,
         approval: findingApproval(thread, currentRevisionId),
         thread,
     };
@@ -289,7 +290,7 @@ export function agentRunView(review: Review, state: AgentRunState, hasDraftReply
 function runDetail(review: Review, all: AgentReviewsView, selectedRun: AgentReviewsView["runs"][number], state: AgentRunState) {
     const run = selectedRun.run;
     const unified = run.unifiedSimplification === true;
-    const findings = selectedRun.findings.map((thread) => findingView(thread, unified && run.focus !== "review", review.currentRevisionId, all.outstanding.has(thread.threadId))).sort((a, b) =>
+    const findings = selectedRun.findings.map((thread) => findingView(thread, run, review.currentRevisionId, all.outstanding.has(thread.threadId))).sort((a, b) =>
         Number(b.open) - Number(a.open)
         || (Object.keys(FINDING_SEVERITIES).indexOf(a.severity) + 1 || 99) - (Object.keys(FINDING_SEVERITIES).indexOf(b.severity) + 1 || 99)
         || criticalityRank(a.criticality) - criticalityRank(b.criticality)
@@ -313,24 +314,32 @@ function runDetail(review: Review, all: AgentReviewsView, selectedRun: AgentRevi
         // A sub-session reviewer is timed once it reports; until then its working time is still growing.
         const untimed = run.transport === "sessions" && active && !result?.finishedAt;
         const session = sessionFigures(run, untimed ? undefined : run.sessions?.reviewers[model]);
-        const working = session.ms;
-        const ms = untimed ? null : working ?? elapsed(run.transport === "sessions" ? run.launches?.[`reviewer:${model}`]?.startedAt
-            : run.workers ? run.createdAt : undefined, result?.finishedAt);
+        const reportMs = result?.state === "completed" ? elapsed(run.createdAt, result.finishedAt) : null;
         const billing = run.reviewerUsage?.[model];
-        const proposals = result?.candidates?.length ?? null;
+        const proposals = result?.candidates?.length ?? run.consensus?.filter((g) =>
+            g.kind === "finding" && g.sources.some((s) => s.model === model)).length
+            ?? (run.protocol !== "consensus-v1" && result?.state === "completed" ? result.threadIds.length : null);
+        const others = findings.filter((f) => !f.contributors.includes(model));
+        // A legacy consensus thread can name its lead author without listing its coauthors.
+        const authorsKnown = Boolean(result?.threadIds) || others.every((f) => f.thread.agentReview?.contributions?.length
+            || (run.protocol !== "consensus-v1" && f.contributors.length));
+        const publishedKnown = authorsKnown && (decided || (complete && result?.state === "completed"))
+            && !result?.threadIds.some((id) => !contributed.some((f) => f.id === id));
+        const voteOnly = others.filter((f) => f.thread.agentReview?.votes?.some((v) => v.model === model && v.decision === "agree"));
+        const votesKnown = publishedKnown && others.every((f) => f.thread.agentReview?.votes?.some((v) => v.model === model));
         const opportunities = unified ? contributed.filter((f) => f.estimate !== null).length
             : selectedRun.simplifications.filter((s) => s.threadId && s.reporters.includes(model)).length;
         const useful = contributed.filter((f) => f.rating === "useful").length;
         const notUseful = contributed.filter((f) => f.rating === "not-useful").length;
         return {
-            model, index, proposals, published: contributed.length,
+            model, index, proposals, published: publishedKnown ? contributed.length : null,
+            voteOnly: votesKnown ? voteOnly.map(({ id, title }) => ({ id, title })) : null,
             sole: contributed.filter((f) => f.contributors.length === 1).length,
             shared: contributed.filter((f) => f.contributors.length > 1).length,
             reported: contributed.filter((f) => f.resolution).length,
             useful, notUseful, unrated: contributed.length - useful - notUseful,
-            rejected: proposals === null || !decided ? null : Math.max(0, proposals - contributed.length),
-            opportunities, ms, reviewMs: working !== null ? session.reviewMs : null, laterMs: working !== null ? session.laterMs : null,
-            timeLabel: working !== null ? "Working time, including discussion" : "Time to initial report",
+            rejected: proposals === null || !publishedKnown ? null : Math.max(0, proposals - contributed.length),
+            opportunities, ms: session.ms, reviewMs: session.reviewMs, laterMs: session.laterMs, reportMs,
             credits: billing?.status !== "unavailable" ? billing?.totalNanoAiu ?? null : null,
             partial: billing?.status === "partial",
             summary: result ? result.summary ?? result.error ?? "No coverage or verification summary recorded." : "No report saved.",

@@ -94,14 +94,15 @@ Guidelines learned from your comments are collected in one place, with their sta
 </picture>
 
 While an agentic review runs, **Run agentic review** reads **Agentic review running**. Click it to see what each model is doing: reviewing, reported and waiting for consensus, failed with its error, or completed with its count.
-After consensus, **supported** counts published findings the model voted for, whether or not it originally proposed them. Without a vote record, **published** counts the model's own published contributions.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/agent-activity-dark.png">
   <img alt="Agentic review activity: one of three reviewers has a report ready with three findings awaiting consensus. The other two are still reviewing. The Agent reviews page behind the panel shows the same statuses." src="docs/images/agent-activity-light.png">
 </picture>
 
-After review and consensus, **Agent reviews** follows the remaining fix work: **Fixes queued**, **Fixes in progress**, or **Needs attention**, and **Completed** only when no active findings remain. The summary shows findings by merge priority and criticality, estimated simplification, AI credits and duration, then each model's proposals, usefulness, time and credits. Click a finding for its problem, reviewed code and reported fix; expand **Evidence & attribution** for individual votes and their ratings.
+After review and consensus, **Agent reviews** follows the remaining fix work: **Fixes queued**, **Fixes in progress**, or **Needs attention**, and **Completed** only when no active findings remain. Each model row shows how many findings it proposed, how many were published, and how many it only voted to publish. Click the model to see its published findings and coauthors, or expand **vote-only** and choose a finding proposed by others. Shared findings count once in the run total; separate Ponytail opportunities do not count as findings. These counts describe contributions, not model quality. Expand a finding's **Evidence & attribution** for the individual votes.
+
+**Duration** is wall-clock time for the whole run. **Report** measures time from the run request to a model's initial report, including waits; **Work** appears only for measured sub-session work. AI credits are reported for the named reviewer or coordinator and totaled for the run, excluding the surrounding conversation and fixes. Incomplete billing is labeled partial; **Cost unavailable** and unknown counts or times are not measured zeroes.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/agent-reviews-dark.png">

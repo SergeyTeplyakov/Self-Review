@@ -2256,7 +2256,7 @@ function agentRunHeadHtml(d) {
             : "")
         + (d.hasSimplification ? `<span title="${esc(d.reduction.detail)}">Simplification: ${esc(d.reduction.label)}</span>` : "")
         + `<span title="${esc(cost.detail)}">${esc(cost.label)}${cost.amount === null ? "" : `: ${esc(formatCredits(cost.amount))}`}</span>`
-        + (durationMs === null ? "" : `<span title="Wall-clock time from the request until the run finished">Duration: ${esc(formatDuration(durationMs))}</span>`)
+        + (durationMs !== null || d.complete ? `<span title="Wall-clock time from the request until the run finished">Duration: ${durationMs === null ? "unknown" : esc(formatDuration(durationMs))}</span>` : "")
         + stop + `</section>`
         + (run.error ? `<p class="err">${esc(run.error)}</p>` : "")
         + agentReviewDecisionsHtml(d.decisions)
@@ -2410,7 +2410,7 @@ function agentRunLogHtml(d) {
         + `<p><strong>Criticality</strong> rates the consequence if the finding is real and left unfixed: <strong>Critical</strong> for security exposure, data loss or corruption; <strong>High</strong> for a core workflow broken or silently wrong; <strong>Medium</strong> for a wrong result or disrupted workflow with a workaround; <strong>Low</strong> for minor friction or upkeep. `
         + `It is the median of the reviewers' ratings, using the less critical level for an even split. If any rating is missing or unknown, the finding is not rated. Findings are sorted by criticality within each merge priority. `
         + `<strong>Required / Optional</strong> is merge priority. <strong>Confidence</strong> is derived from the assessment and agreement, not the size of the consequence.</p>`
-        + `<p>Time is the working time of each sub-session: review, then discussion and voting. Tokens are not recorded.</p>`
+        + `<p>Vote-only findings were proposed by other reviewers. Expand the count to see which findings this reviewer voted to publish. Shared findings count once in the run total. Tokens are not recorded.</p>`
         + `<p>${d.findings.length} published; ${d.open} open; ${d.resolved} resolved; ${d.reported} fix reports, ${d.reportWithChecks} with verification notes. Ratings: ${esc(d.ratingSource)}. A reported fix is not an independently verified one.</p>`
         + `</details>`;
     return `<details class="ar-log" data-history-key="${esc(`ar-log:${run.runId}`)}"><summary>Review log · coverage, unpublished findings, setup and definitions</summary>`
@@ -3121,6 +3121,8 @@ function renderMain(background = false) {
     const folds = new Map(Array.from(main.querySelectorAll("details[data-history-key]"), (d) => [d.dataset.historyKey, { open: d.open, defaultOpen: d.dataset.defaultOpen === "true" }]));
     const focused = document.activeElement?.closest("details[data-history-key]");
     const focusedKey = focused && main.contains(focused) ? focused.dataset.historyKey : undefined;
+    const focusedVote = focusedKey?.startsWith("ar-votes:")
+        ? document.activeElement?.closest('[data-action="agent-run-show"]')?.dataset.value : undefined;
     // An agent finding row keeps keyboard focus too; its key is the finding's stable value.
     const focusedRow = document.activeElement?.closest(".ar-issue[data-value]");
     const focusedRowValue = focusedRow && main.contains(focusedRow) ? focusedRow.dataset.value : undefined;
@@ -3129,8 +3131,11 @@ function renderMain(background = false) {
         const fold = folds.get(details.dataset.historyKey);
         if (fold)
             details.open = fold.open || (details.dataset.defaultOpen === "true" && !fold.defaultOpen);
-        if (focusedKey && details.dataset.historyKey === focusedKey)
-            details.querySelector("summary")?.focus();
+        if (focusedKey && details.dataset.historyKey === focusedKey) {
+            const button = focusedVote === undefined ? null
+                : details.querySelector(`[data-action="agent-run-show"][data-value="${CSS.escape(focusedVote)}"]`);
+            (button ?? details.querySelector("summary"))?.focus({ preventScroll: true });
+        }
     }
     if (focusedRowValue !== undefined) {
         main.querySelector(`.ar-issue[data-value="${CSS.escape(focusedRowValue)}"]`)?.focus({ preventScroll: true });

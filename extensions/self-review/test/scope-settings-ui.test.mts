@@ -1571,13 +1571,13 @@ test("a direct reviewer is running until its report is ready; a failed run never
     assert.equal(time("model-a"), "—");
     run.results.push({ model: "model-a", state: "completed", candidates: [], threadIds: [], finishedAt: "2026-01-01T00:01:38Z" });
     assert.equal(row("model-a"), "Report ready · 0 findings · awaiting consensus");
-    assert.equal(time("model-a"), "1m 38s");
+    assert.equal(time("model-a"), "Report: 1m 38s");
     assert.equal(row("model-b"), "Running");
     assert.doesNotMatch(page(), /Duration:/);
     run.finishedAt = "2026-01-01T00:02:07Z";
     assert.match(page(), /Duration: 2m 7s/);
     delete (run as { workers?: unknown }).workers;
-    assert.equal(time("model-a"), "—", "a conversation-mediated run may have queued, so its per-model time is unknown");
+    assert.equal(time("model-a"), "Report: 1m 38s", "request-to-report includes queue time; it is not model execution time");
     run.finishedAt = undefined;
     run.state = "failed";
     run.results = [];
@@ -2030,7 +2030,7 @@ test("reviewer totals distinguish zero, partial billing and historical runs with
     assert.match(cost(complete(0), complete(0)), /Total AI credits: 0/);
     assert.match(cost(complete(125_000_000), complete(875_000_000)), /Total AI credits: 1/);
     assert.match(cost({ ...complete(125_000_000), status: "partial" }, undefined), /AI credits subtotal \(partial\): 0.125/);
-    assert.match(cost(undefined, { status: "unavailable" }), /AI credits unavailable/);
+    assert.match(cost(undefined, { status: "unavailable" }), /Cost unavailable/);
 });
 
 test("sub-session runs total the root, reviewer, and consensus sessions and show each role", async () => {
@@ -2160,7 +2160,7 @@ test("usefulness never substitutes reviewer agreement for ratings", async () => 
     };
     app.state.review = reviewFixture({ threads: threads(false), agentReviews: runs });
     const unrated = show("ar-agreed");
-    assert.match(modelRow(unrated, "model-a"), /title="0 useful · 0 not useful · 3 not rated, of 3 published/);
+    assert.match(modelRow(unrated, "model-a"), /title="0 useful · 0 not useful · 3 not rated · 1 not kept by consensus, of 4 proposed/);
     assert.equal(modelCells(unrated, "model-a")[0], "0/3");
     assert.equal(modelCells(unrated, "model-b")[0], "0/0", "a decided model with no published findings has 0 of 0 useful");
     assert.equal(rowCells(totalRow(unrated))[0], "—", "agreeing votes are not usefulness ratings");

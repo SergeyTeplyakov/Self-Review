@@ -13,6 +13,7 @@ const data: AgentRunModelsData = {
         index: 0,
         proposals: 3,
         published: 2,
+        voteOnly: [{ id: "voted-on", title: "<other reviewer's finding>" }],
         useful: 1,
         notUseful: 0,
         unrated: 1,
@@ -21,7 +22,7 @@ const data: AgentRunModelsData = {
         ms: 1200,
         reviewMs: 1000,
         laterMs: 200,
-        timeLabel: "Working time",
+        reportMs: 2000,
         credits: 2_000_000_000,
         partial: false,
     }],
@@ -32,7 +33,7 @@ const data: AgentRunModelsData = {
     groupTotal: 2,
     proposalTotal: 3,
     findings: [{ id: "one" }, { id: "two" }],
-    selectedRun: { cost: { amount: 4_000_000_000 }, durationMs: 5000 },
+    selectedRun: { run: { runId: "run" }, cost: { label: "Total AI credits", amount: 4_000_000_000, partial: false, detail: "Review sub-sessions" }, durationMs: 5000 },
     rated: 1,
     useful: 1,
     opportunityCount: 1,
@@ -55,6 +56,8 @@ test("Agent reviews model comparison renders its columns, totals, actions and es
     assert.match(html, /3 proposals → 2 distinct → 2 kept/);
     assert.match(html, /aria-label="Filter findings by model&lt;&amp;"[^>]*><span class="ar-chip"[^>]*>model&lt;&amp;<\/span>/);
     assert.match(html, /data-value="" aria-pressed="true"/);
+    assert.match(html, /3 proposed · 2 published/);
+    assert.match(html, /<summary>1 vote-only<\/summary>.*data-action="agent-run-show" data-value="voted-on">&lt;other reviewer&#39;s finding&gt;/);
     assert.match(html, /<tr class="ar-total">/);
     assert.equal((html.match(/<td colspan="2"/g) ?? []).length, 2);
 });
