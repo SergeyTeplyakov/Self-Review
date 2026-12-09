@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -64,17 +64,23 @@ async function startServer(f: Awaited<ReturnType<typeof fixture>>, instanceId: s
 type Sample = { kind: string; offset: number | null; at: number };
 
 // Measure against the pane's initial top, so a changed header cannot hide screen-relative movement.
-async function watchAnchor(page: Page, target?: { selector: string; offset: number }) {
+// The "focused-editor" target follows whichever comment editor has keyboard focus, so a replaced editor is still measured.
+async function watchAnchor(page: Page, target?: { selector: string; offset: number } | "focused-editor") {
     await page.evaluate(({ anchor, target }) => {
         const main = document.querySelector<HTMLElement>("#main");
         if (!main) throw new Error("Main content pane is missing.");
         const paneTop = main.getBoundingClientRect().top;
         const samples: Array<{ kind: string; offset: number | null; at: number }> = [];
         let renders = 0;
-        const locate = () => target ? main.querySelector(target.selector)
+        const focusedEditor = () => {
+            const el = document.activeElement;
+            return el instanceof HTMLTextAreaElement && el.dataset.composer && main.contains(el) ? el : null;
+        };
+        const locate = () => target === "focused-editor" ? focusedEditor()
+            : target ? main.querySelector(target.selector)
             : [...main.querySelectorAll("tr.row td.code")].find((td) => td.textContent === anchor);
         // Position and observe one live DOM; a remote locator can be detached by a queued refresh before evaluation.
-        if (target) {
+        if (target && target !== "focused-editor") {
             const cell = locate();
             if (!cell) throw new Error("Discussion anchor is missing.");
             main.scrollTop += cell.getBoundingClientRect().top - paneTop - target.offset;
@@ -511,5 +517,88 @@ test("background layout changes preserve visible evidence, screen position and e
         await settle(f, page, anchor);
         assert.ok(await link.evaluate((el) => el === document.activeElement),
             "keyboard focus stays on the same link in the same message");
+    });
+});
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+// Gives a comment editor keyboard focus with a draft and a backward selection, then adds lines far above it and next
+// above it. Each refresh must show the new lines while the editor keeps its screen coordinate, draft, focus and selection.
+async function editorKeepsItsPlace(t: TestContext, instanceId: string,
+    focusEditor: (page: Page, f: Fixture, url: string) => Promise<Record<string, string>>) {
+    const browser = await launch();
+    if (!browser) {
+        t.skip("No Chromium-based browser is available.");
+        return;
+    }
+    const f = await fixture();
+    const server = await startServer(f, instanceId);
+    t.after(async () => {
+        await browser.close().catch(() => undefined);
+        await server.close().catch(() => undefined);
+        await rm(f.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    });
+    const page = await browser.newPage({ viewport: { width: 1000, height: 700 } });
+    const target = await focusEditor(page, f, server.url);
+    const draft = "Keep writing about this line";
+    await page.keyboard.type(draft);
+    const editor = () => page.evaluate(() => {
+        const el = document.activeElement;
+        if (!(el instanceof HTMLTextAreaElement)) return null;
+        const box = el.closest<HTMLElement>(".composer");
+        return {
+            value: el.value, start: el.selectionStart, end: el.selectionEnd, direction: el.selectionDirection,
+            kind: box?.dataset.kind ?? "", path: box?.dataset.path ?? "", line: box?.dataset.start ?? "",
+            revision: box?.dataset.revision ?? "", thread: box?.closest<HTMLElement>("[data-thread-id]")?.dataset.threadId ?? "",
+        };
+    });
+    await page.evaluate(() => (document.activeElement as HTMLTextAreaElement).setSelectionRange(5, 12, "backward"));
+    const expected = { value: draft, start: 5, end: 12, direction: "backward", kind: "", path: "", line: "", revision: "", thread: "", ...target };
+    assert.deepEqual(await editor(), expected);
+    const position = await watchAnchor(page, "focused-editor");
+    const [initial] = await position.samples();
+    const start = initial.offset;
+    assert.ok(start !== null && start > ANCHOR_OFFSET && start < 600, `the editor starts on screen at ${start}`);
+    // Lines are added far above the view, then also between the top of the view and the commented line.
+    const source = (near: boolean) => lines((l) => {
+        l[19] = "export const line20 = 2000;";
+        l[379] = "export const line380 = 38000;";
+        if (near) l.splice(245, 0, "// near 0", "// near 1", "// near 2");
+        l.splice(100, 0, ...Array.from({ length: 10 }, (_, i) => `// inserted ${i}`));
+    });
+    for (const near of [false, true]) {
+        await f.put(FILE, source(near));
+        await f.service.refresh(f.reviewId);
+        await settle(f, page, position);
+        assert.equal(await page.locator("#main tr.row.add td.code").filter({ hasText: /^\/\/ inserted \d$/ }).count(), 10,
+            "lines added far above the editor appear automatically");
+        assert.equal(await page.locator("#main tr.row.add td.code").filter({ hasText: /^\/\/ near \d$/ }).count(), near ? 3 : 0,
+            "lines added just above the editor appear automatically");
+        const samples = await position.samples();
+        assert.deepEqual(samples.filter((s) => s.offset === null || Math.abs(s.offset - start) > 1).slice(0, 10), [],
+            `the focused editor left its screen coordinate ${start} in ${samples.length} samples`);
+        assert.deepEqual(await editor(), expected, "the editor keeps its draft, focus, selection and original line");
+    }
+    await page.keyboard.type("X");
+    assert.equal((await editor())?.value, `${draft.slice(0, 5)}X${draft.slice(12)}`, "typing continues at the same selection");
+}
+
+test("an active line comment editor keeps its screen coordinate, draft, focus and selection when lines are added above it", { timeout: 300_000 }, async (t) => {
+    await editorKeepsItsPlace(t, "viewport-editor", async (page, f, url) => {
+        await openAnchor(page, url);
+        await page.locator("#main tr.row").filter({ has: page.locator("td.code", { hasText: ANCHOR }) }).locator("td.ln").nth(1).click();
+        await page.locator(`#main textarea[data-composer="line:${FILE}:new:250-250"]`).waitFor();
+        return { kind: "line", path: FILE, line: "250", revision: (await f.service.getReview(f.reviewId)).currentRevisionId ?? "" };
+    });
+});
+
+test("an active reply editor keeps its screen coordinate, draft, focus and selection when lines are added above its discussion", { timeout: 300_000 }, async (t) => {
+    await editorKeepsItsPlace(t, "viewport-reply", async (page, f, url) => {
+        const { thread } = await f.service.createThread(f.reviewId, {
+            kind: "line", path: FILE, side: "new", startLine: 250, endLine: 250, author: "agent", body: "A discussion to reply to.",
+        });
+        await openAnchor(page, url);
+        await page.locator(`#main [data-thread-id="${thread.threadId}"] textarea`).click();
+        return { thread: thread.threadId };
     });
 });
