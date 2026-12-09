@@ -1,7 +1,7 @@
 // @ts-check
 // Per-repository user settings, kept in the extension's user-local data and never written into the repository.
 import path from "node:path";
-import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import * as gitDefault from "./git-process.mjs";
 import { agentReviewDefaults, settingsPatch, isCommentConcurrency, isDeliveryMode, isRecord, ReviewError } from "../web/contracts.mjs";
@@ -138,25 +138,32 @@ async function checkoutFingerprint(repoRoot: string): Promise<string | null> {
     }
 }
 
-// Git rewrites its config through a lock file rename, so every change gives the file a new fingerprint.
+// Section names are case-insensitive; `[include]` and `[includeIf "..."]` read settings from other files.
+const configInclude = /^\s*\[\s*include(?:if)?\b/im;
+
+// The identity reads core.worktree and core.bare from the shared config files, so their contents
+// fingerprint it. An included file can change while they stay the same, so a config with an include is never cached.
+// Global and system config are not fingerprinted: core.worktree or core.bare there would apply to every repository.
 async function localFingerprint(checkout: string, commonDir: string): Promise<string | null> {
-    const parts = [checkout];
+    const parts: (string | null)[] = [checkout];
     for (const name of ["config", "config.worktree"]) {
         try {
-            const { ino, size, mtimeMs } = await stat(path.join(commonDir, name));
-            parts.push(`${ino}:${size}:${mtimeMs}`);
+            const text = await readFile(path.join(commonDir, name), "utf8");
+            if (configInclude.test(text)) return null;
+            parts.push(text);
         } catch (error) {
             if (!missingPath(error)) return null;
-            parts.push("missing");
+            parts.push(null);
         }
     }
-    return parts.join("\0");
+    return JSON.stringify(parts);
 }
 
 // The origin remote identifies a repository so a setting follows it across branches and worktrees;
 // without a remote the shared git directory stands in.
 // The remote is read every time. A remote-less identity costs three more Git processes, so
-// `localIdentities` keeps it while the .git entry and the shared config it came from are unchanged.
+// `localIdentities` keeps it while the .git entry and the shared config it came from are unchanged
+// and that config includes no other file.
 /** @param {string} repoRoot @param {import("../../types/contracts.js").GitRunner} [git] */
 async function resolveRepoIdentity(repoRoot: string, git: GitRunner, localIdentities?: LocalIdentities): Promise<RepoIdentity> {
     const remote = await git.runGit(repoRoot, ["config", "--get", "remote.origin.url"], { allowFail: true });

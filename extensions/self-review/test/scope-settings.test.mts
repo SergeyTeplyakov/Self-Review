@@ -1122,6 +1122,26 @@ test("SettingsService reads a remote-less identity once until its Git metadata c
     assert.equal((await settings.get(checkout)).repoName, "renamed", "a new origin applies at once");
 });
 
+test("SettingsService rereads a remote-less identity whose Git config includes another file", async () => {
+    const { store } = fresh();
+    const settings = new SettingsService({ store });
+    for (const [form, key] of [["include", "include.path"], ["includeIf", "includeIf.onbranch:main.path"]]) {
+        const checkout = path.join(tmp, `identity-${form}`);
+        const included = path.join(tmp, `identity-${form}.gitconfig`);
+        const worktree = (name: string) => `[core]\n\tworktree = ${path.join(tmp, name).replace(/\\/g, "/")}\n`;
+        for (const name of ["first", "second", "third"]) await mkdir(path.join(tmp, `${form}-${name}`));
+        await runGit(tmp, ["init", "-q", "-b", "main", checkout]);
+        await writeFile(included, worktree(`${form}-first`));
+        await git(checkout, "config", key, included.replace(/\\/g, "/"));
+
+        assert.equal((await settings.get(checkout)).repoName, `${form}-first`);
+        await writeFile(included, worktree(`${form}-second`));
+        assert.equal((await settings.get(checkout)).repoName, `${form}-second`, `${form}: a change only in the included file is read`);
+        await writeFile(included, worktree(`${form}-third`));
+        assert.equal((await settings.update(checkout, { delivery: "batch" })).repoName, `${form}-third`, `${form}: an update reports the current name`);
+    }
+});
+
 test("SettingsService shares a choice between clones of the same remote", async () => {
     const { store } = fresh();
     const settings = new SettingsService({ store });
