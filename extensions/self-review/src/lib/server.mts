@@ -238,7 +238,7 @@ export async function startReviewServer({
         }
     };
     // Directory watchers also fire on reads (last-access), so only broadcast when mtime/size really changed.
-    const assetSignature = async () => (await Promise.all([...ASSET_FILES, "../browser-assets.json"].map((file) => stat(path.join(webRoot, file)).then(
+    const assetSignature = async () => (await Promise.all([...ASSET_FILES, "../browser-assets.json", "../version.json"].map((file) => stat(path.join(webRoot, file)).then(
         (s) => `${file}:${s.mtimeMs}:${s.size}`,
         () => `${file}:missing`,
     )))).join("|");
@@ -430,7 +430,7 @@ export async function startReviewServer({
                 return send(res, 200, await service.getSnapshot(reviewId, parts[1]));
             }
             if (parts[0] === "content" && parts.length === 2) {
-                return send(res, 200, await service.getFileContent(reviewId, parts[1], url.searchParams.get("path")));
+                return send(res, 200, await service.getRevisionContent(reviewId, parts[1], url.searchParams.get("path")));
             }
             if (parts[0] === "events" && parts.length === 1) {
                 res.writeHead(200, {
@@ -452,7 +452,7 @@ export async function startReviewServer({
         // The page names the review it is showing; after a scope switch an older page must not write into the new review.
         const pageReview = req.headers["x-mr-review"];
         if (pageReview !== undefined && pageReview !== reviewId) {
-            throw new HttpError(409, "conflict", "This canvas now shows a different review. Your comment was not saved; reload and try again.");
+            throw new HttpError(409, "conflict", "This canvas now shows a different review. Reload and try again.");
         }
         if (parts[0] === "comment-images" && parts.length === 1) {
             if (pageReview !== reviewId) throw new HttpError(409, "conflict", "Refresh the canvas before pasting an image.");

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import { cp, mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -69,6 +71,33 @@ for (const newType of ["directory", "file"] as const) {
         assert.equal(await readFile(newType === "directory" ? path.join(target, "child") : target, "utf8"), newContents);
     });
 }
+
+test("publishing removes obsolete files before exposing the new build identity", async (t) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "self-review-publish-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const staged = path.join(root, "staged");
+    const dist = path.join(root, "dist");
+    await mkdir(path.join(staged, "web"), { recursive: true });
+    await mkdir(path.join(dist, "web"), { recursive: true });
+    await writeFile(path.join(staged, "version.json"), "new");
+    await writeFile(path.join(dist, "version.json"), "old");
+    const obsolete = path.join(dist, "web", "obsolete.js");
+    await writeFile(obsolete, "old asset");
+    const remove = fs.rmSync;
+    const removal = t.mock.method(fs, "rmSync", (file: fs.PathLike, options?: fs.RmOptions) => {
+        if (file === obsolete) assert.equal(fs.readFileSync(path.join(dist, "version.json"), "utf8"), "old");
+        remove(file, options);
+    });
+    syncBuiltinESMExports();
+    try {
+        publishDirectory(staged, dist);
+        assert.equal(fs.existsSync(obsolete), false);
+        assert.equal(await readFile(path.join(dist, "version.json"), "utf8"), "new");
+    } finally {
+        removal.mock.restore();
+        syncBuiltinESMExports();
+    }
+});
 
 test("the installation-shaped distribution contains executable modules and all browser assets", async (t) => {
     const temporaryRoot = await mkdtemp(path.join(os.tmpdir(), "self-review-package-"));

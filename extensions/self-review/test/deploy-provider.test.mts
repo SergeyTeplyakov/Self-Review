@@ -1,11 +1,90 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { run, type Options } from "../scripts/deploy-provider.mjs";
+import { publishDirectory } from "../scripts/publish-distribution.mjs";
+
+// An installation that differs from the checkout's build, as before a real deployment.
+function oldInstallation(root: string): { install: string; dist: string; web: string } {
+    const install = path.join(root, "install");
+    const dist = path.join(install, "dist");
+    cpSync(path.join(process.cwd(), "extensions", "self-review", "dist"), dist, { recursive: true });
+    writeFileSync(path.join(dist, "version.json"), JSON.stringify({ buildId: "old" }));
+    writeFileSync(path.join(dist, "web", "styles.css"), "old styles");
+    writeFileSync(path.join(dist, "web", "obsolete.js"), "old only");
+    return { install, dist, web: path.join(dist, "web") };
+}
+
+const identity = (directory: string) => statSync(directory, { bigint: true }).ino;
+const stagingDirectories = (install: string) => readdirSync(install).filter((name) => name.startsWith(".self-review-deploy-"));
+
+test("deploy and restore publish into the watched installed directories", async (t) => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "self-review-deploy-test-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const { install, dist, web } = oldInstallation(root);
+    const data = path.join(root, "data");
+    mkdirSync(data);
+    const directories = [identity(dist), identity(web)];
+    // Like the provider's asset watcher; on Windows it blocks renaming the directory it watches.
+    const watcher = watch(web, { persistent: false }, () => {});
+    t.after(() => watcher.close());
+    const options: Options = { operation: "deploy", checkout: process.cwd(), install, data, backup: path.join(root, "backup"), receipt: path.join(root, "deploy.json") };
+    await run(options, () => {});
+    const built = path.join(process.cwd(), "extensions", "self-review", "dist");
+    assert.equal(readFileSync(path.join(dist, "version.json"), "utf8"), readFileSync(path.join(built, "version.json"), "utf8"));
+    assert.equal(readFileSync(path.join(web, "styles.css"), "utf8"), readFileSync(path.join(built, "web", "styles.css"), "utf8"));
+    assert.equal(existsSync(path.join(web, "obsolete.js")), false);
+    assert.deepEqual([identity(dist), identity(web)], directories);
+    assert.deepEqual(stagingDirectories(install), []);
+    await run({ ...options, operation: "restore", receipt: path.join(root, "restore.json") });
+    assert.equal(JSON.parse(readFileSync(path.join(dist, "version.json"), "utf8")).buildId, "old");
+    assert.equal(readFileSync(path.join(web, "styles.css"), "utf8"), "old styles");
+    assert.equal(readFileSync(path.join(web, "obsolete.js"), "utf8"), "old only");
+    assert.deepEqual([identity(dist), identity(web)], directories);
+    assert.deepEqual(stagingDirectories(install), []);
+});
+
+test("a failed installation restores the previous distribution, or keeps a verified copy when rollback fails", async (t) => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "self-review-deploy-test-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const { install, dist, web } = oldInstallation(root);
+    const data = path.join(root, "data");
+    mkdirSync(data);
+    type Receipt = { buildIdAfter: string; installedBefore: unknown; installedAfter: unknown; error: string };
+    const options: Options = { operation: "deploy", checkout: process.cwd(), install, data, backup: path.join(root, "backup"), receipt: path.join(root, "deploy.json") };
+    let calls = 0;
+    await assert.rejects(run(options, () => {}, (staged, target) => {
+        if (++calls === 1) {
+            renameSync(path.join(staged, "web", "styles.css"), path.join(target, "web", "styles.css"));
+            throw new Error("simulated publication failure");
+        }
+        publishDirectory(staged, target);
+    }), /simulated publication failure/);
+    assert.equal(calls, 2);
+    const rolledBack = JSON.parse(readFileSync(options.receipt, "utf8")) as Receipt;
+    assert.equal(rolledBack.buildIdAfter, "old");
+    assert.deepEqual(rolledBack.installedAfter, rolledBack.installedBefore);
+    assert.equal(readFileSync(path.join(web, "obsolete.js"), "utf8"), "old only");
+    assert.deepEqual(stagingDirectories(install), []);
+
+    const failed = { ...options, backup: path.join(root, "backup-2"), receipt: path.join(root, "deploy-2.json") };
+    await assert.rejects(run(failed, () => {}, (staged, target) => {
+        if (staged.endsWith("rollback")) throw new Error("simulated rollback failure");
+        publishDirectory(staged, target);
+        throw new Error("simulated publication failure");
+    }), /rollback failed; previous distribution remains at/);
+    const receipt = JSON.parse(readFileSync(failed.receipt, "utf8")) as Receipt;
+    assert.match(receipt.error, /simulated publication failure; simulated rollback failure/);
+    const previous = /remains at (.+): simulated publication failure/.exec(receipt.error)?.[1];
+    assert.ok(previous && existsSync(previous));
+    assert.equal(readFileSync(path.join(previous, "web", "obsolete.js"), "utf8"), "old only");
+    assert.equal(JSON.parse(readFileSync(path.join(previous, "version.json"), "utf8")).buildId, "old");
+    assert.deepEqual(stagingDirectories(install), [path.basename(path.dirname(previous))]);
+});
 
 test("deploy, verify and restore preserve data and record manifests", async (t) => {
     const root = mkdtempSync(path.join(os.tmpdir(), "self-review-deploy-test-"));
@@ -101,9 +180,10 @@ test("reports concurrent data changes in the receipt", async (t) => {
     mkdirSync(data);
     cpSync(path.join(process.cwd(), "extensions", "self-review", "dist"), path.join(install, "dist"), { recursive: true });
     const options: Options = { operation: "deploy", checkout: process.cwd(), install, data, backup: path.join(root, "backup"), receipt: path.join(root, "receipt.json") };
-    await assert.rejects(run(options, () => { writeFileSync(path.join(data, "settings.json"), "concurrent"); }), /Data directory changed/);
-    const receipt = JSON.parse(readFileSync(options.receipt, "utf8")) as { dataChanged: boolean; dataBefore: unknown; dataAfter: unknown };
+    await assert.rejects(run(options, () => { writeFileSync(path.join(data, "settings.json"), "concurrent"); }), /Data directory changed during operation: added settings\.json/);
+    const receipt = JSON.parse(readFileSync(options.receipt, "utf8")) as { dataChanged: boolean; dataChanges: unknown; dataBefore: unknown; dataAfter: unknown };
     assert.equal(receipt.dataChanged, true);
+    assert.deepEqual(receipt.dataChanges, { added: ["settings.json"], removed: [], modified: [] });
     assert.notDeepEqual(receipt.dataBefore, receipt.dataAfter);
 });
 

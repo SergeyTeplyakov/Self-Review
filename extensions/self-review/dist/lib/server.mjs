@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("ce3895ea7aa8674c177b8ddcf9a0dd8abd04b22ece4cf2db11a5b50c86bb693a");
+__selfReviewAssertBuild("3a1eee0fb0a3a60578f792e48799baa9a7d84c9d2addd10d9e9b6d8cba67cbdf");
 // Per-canvas-instance loopback HTTP server: static UI + JSON API + SSE change feed.
 // Bound to 127.0.0.1 on an ephemeral port; every /api call needs the per-instance token,
 // and POSTs need it as a header (cross-origin pages cannot set it without a preflight we never answer).
@@ -183,7 +183,7 @@ export async function startReviewServer({ instanceId, getReviewId, service, deli
         }
     };
     // Directory watchers also fire on reads (last-access), so only broadcast when mtime/size really changed.
-    const assetSignature = async () => (await Promise.all([...ASSET_FILES, "../browser-assets.json"].map((file) => stat(path.join(webRoot, file)).then((s) => `${file}:${s.mtimeMs}:${s.size}`, () => `${file}:missing`)))).join("|");
+    const assetSignature = async () => (await Promise.all([...ASSET_FILES, "../browser-assets.json", "../version.json"].map((file) => stat(path.join(webRoot, file)).then((s) => `${file}:${s.mtimeMs}:${s.size}`, () => `${file}:missing`)))).join("|");
     let signature = await assetSignature();
     let assetTimer;
     const assetWatchers = [];
@@ -381,7 +381,7 @@ export async function startReviewServer({ instanceId, getReviewId, service, deli
                 return send(res, 200, await service.getSnapshot(reviewId, parts[1]));
             }
             if (parts[0] === "content" && parts.length === 2) {
-                return send(res, 200, await service.getFileContent(reviewId, parts[1], url.searchParams.get("path")));
+                return send(res, 200, await service.getRevisionContent(reviewId, parts[1], url.searchParams.get("path")));
             }
             if (parts[0] === "events" && parts.length === 1) {
                 res.writeHead(200, {
@@ -404,7 +404,7 @@ export async function startReviewServer({ instanceId, getReviewId, service, deli
         // The page names the review it is showing; after a scope switch an older page must not write into the new review.
         const pageReview = req.headers["x-mr-review"];
         if (pageReview !== undefined && pageReview !== reviewId) {
-            throw new HttpError(409, "conflict", "This canvas now shows a different review. Your comment was not saved; reload and try again.");
+            throw new HttpError(409, "conflict", "This canvas now shows a different review. Reload and try again.");
         }
         if (parts[0] === "comment-images" && parts.length === 1) {
             if (pageReview !== reviewId)

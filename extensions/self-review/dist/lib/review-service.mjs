@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("ce3895ea7aa8674c177b8ddcf9a0dd8abd04b22ece4cf2db11a5b50c86bb693a");
+__selfReviewAssertBuild("3a1eee0fb0a3a60578f792e48799baa9a7d84c9d2addd10d9e9b6d8cba67cbdf");
 // Review lifecycle: snapshots/revisions, threads, messages, delivery state, lessons.
 // Pure persistence + domain logic; agent delivery and HTTP live elsewhere.
 import { EventEmitter } from "node:events";
@@ -709,6 +709,8 @@ export class ReviewService extends EventEmitter {
                 return { write: false, value: null };
             if (!review)
                 throw notFound(`Review ${reviewId} not found.`);
+            const stored = JSON.stringify(review);
+            const previousCapturedAt = review.git?.capturedAt;
             const git = {
                 branch: snapshot.branch,
                 headCommit: snapshot.headCommit,
@@ -743,11 +745,18 @@ export class ReviewService extends EventEmitter {
             const moved = await this.relocateThreads(review, revisionId, snapshot.baseCommit, snapshot);
             if (isCurrent && !isCurrent())
                 return { write: false, value: null };
+            const value = { revisionId: revisionId, created, moved };
+            // Watchers refresh on events that change nothing, such as Windows access-time updates when
+            // another process only reads the checkout. Keep review.json byte-identical in that case.
+            if (!created && previousCapturedAt !== undefined &&
+                JSON.stringify({ ...review, git: { ...git, capturedAt: previousCapturedAt } }) === stored) {
+                return { write: false, value };
+            }
             if (created)
                 await this.store.writeSnapshot(reviewId, revisionId, { revisionId, ...snapshot });
             return {
                 review,
-                value: { revisionId: revisionId, created, moved },
+                value,
                 publication: isCurrent ? {
                     isCurrent,
                     discardedValue: null,
@@ -875,6 +884,22 @@ export class ReviewService extends EventEmitter {
         if (!matchesRevision(file, oldLines, lines))
             return { ...base, available: false, reason: "stale", stale: true };
         return { ...base, available: true, lines };
+    }
+    // The canvas keeps showing a revision's whole file after the working tree moves on, rebuilt from
+    // its immutable base and saved hunks, so a burst of edits never collapses the open file to its changes.
+    async getRevisionContent(reviewId, revisionId, filePath) {
+        const content = await this.getFileContent(reviewId, revisionId, filePath);
+        if (content.available || (!content.stale && content.reason !== "too-large"))
+            return content;
+        try {
+            const lines = await this.revisionLines(reviewId, content.revisionId, content.path);
+            return { revisionId: content.revisionId, path: content.path, available: true, lines };
+        }
+        catch (error) {
+            if (error instanceof ReviewError && error.code === "conflict")
+                return content;
+            throw error;
+        }
     }
     async buildAnchor(review, { kind, path: filePath, side, startLine, endLine, revisionId }) {
         if (kind === "overview")

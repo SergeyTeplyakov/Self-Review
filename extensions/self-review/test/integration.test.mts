@@ -1,4 +1,5 @@
 import { test, before, after } from "node:test";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -140,6 +141,25 @@ test("refresh after edits relocates the thread by content", async () => {
     assert.equal(required(thread.anchor).startLine, 10, "the original anchor is preserved");
 });
 
+test("refresh rewrites review.json only when the captured review changes", async () => {
+    const otherRepo = await mkdtemp(path.join(tmp, "unchanged-"));
+    await git(otherRepo, "init", "-q", "-b", "main");
+    await writeFile(path.join(otherRepo, "a.txt"), "base\n");
+    await git(otherRepo, "add", ".");
+    await git(otherRepo, "commit", "-q", "-m", "base");
+    await git(otherRepo, "branch", "tracked");
+    await writeFile(path.join(otherRepo, "a.txt"), "changed\n");
+    const id = await service.ensureReview({ repoPath: otherRepo, scope: "pending" });
+    const file = store.reviewFile(id);
+    const captured = await readFile(file, "utf8");
+    assert.deepEqual(await service.refresh(id), { revisionId: "r1", created: false, moved: 0 });
+    assert.equal(await readFile(file, "utf8"), captured);
+    await git(otherRepo, "branch", "-u", "tracked");
+    assert.deepEqual(await service.refresh(id), { revisionId: "r1", created: false, moved: 0 });
+    assert.deepEqual((await service.getReview(id)).git?.upstream, { name: "tracked", ahead: 0, behind: 0 });
+    assert.notEqual(await readFile(file, "utf8"), captured);
+});
+
 test("full-file content matches the revision and reports stale working trees", async () => {
     const content = availableContent(await service.getFileContent(reviewId, "r2", "a.cs"));
     assert.equal(content.lines.length, 23);
@@ -152,6 +172,15 @@ test("full-file content matches the revision and reports stale working trees", a
     await writeFile(path.join(repo, "a.cs"), original.replace("line 10 CHANGED", "line 10 EDITED"));
     try {
         assert.deepEqual(await service.getFileContent(reviewId, "r2", "a.cs"), { revisionId: "r2", path: "a.cs", available: false, reason: "stale", stale: true });
+        const shown = availableContent(await service.getRevisionContent(reviewId, "r2", "a.cs"));
+        assert.equal(shown.lines.length, 23, "the canvas keeps the revision's whole file");
+        assert.equal(shown.lines[12], "line 10 CHANGED");
+        await writeFile(path.join(repo, "a.cs"), original + "later\n".repeat(20001));
+        assert.deepEqual(await service.getFileContent(reviewId, "r2", "a.cs"), {
+            revisionId: "r2", path: "a.cs", available: false, reason: "too-large",
+        });
+        assert.deepEqual(availableContent(await service.getRevisionContent(reviewId, "r2", "a.cs")).lines, shown.lines,
+            "a larger live checkout does not hide a small captured revision");
     } finally {
         await writeFile(path.join(repo, "a.cs"), original);
     }
@@ -419,7 +448,9 @@ test("comment links use the browser launcher only for authenticated web URLs in 
         assert.equal((await request(port, { pathName: `${pathName}?t=${token}` })).status, 404);
         assert.equal((await post(body, { "X-MR-Token": "invalid" })).status, 403);
         assert.equal((await post(body, { Origin: "https://example.test" })).status, 403);
-        assert.equal((await post(body, { "X-MR-Review": "old-review" })).status, 409);
+        const stale = await post(body, { "X-MR-Review": "old-review" });
+        assert.equal(stale.status, 409);
+        assert.match(stale.text, /This canvas now shows a different review\. Reload and try again\./);
         for (const url of ["https://", "//example.test/path", "file:///temp/notes"]) {
             assert.equal((await post({ url })).status, 400);
         }
@@ -675,6 +706,95 @@ test("a completed UI-only rebuild hot reloads; partial writes and asset reads do
         assert.match((await request(port, { pathName: "/app.js" })).text, /\/\/ edited/);
     } finally {
         req?.destroy();
+        await server.close();
+    }
+});
+
+test("the final version marker retries incomplete publication through the real watcher", async () => {
+    const distribution = path.join(tmp, "manifest-first-dist");
+    const staged = path.join(tmp, "manifest-first-staged");
+    const signals = path.join(tmp, "publication-signals");
+    await cp(path.dirname(WEB_ROOT), distribution, { recursive: true });
+    await cp(distribution, staged, { recursive: true });
+    await mkdir(signals);
+    const webRoot = path.join(distribution, "web");
+    const originalStyle = await readFile(path.join(webRoot, "styles.css"), "utf8");
+    const originalVersion = await readFile(path.join(distribution, "version.json"), "utf8");
+    const marker = "/* version-marker retry */";
+    const lateAsset = "zz-unused-browser-module.mjs";
+    await appendFile(path.join(staged, "web", "styles.css"), `\n${marker}\n`);
+    await writeFile(path.join(staged, "web", lateAsset), "// emitted browser module not yet routed by this provider\n");
+    await updateAssetManifest(staged, [], ["styles.css", lateAsset]);
+    const publishedManifest = await readFile(path.join(staged, "browser-assets.json"), "utf8");
+    await writeFile(path.join(staged, "version.json"), JSON.stringify({ version: "0.0.0-fixture", buildId: "0123456789ab" }));
+    const id = await service.ensureReview({ repoPath: repo, base: "main" });
+    const logs: string[] = [];
+    const server = await startReviewServer({
+        instanceId: "publication-retry", getReviewId: () => id, service, delivery, webRoot,
+        log: (message) => { logs.push(message); },
+    });
+    const url = new URL(server.url);
+    const port = Number(url.port);
+    let seen = "";
+    const errors: Error[] = [];
+    const req = http.get({ host: "127.0.0.1", port, path: `/api/events?t=${url.searchParams.get("t")}` },
+        (res) => res.on("data", (chunk: Buffer) => { seen += chunk.toString("utf8"); }));
+    req.on("error", (error) => { errors.push(error); });
+    let publisher: ReturnType<typeof spawn> | undefined;
+    let exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }> | undefined;
+    try {
+        await waitFor(() => seen.includes("event: hello"), "publication watcher SSE hello");
+        const script = fileURLToPath(new URL("./publish-gated-fixture.mjs", import.meta.url));
+        const child = spawn(process.execPath, [script, staged, distribution, signals, lateAsset], {
+            stdio: ["ignore", "ignore", "pipe"], timeout: 30_000,
+        });
+        publisher = child;
+        let stderr = "";
+        let publisherError: Error | undefined;
+        child.stderr?.setEncoding("utf8");
+        child.stderr?.on("data", (text: string) => { stderr += text; });
+        child.once("error", (error) => { publisherError = error; });
+        exited = new Promise((resolve) => child.once("close", (code, signal) => resolve({ code, signal })));
+        const waitAtGate = (gate: string) => waitFor(async () => {
+            if (publisherError) throw publisherError;
+            if (child.exitCode !== null || child.signalCode !== null) {
+                throw new Error(`Publisher exited before ${gate}: ${stderr}`);
+            }
+            return readFile(path.join(signals, `${gate}.waiting`)).then(() => true, (error: unknown) => {
+                if (errorHasCode(error, "ENOENT")) return false;
+                throw error;
+            });
+        }, `publisher ${gate} gate`, 10_000);
+
+        await waitAtGate("asset");
+        assert.equal(await readFile(path.join(distribution, "browser-assets.json"), "utf8"), publishedManifest);
+        assert.match(await readFile(path.join(webRoot, "styles.css"), "utf8"), /version-marker retry/);
+        await assert.rejects(readFile(path.join(webRoot, lateAsset)), { code: "ENOENT" });
+        await waitFor(() => logs.some((message) => message.includes("keeping compatible browser assets") && message.includes(lateAsset)),
+            "watcher rejection of incomplete manifest-first publication", 10_000);
+        // Separate the known-asset writes, the unrouted file, and the final marker into distinct debounce windows.
+        await new Promise((resolve) => setTimeout(resolve, 750));
+        assert.equal((await request(port, { pathName: "/styles.css" })).text, originalStyle);
+        assert.doesNotMatch(seen, /event: assets/);
+
+        await writeFile(path.join(signals, "asset.release"), "");
+        await waitAtGate("version");
+        assert.match(await readFile(path.join(webRoot, lateAsset), "utf8"), /emitted browser module/);
+        assert.equal(await readFile(path.join(distribution, "version.json"), "utf8"), originalVersion);
+        await new Promise((resolve) => setTimeout(resolve, 750));
+        assert.doesNotMatch(seen, /event: assets/, "the unrouted file does not change the static-asset signature");
+        assert.equal((await request(port, { pathName: "/styles.css" })).text, originalStyle);
+
+        await writeFile(path.join(signals, "version.release"), "");
+        const result = await exited;
+        assert.equal(result.code, 0, stderr || `Publisher exited with signal ${result.signal}.`);
+        await waitFor(() => seen.includes("event: assets"), "version-only publication did not trigger an asset retry", 10_000);
+        assert.match((await request(port, { pathName: "/styles.css" })).text, /version-marker retry/);
+        assert.deepEqual(errors, []);
+    } finally {
+        req.destroy();
+        if (publisher && publisher.exitCode === null && publisher.signalCode === null) publisher.kill();
+        await exited;
         await server.close();
     }
 });

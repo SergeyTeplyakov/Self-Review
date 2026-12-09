@@ -5,10 +5,15 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { distributionBuildId, normalizeDistributionLineEndings } from "./distribution-fingerprint.mjs";
 import { publishDirectory } from "./publish-distribution.mjs";
+import { watcherDistribution } from "./watcher-fixture.mjs";
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../");
-const extensionRoot = path.join(repositoryRoot, "extensions", "self-review");
-const distributionRoot = path.join(extensionRoot, "dist");
+const fixtureIndex = process.argv.indexOf("--watcher-fixture");
+const fixture = fixtureIndex < 0 ? undefined : process.argv[fixtureIndex + 1];
+if (fixtureIndex >= 0 && (!fixture || fixture.startsWith("--"))) throw new Error("--watcher-fixture requires a fixture.");
+const distributionRoot = fixture ? watcherDistribution(repositoryRoot, fixture) : path.join(repositoryRoot, "extensions", "self-review", "dist");
+const sourceRoot = fixture ? path.join(path.dirname(distributionRoot), "source") : repositoryRoot;
+const extensionRoot = path.join(sourceRoot, "extensions", "self-review");
 const toolsDistributionRoot = path.join(repositoryRoot, ".build", "extensions", "self-review");
 const compiler = path.join(repositoryRoot, "node_modules", "typescript", "bin", "tsc");
 
@@ -43,7 +48,7 @@ function build(staged: string) {
         cpSync(path.join(extensionRoot, directory), path.join(staged, directory), { recursive: true });
     }
 
-    const marketplace: unknown = JSON.parse(readFileSync(path.join(repositoryRoot, ".github", "plugin", "marketplace.json"), "utf8"));
+    const marketplace: unknown = JSON.parse(readFileSync(path.join(sourceRoot, ".github", "plugin", "marketplace.json"), "utf8"));
     const selfReviewPlugin = isRecord(marketplace) && Array.isArray(marketplace.plugins)
         ? marketplace.plugins.find((plugin) => isRecord(plugin) && plugin.name === "self-review-canvas")
         : undefined;
@@ -97,12 +102,14 @@ try {
             throw new Error("Checkout distribution is missing or stale; run npm run build.");
         }
     } else {
-        cpSync(staged, stagedTools, { recursive: true });
-        const entry = path.join(stagingRoot, "extension.mjs");
-        copyFileSync(path.join(extensionRoot, "extension.mjs"), entry);
-        const toolsEntry = path.join(toolsDistributionRoot, "extension.mjs");
-        if (!existsSync(toolsEntry) || !readFileSync(entry).equals(readFileSync(toolsEntry))) renameSync(entry, toolsEntry);
-        publishDirectory(stagedTools, path.join(toolsDistributionRoot, "dist"));
+        if (!fixture) {
+            cpSync(staged, stagedTools, { recursive: true });
+            const entry = path.join(stagingRoot, "extension.mjs");
+            copyFileSync(path.join(extensionRoot, "extension.mjs"), entry);
+            const toolsEntry = path.join(toolsDistributionRoot, "extension.mjs");
+            if (!existsSync(toolsEntry) || !readFileSync(entry).equals(readFileSync(toolsEntry))) renameSync(entry, toolsEntry);
+            publishDirectory(stagedTools, path.join(toolsDistributionRoot, "dist"));
+        }
         publishDirectory(staged, distributionRoot);
     }
 } finally {
