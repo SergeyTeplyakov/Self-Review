@@ -362,7 +362,7 @@ export async function startReviewServer({ instanceId, getReviewId, service, deli
                 return send(res, 200, await service.getSnapshot(reviewId, parts[1]));
             }
             if (parts[0] === "content" && parts.length === 2) {
-                return send(res, 200, await service.getFileContent(reviewId, parts[1], url.searchParams.get("path")));
+                return send(res, 200, await service.getRevisionContent(reviewId, parts[1], url.searchParams.get("path")));
             }
             if (parts[0] === "events" && parts.length === 1) {
                 res.writeHead(200, {

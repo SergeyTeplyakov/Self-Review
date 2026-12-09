@@ -1156,7 +1156,7 @@ async function capture(
 
     // The Agent reviews model comparison and completed-run details.
     if (!only || only.includes("agent-reviews")) {
-        const runs = await checkAgentReviewsScenario(context, url, theme, !only || only.includes("agent-reviews"));
+        const runs = await checkAgentReviewsScenario(context, url, theme, !only || only.includes("agent-reviews"), notifyReviewChanged);
         await runs.close();
     }
 
@@ -1210,7 +1210,7 @@ async function capture(
     await context.close();
 }
 
-async function checkAgentReviewsScenario(context: BrowserContext, url: string, theme: "light" | "dark", saveScreenshot: boolean): Promise<Page> {
+async function checkAgentReviewsScenario(context: BrowserContext, url: string, theme: "light" | "dark", saveScreenshot: boolean, notifyReviewChanged: () => void): Promise<Page> {
     const runs = await context.newPage();
     runs.on("pageerror", (error) => console.error(`Agent reviews browser error: ${error.message}`));
     runs.on("console", (message) => {
@@ -1219,6 +1219,7 @@ async function checkAgentReviewsScenario(context: BrowserContext, url: string, t
     runs.on("response", (response) => {
         if (response.status() >= 400) console.error(`Agent reviews browser HTTP ${response.status()}: ${response.url()}`);
     });
+    let updatedCoverage = "";
     await runs.route("**/api/state", async (route) => {
         const response = await route.fetch();
         const json = await response.json() as { review: Parameters<typeof demoCompletedRun>[0] & { agentReviews?: unknown[]; threads: unknown[] } };
@@ -1228,6 +1229,7 @@ async function checkAgentReviewsScenario(context: BrowserContext, url: string, t
             ?? { ...currentRevision, revisionId: "r0" };
         if (!json.review.revisions.some((revision) => revision.revisionId === previousRevision.revisionId)) json.review.revisions.push(previousRevision);
         const demo = demoCompletedRun(json.review, previousRevision.revisionId);
+        if (updatedCoverage) demo.run.results[0]!.summary = updatedCoverage;
         json.review.agentReviews = [demo.run];
         json.review.threads = [...json.review.threads, ...demo.threads];
         await route.fulfill({ response, json });
@@ -1239,6 +1241,26 @@ async function checkAgentReviewsScenario(context: BrowserContext, url: string, t
     await nav(runs, "agent-comments");
     await runs.locator('.ar-run[data-run="demo-complete"] .ar-dense-models').filter({ hasText: "14 proposals → 9 distinct → 6 kept" }).waitFor();
     assert.equal(await runs.locator('.ar-run-state[data-state="fixing"]').innerText(), "Fixes in progress");
+    const contribution = runs.locator('tr[data-model="mai-code-2"] .ar-contribution');
+    assert.match(await contribution.innerText(), /6 proposed · 5 published/);
+    await contribution.getByText("1 vote-only").click();
+    const second = runs.locator('tr[data-model="gpt-6.2-sol"] .ar-contribution');
+    await second.locator("summary").click();
+    for (const [id, reviewers] of [["demo-finding-lenient", 1], ["demo-finding-past-date", 2]] as const) {
+        const selector = `[data-action="agent-run-show"][data-value="${id}"]`;
+        assert.equal(await runs.locator(`.ar-contribution ${selector}`).count(), reviewers);
+        const voteButton = second.locator(selector);
+        await voteButton.focus();
+        updatedCoverage = `Additional coverage for ${id}.`;
+        notifyReviewChanged();
+        await runs.getByText(updatedCoverage, { exact: true }).waitFor({ state: "attached" });
+        assert.ok(await voteButton.evaluate((el) => el === document.activeElement), "changed markup keeps the vote-only button focused in the same reviewer row");
+    }
+    await runs.keyboard.press("Enter");
+    assert.equal(await runs.locator(".ar-detail").getAttribute("data-thread-id"), "demo-finding-past-date");
+    await runs.locator('.ar-issue[data-value="demo-finding-past-date"]').click();
+    await contribution.getByText("1 vote-only").click();
+    await second.locator("summary").click();
     assert.equal(await runs.locator(".ar-critcounts").innerText(), "Criticality: 1 High · 1 Medium · 4 Low");
     assert.equal(await runs.locator('.ar-issue[data-value="demo-finding-timeout"] .ar-tag[data-criticality="high"]').innerText(), "Criticality: High");
     assert.match(await runs.locator(".ar-run-toolbar .ar-rerun").innerText(), /^Rerun on r\d+$/);
@@ -1510,7 +1532,7 @@ try {
                 console.log(`${theme}:`);
                 const context = await newScreenshotContext(browser, theme);
                 try {
-                    await checkAgentReviewsScenario(context, server.url, theme, captureScenario);
+                    await checkAgentReviewsScenario(context, server.url, theme, captureScenario, () => service.changed(reviewId, "agent-review"));
                 } finally {
                     await context.close();
                 }

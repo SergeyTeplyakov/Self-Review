@@ -817,6 +817,62 @@ test("agent run view distinguishes fix reports, resolution, rating source and di
     assert.equal(runDetail(reviewFixture(), state), null);
 });
 
+test("completed run separates shared proposals from vote-only findings and missing records from zero", () => {
+    const state: AgentRunState = { runId: "", filter: "all", model: "", selected: "" };
+    const models = ["a", "b", "voter"];
+    const evidence = { source: "source", baseline: "base", validation: "checks" };
+    const votes = models.map((model) => ({ model, decision: "agree" as const, rationale: "checked", discussion: "" }));
+    const threads = [["a", "b"], ["a"], ["b"]].map((authors, index) => threadFixture({
+        threadId: `finding-${index}`,
+        agentReview: { runId: "run", model: authors[0]!, revisionId: "r1", assessment: "confirmed", severity: "required",
+            category: "bug", evidence, votes, contributions: authors.map((model) => ({ model, evidence, body: "problem" })) },
+    }));
+    const start = "2026-01-01T00:00:00Z";
+    const run: AgentReviewRun = { runId: "run", owner: "owner", claimPid: 0, state: "completed", createdAt: start, finishedAt: "2026-01-01T00:00:30Z",
+        models, focus: "both", intent: "", revisionId: "r1", protocol: "consensus-v1",
+        results: models.map((model) => {
+            const own = threads.filter((f) => f.agentReview!.contributions!.some((c) => c.model === model));
+            return { model, state: "completed", digest: "", threadIds: own.map((f) => f.threadId), candidates: own, finishedAt: start };
+        }),
+        consensus: [
+            { kind: "finding", sources: [{ model: "a", index: 0 }, { model: "b", index: 0 }], votes },
+            { kind: "finding", sources: [{ model: "a", index: 1 }], votes },
+            { kind: "finding", sources: [{ model: "b", index: 1 }], votes },
+            { kind: "ponytail", sources: [{ model: "voter", index: 0 }], votes },
+        ],
+        ponytailThreadId: "opportunity",
+    };
+    const view = required(runDetail(reviewFixture({ agentReviews: [run], threads: [...threads, threadFixture({ threadId: "opportunity" })] }), state));
+    assert.deepEqual(view.models.map((m) => [m.proposals, m.published, m.voteOnly?.map((f) => f.id)]), [
+        [2, 2, ["finding-2"]], [2, 2, ["finding-1"]], [0, 0, ["finding-0", "finding-1", "finding-2"]],
+    ]);
+    assert.deepEqual([view.findings.length, view.opportunityCount], [3, 1]);
+    assert.deepEqual([view.selectedRun.durationMs, view.models[2]?.reportMs, view.models[2]?.ms], [30_000, 0, null]);
+    const legacy = { ...run, results: [], consensus: undefined, finishedAt: undefined };
+    for (const f of threads) {
+        delete f.agentReview!.votes;
+        delete f.agentReview!.contributions;
+    }
+    const old = required(runDetail(reviewFixture({ agentReviews: [legacy], threads }), state));
+    const voter = old.models[2]!;
+    assert.deepEqual([voter.proposals, voter.published, voter.voteOnly, voter.reportMs, voter.credits, old.selectedRun.durationMs],
+        [null, null, null, null, null, null]);
+    const direct: AgentReviewRun = { ...legacy, protocol: undefined, results: run.results.map((r) => ({ ...r, candidates: undefined })) };
+    const proposed = (r: AgentReviewRun) => required(runDetail(reviewFixture({ agentReviews: [r], threads }), state)).models.map((m) => m.proposals);
+    assert.deepEqual(proposed(direct), [2, 2, 0], "legacy reports published each proposal directly");
+    assert.deepEqual(proposed({ ...direct, results: [{ ...direct.results[0]!, state: "failed" }] }), [null, null, null]);
+    assert.deepEqual(proposed({ ...direct, protocol: "consensus-v1" }), [null, null, null], "published IDs do not count rejected candidates");
+    const solo = { ...direct, results: [{ ...direct.results[0]!, threadIds: [threads[0]!.threadId] }, direct.results[2]!] };
+    const ballotless = required(runDetail(reviewFixture({ agentReviews: [solo], threads: [threads[0]!] }), state));
+    assert.deepEqual(ballotless.models[0]?.voteOnly, [], "the only author cannot have vote-only findings");
+    assert.equal(ballotless.models[2]?.voteOnly, null, "another author's finding requires this reviewer's ballot");
+    const failed: AgentReviewRun = { ...run, state: "failed", transport: "sessions",
+        sessions: { reviewers: { a: "session-a" } }, sessionUsage: { "session-a": { role: "reviewer", status: "unavailable", requestMs: [1200] } },
+        consensus: undefined, results: [{ ...run.results[0]!, state: "failed", finishedAt: "2026-01-01T00:00:20Z" }] };
+    const failure = required(runDetail(reviewFixture({ agentReviews: [failed] }), state));
+    assert.deepEqual([failure.models[0]?.reportMs, failure.models[0]?.ms, failure.selectedRun.durationMs], [null, 1200, 30_000]);
+});
+
 test("discussion totals retain closed and stale threads without treating replies or reports as new discussions", () => {
     const run: AgentReviewRun = { runId: "current", owner: "owner", claimPid: 0, state: "completed", revisionId: "r2",
         createdAt: "", models: ["a"], focus: "review", intent: "", results: [] };
