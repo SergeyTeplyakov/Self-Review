@@ -28,14 +28,14 @@ const transientRemovalErrors = new Set(["EBUSY", "EMFILE", "ENFILE", "ENOTEMPTY"
 
 // rm's own maxRetries applies again at every directory level, so a lasting lock d levels
 // deep costs (maxRetries + 1) ** d attempts. Retry the whole removal to keep the budget fixed.
-async function removeFixture(root: string, retries = 2, retryDelayMs = 100) {
+async function removeFixture(root: string) {
     for (let attempt = 1; ; attempt++) {
         try {
             return await rm(root, { recursive: true, force: true });
         } catch (error) {
             const code = error instanceof Error ? (error as NodeJS.ErrnoException).code : undefined;
-            if (attempt > retries || code === undefined || !transientRemovalErrors.has(code)) throw error;
-            await new Promise((resolve) => setTimeout(resolve, attempt * retryDelayMs));
+            if (attempt > 2 || code === undefined || !transientRemovalErrors.has(code)) throw error;
+            await new Promise((resolve) => setTimeout(resolve, attempt * 100));
         }
     }
 }
