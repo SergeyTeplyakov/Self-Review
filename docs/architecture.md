@@ -137,6 +137,7 @@ Start with the task, then follow that module to its focused check:
 | Change how inline Markdown is read, such as a finding title's code spans and links | [`markdown-inline.mts`](../extensions/self-review/src/web/markdown-inline.mts), shared by the renderer and view models | After `npm run build`, run [`scope-settings-ui.test.mts`](../extensions/self-review/test/scope-settings-ui.test.mts). |
 | Change a Discussion's labels, grouping, delivery notices, expansion, or actions | [`thread-view.mts`](../extensions/self-review/src/web/thread-view.mts) | After `npm run build`, run [`thread-view.test.mts`](../extensions/self-review/test/thread-view.test.mts). |
 | Change how background updates redraw the canvas or keep the reader's place | `render()`, `renderMain()`, and `loadState()` in [`app.ts`](../extensions/self-review/src/web/app.ts) | After `npm run build`, run `node --test .build/extensions/self-review/test/refresh-viewport.test.mjs` (needs Edge or Chrome). |
+| Change how a comment being written keeps its place when a background update changes the diff | `render()`, `pinComposers()`, `findLine()`, and `fileView()` in [`app.ts`](../extensions/self-review/src/web/app.ts) | After `npm run build`, run `node --test .build/extensions/self-review/test/refresh-editor.test.mjs` (needs Edge or Chrome). |
 
 `npm run scenario -- --scenario=agent-reviews` builds the runtime, then runs only
 the named screen's real-browser assertions in light and dark themes. It does not
