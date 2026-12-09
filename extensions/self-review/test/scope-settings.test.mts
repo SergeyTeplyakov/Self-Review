@@ -1142,6 +1142,46 @@ test("SettingsService rereads a remote-less identity whose Git config includes a
     }
 });
 
+test("SettingsService retries a remote-less identity after a transient Git lookup failure", async (t) => {
+    for (const lookup of ["core.worktree", "--is-bare-repository"]) {
+        for (const action of ["get", "update"]) {
+            await t.test(`${lookup} recovers on ${action}`, async () => {
+                const { store } = fresh();
+                const checkout = path.join(tmp, `identity-failure-${seq}`);
+                const elsewhere = path.join(tmp, `identity-recovered-${seq}`);
+                await runGit(tmp, ["init", "-q", "-b", "main", checkout]);
+                if (lookup === "core.worktree") {
+                    await mkdir(elsewhere);
+                    await git(checkout, "config", "core.worktree", elsewhere);
+                } else {
+                    await git(checkout, "config", "core.bare", "true");
+                }
+                let fail = true;
+                const settings = new SettingsService({
+                    store,
+                    git: { runGit: async (cwd, args, options) => {
+                        if (fail && args.at(-1) === lookup) {
+                            fail = false;
+                            return { ok: false, stdout: "", stderr: "injected transient identity read failure" };
+                        }
+                        return runGit(cwd, args, options);
+                    } },
+                });
+                assert.equal((await settings.get(checkout)).repoName, path.basename(checkout), "the failed read retains the current-request fallback");
+                assert.equal(fail, false, "the identity lookup must hit the injected failure");
+                const recovered = action === "get"
+                    ? await settings.get(checkout)
+                    : await settings.update(checkout, { delivery: "batch" });
+                const expected = lookup === "core.worktree" ? path.basename(elsewhere) : ".git";
+                assert.equal(recovered.repoName, expected, "the next request must reread the recovered identity");
+                if (action === "update") {
+                    assert.deepEqual(Object.values((await store.readSettings()).repos).map((entry) => entry.name), [expected]);
+                }
+            });
+        }
+    }
+});
+
 test("SettingsService shares a choice between clones of the same remote", async () => {
     const { store } = fresh();
     const settings = new SettingsService({ store });

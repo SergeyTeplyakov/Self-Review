@@ -182,14 +182,16 @@ async function resolveRepoIdentity(repoRoot: string, git: GitRunner, localIdenti
     const common = await git.runGit(repoRoot, ["rev-parse", "--git-common-dir"], { allowFail: true });
     const dir = common.ok ? common.stdout.trim() : "";
     const root = dir ? path.resolve(repoRoot, dir) : path.resolve(repoRoot);
-    const fingerprint = checkout && dir ? await localFingerprint(checkout, root) : null;
+    let fingerprint = checkout && dir ? await localFingerprint(checkout, root) : null;
     let nameRoot = repoRoot;
     if (dir) {
         const worktree = await git.runGit(repoRoot, ["--git-dir", root, "config", "--path", "--default", "", "--get", "core.worktree"], { allowFail: true });
+        if (!worktree.ok) fingerprint = null;
         const configured = worktree.ok ? worktree.stdout.trim() : "";
         if (configured) nameRoot = path.resolve(root, configured);
         else {
             const bare = await git.runGit(repoRoot, ["--git-dir", root, "rev-parse", "--is-bare-repository"], { allowFail: true });
+            if (!bare.ok) fingerprint = null;
             if (bare.ok && bare.stdout.trim() === "true") nameRoot = root;
             else if (path.basename(root) === ".git" && root === path.resolve(repoRoot, ".git")) nameRoot = path.dirname(root);
         }
