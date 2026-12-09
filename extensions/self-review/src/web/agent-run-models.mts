@@ -63,7 +63,7 @@ export function agentRunModelsHtml(d: AgentRunModelsData, modelFilter: string, h
         const voteLabel = m.voteOnly === null ? "Vote-only: unknown" : `${m.voteOnly.length} vote-only`;
         const votes = m.voteOnly?.length
             ? `<details data-history-key="${esc(`ar-votes:${d.selectedRun.run.runId}:${m.model}`)}"><summary>${voteLabel}</summary>`
-                + m.voteOnly.map((f) => `<button type="button" class="link" data-action="agent-run-show" data-value="${esc(f.id)}">${esc(f.title)}</button>`).join("")
+                + m.voteOnly.map((f) => `<button type="button" class="link" data-run="${esc(d.selectedRun.run.runId)}" data-model="${esc(m.model)}" data-action="agent-run-show" data-value="${esc(f.id)}">${esc(f.title)}</button>`).join("")
                 + `</details>` : `<span>${voteLabel}</span>`;
         const contribution = `<div class="ar-contribution"><span>${m.proposals === null ? "Proposed: unknown" : `${m.proposals} proposed`} · `
             + `${m.published === null ? "Published: unknown" : `${m.published} published`}</span>${votes}</div>`;
