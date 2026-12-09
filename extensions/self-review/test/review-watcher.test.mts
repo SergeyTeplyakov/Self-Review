@@ -2,7 +2,7 @@ import { test } from "node:test";
 import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { readdirSync, writeFileSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -371,7 +371,8 @@ test("repeated dist rebuilds never publish transient uncommitted counts", async 
 test("checkout edits preserve review options and ignore output and Git noise", async (t) => {
     const f = await fixture(t);
     await f.watcher.setReview(f.id);
-    for (let i = 0; i < 5; i++) await writeFile(path.join(f.repo, "file.ts"), `changed ${i}\n`);
+    // Keep this burst in one event-loop turn so a slow write cannot let the watcher capture a partial burst.
+    for (let i = 0; i < 5; i++) writeFileSync(path.join(f.repo, "file.ts"), `changed ${i}\n`);
     await until(async () => (await f.service.getReview(f.id)).currentRevisionId === "r2");
     await delay(400);
     const review = await f.service.getReview(f.id);

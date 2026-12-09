@@ -1040,7 +1040,8 @@ function resetForReview() {
     state.collapsedThreads.clear();
     state.usefulnessUpdates.clear();
     state.fileFold.clear();
-    state.content.clear();
+    state.content = new Map<string, ContentEntry>();
+    contentLoads.clear();
     pruneImages(null);
     state.imageViews.clear();
     state.collapsedDirs = null;
@@ -1075,7 +1076,7 @@ function checkPullRequest(): void {
     }
     // A background status check keeps the page as it is instead of flashing the refresh indicator.
     quietLoad = true;
-    void loadState().catch(() => undefined);
+    void loadState({ background: true }).catch(() => undefined);
 }
 
 function archivedIds(review: Review | null): Set<string> {
@@ -1128,7 +1129,12 @@ function renderLoadStatus(): void {
     }
 }
 
-async function loadState() {
+// Set while a load the reader asked for is pending; its render rebuilds the main pane even when the markup is unchanged.
+let foregroundLoad = false;
+
+// A background load follows a server event or status poll; the reader did not ask for it.
+async function loadState(options: { background?: boolean } = {}) {
+    if (!options.background) foregroundLoad = true;
     clearTimeout(reloadTimer);
     reloadPending = false;
     if (loading) {
@@ -1147,7 +1153,8 @@ async function loadState() {
             const snapshot = !rev ? null : state.review?.reviewId !== data.review.reviewId || state.snapshot?.revisionId !== rev
                 ? parseSnapshot(await api("GET", `snapshot/${rev}`)) : state.snapshot;
             if (snapshot && snapshot.revisionId !== rev) throw new Error("Snapshot does not match the review revision.");
-            // An event received during either request invalidates the pair before it reaches the screen.
+            if (snapshot && snapshot !== state.snapshot && state.review?.reviewId === data.review.reviewId && !reloadAgain) await preloadContent(snapshot);
+            // An event received during any request invalidates the result before it reaches the screen.
             if (reloadAgain) continue;
             const reviewChanged = state.review?.reviewId !== data.review.reviewId;
             if (state.review && reviewChanged) resetForReview();
@@ -1175,7 +1182,9 @@ async function loadState() {
             state.agentReviewSuggestedModels = data.agentReviewSuggestedModels;
             if (data.session) state.busy = data.session.busy;
             restoreView();
-            render();
+            const background = !foregroundLoad;
+            foregroundLoad = false;
+            render({ background });
         } while (reloadAgain);
     }).catch((error: unknown) => {
         loadError = errorMessage(error);
@@ -1204,7 +1213,7 @@ function scheduleReload() {
         return;
     }
     // loadState already reports failures in the persistent status footer.
-    reloadTimer = window.setTimeout(() => loadState().catch(() => undefined), 120);
+    reloadTimer = window.setTimeout(() => loadState({ background: true }).catch(() => undefined), 120);
 }
 
 async function refreshReview(): Promise<void> {
@@ -1385,25 +1394,55 @@ function needsContent(file: DiffFile): boolean {
     return !file.binary && file.status !== "added" && file.status !== "deleted" && file.hunks.length > 0;
 }
 
+const contentLoads = new Map<string, Promise<void>>();
+
+function loadContent(rev: string, file: DiffFile): Promise<void> {
+    const reviewId = state.review?.reviewId;
+    const cache = state.content;
+    const key = `${rev}:${file.path}`;
+    const requestKey = JSON.stringify([reviewId, rev, file.path]);
+    let load = contentLoads.get(requestKey);
+    if (!load) {
+        cache.set(key, { status: "loading" });
+        load = api("GET", `content/${encodeURIComponent(rev)}?path=${encodeURIComponent(file.path)}`)
+            .then((data) => { cache.set(key, parseContent(data, file)); })
+            .catch((err: unknown) => { cache.set(key, { status: "unavailable", reason: errorMessage(err) }); })
+            .finally(() => {
+                if (contentLoads.get(requestKey) === load) contentLoads.delete(requestKey);
+            });
+        contentLoads.set(requestKey, load);
+    }
+    return load;
+}
+
+// A new revision of the open file loads its full text before it is shown, so the update renders once
+// instead of first collapsing the file to its changes and losing the reader's place.
+async function preloadContent(snapshot: Snapshot): Promise<void> {
+    const reviewId = state.review?.reviewId;
+    while (!reloadAgain && state.review?.reviewId === reviewId) {
+        const view = state.view;
+        if (view.type !== "file") return;
+        const file = snapshot.files.find((f) => f.path === view.path);
+        if (!file || !needsContent(file) || state.content.get(`${snapshot.revisionId}:${file.path}`)?.status === "ready") return;
+        await loadContent(snapshot.revisionId, file);
+        if (state.view.type === "file" && state.view.path === view.path) return;
+    }
+}
+
 function contentEntry(file: DiffFile): ContentEntry {
     const rev = state.snapshot?.revisionId;
     if (!rev) return { status: "unavailable", reason: "missing" };
     const key = `${rev}:${file.path}`;
-    let entry = state.content.get(key);
-    if (!entry) {
-        entry = { status: "loading" };
-        state.content.set(key, entry);
-        api("GET", `content/${encodeURIComponent(rev)}?path=${encodeURIComponent(file.path)}`)
-            .then((data) => { state.content.set(key, parseContent(data, file)); })
-            .catch((err: unknown) => { state.content.set(key, { status: "unavailable", reason: errorMessage(err) }); })
-            .finally(() => {
-                if (state.view.type === "file" && state.view.path === file.path && !state.dragging) {
-                    render();
-                    revealPendingJump();
-                }
-            });
-    }
-    return entry ?? { status: "loading" };
+    const cache = state.content;
+    const entry = state.content.get(key);
+    if (entry) return entry;
+    void loadContent(rev, file).then(() => {
+        if (state.content === cache && state.view.type === "file" && state.view.path === file.path && !state.dragging) {
+            render({ background: true });
+            revealPendingJump();
+        }
+    });
+    return state.content.get(key) ?? { status: "loading" };
 }
 
 function buildFullFile(file: DiffFile, lines: string[]): DiffFile {
@@ -1515,39 +1554,263 @@ const STATUS_LETTER: Record<DiffFile["status"], string> = { modified: "M", added
 
 // ---------- Rendering ----------
 
-function render() {
+// The reader's place: the visible discussion, evidence or code line and its position on screen.
+// Rows are matched by content and line number, since an update above them renumbers or re-renders them.
+type RowKey = { path: string; t: string; o: string; n: string; text: string };
+type ViewAnchor = {
+    view: string;
+    screenTop: number;
+    threadId?: string;
+    messageId?: string;
+    evidenceKey?: string;
+    row?: RowKey;
+};
+
+function rowKey(row: HTMLElement): RowKey | null {
+    const cells = row instanceof HTMLTableRowElement ? row.cells : null;
+    const path = row.closest<HTMLElement>("[data-file]")?.dataset.file;
+    if (!cells || cells.length < 4 || !path) return null;
+    const t = ["add", "del", "ctx"].find((c) => row.classList.contains(c)) ?? "";
+    return { path, t, o: cells[0].textContent ?? "", n: cells[1].textContent ?? "", text: cells[3].textContent ?? "" };
+}
+
+const ANCHOR_SELECTOR = ".file-section[data-file] tr.row, [data-thread-id], .msg[data-message-id], .finding-evidence[data-history-key]";
+let renderedView = "";
+// An anchor that could only be placed approximately, e.g. while the file shows only its changes; it is kept
+// until the reader scrolls, so the next render can return to the exact line.
+let heldAnchor: { anchor: ViewAnchor; scrollTop: number } | null = null;
+
+function captureAnchor(main: HTMLElement): ViewAnchor | null {
+    if (typeof main.getBoundingClientRect !== "function" || main.scrollTop <= 0) return null;
+    if (heldAnchor?.anchor.view === renderedView && heldAnchor.scrollTop === main.scrollTop) return heldAnchor.anchor;
+    heldAnchor = null;
+    const box = main.getBoundingClientRect();
+    const candidates = main.querySelectorAll<HTMLElement>(ANCHOR_SELECTOR);
+    let found: HTMLElement | null = null;
+    let top = 0;
+    for (let i = 0; i < candidates.length; i++) {
+        const el = candidates[i];
+        if (found && !found.contains(el)) break;
+        const rect = el.getBoundingClientRect();
+        if (!rect.height || rect.bottom <= box.top) continue;
+        if (rect.top >= box.bottom) break;
+        found = el;
+        top = rect.top;
+    }
+    if (!found) return null;
+    const anchor: ViewAnchor = { view: renderedView, screenTop: top };
+    if (found.dataset.historyKey) return { ...anchor, evidenceKey: found.dataset.historyKey };
+    if (found.dataset.messageId) return { ...anchor, messageId: found.dataset.messageId };
+    if (found.dataset.threadId) return { ...anchor, threadId: found.dataset.threadId };
+    const row = rowKey(found);
+    return row && { ...anchor, row };
+}
+
+// The rendered element for an anchor; exact when it is the same line or discussion, otherwise the nearest line.
+function findAnchor(main: HTMLElement, anchor: ViewAnchor): { el: HTMLElement; exact: boolean } | null {
+    if (anchor.evidenceKey) {
+        const el = main.querySelector<HTMLElement>(`.finding-evidence[data-history-key="${CSS.escape(anchor.evidenceKey)}"]`);
+        return el?.getBoundingClientRect().height ? { el, exact: true } : null;
+    }
+    if (anchor.messageId) {
+        const el = main.querySelector<HTMLElement>(`.msg[data-message-id="${CSS.escape(anchor.messageId)}"]`);
+        return el?.getBoundingClientRect().height ? { el, exact: true } : null;
+    }
+    if (anchor.threadId) {
+        const el = main.querySelector<HTMLElement>(`[data-thread-id="${CSS.escape(anchor.threadId)}"]`);
+        return el?.getBoundingClientRect().height ? { el, exact: true } : null;
+    }
+    const want = anchor.row;
+    const section = want && Array.from(main.querySelectorAll<HTMLElement>(".file-section[data-file]")).find((s) => s.dataset.file === want.path);
+    if (!want || !section) return null;
+    const distance = (o: string, n: string) => want.o && o ? Math.abs(Number(o) - Number(want.o))
+        : want.n && n ? Math.abs(Number(n) - Number(want.n)) : Infinity;
+    const rows = section.querySelectorAll<HTMLTableRowElement>("tr.row");
+    let best: { el: HTMLElement; rank: number; distance: number } | null = null;
+    for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        if (row.cells.length < 4) continue;
+        const o = row.cells[0].textContent ?? "";
+        const n = row.cells[1].textContent ?? "";
+        const sameText = row.cells[3].textContent === want.text;
+        if (sameText && o === want.o && n === want.n && row.classList.contains(want.t)) return { el: row, exact: true };
+        // Base line numbers stay put when lines are added above, so the same text at the same old line is the same line.
+        const rank = sameText && want.o && o === want.o ? 1 : sameText ? 2 : 3;
+        const d = distance(o, n);
+        if (!best || rank < best.rank || (rank === best.rank && d < best.distance)) best = { el: row, rank, distance: d };
+    }
+    return best && best.distance !== Infinity ? { el: best.el, exact: best.rank < 3 } : null;
+}
+
+function restoreAnchor(main: HTMLElement, anchor: ViewAnchor | null): void {
+    if (!anchor || anchor.view !== renderedView) return;
+    heldAnchor = null;
+    const match = findAnchor(main, anchor);
+    if (match) main.scrollTop += match.el.getBoundingClientRect().top - anchor.screenTop;
+    if (!match?.exact) heldAnchor = { anchor, scrollTop: main.scrollTop };
+}
+
+// Selected text in the main pane, kept by the code line or message each end is in and the text offset there,
+// since a redraw replaces the selected nodes.
+type SelectionKey = { row?: RowKey; messageId?: string; header?: "who" | "avatar"; originalThreadId?: string; evidenceKey?: string };
+type SelectionPoint = SelectionKey & { offset: number; atNodeStart: boolean };
+type ViewSelection = { view: string; anchor: SelectionPoint; focus: SelectionPoint };
+
+// The text that holds a selection end: a code line's code, or a message after its header, whose relative time changes.
+function selectionText(main: HTMLElement, key: SelectionKey): { box: HTMLElement; skip: Element | null } | null {
+    if (key.evidenceKey) {
+        const box = main.querySelector<HTMLElement>(`.finding-evidence[data-history-key="${CSS.escape(key.evidenceKey)}"]`);
+        return box ? { box, skip: null } : null;
+    }
+    if (key.originalThreadId) {
+        const box = main.querySelector<HTMLElement>(`[data-thread-id="${CSS.escape(key.originalThreadId)}"] .original pre`);
+        return box ? { box, skip: null } : null;
+    }
+    if (key.messageId) {
+        const message = main.querySelector<HTMLElement>(`.msg[data-message-id="${CSS.escape(key.messageId)}"]`);
+        if (key.header) {
+            const box = message?.querySelector<HTMLElement>(`.msg-head .${key.header}`);
+            return box ? { box, skip: null } : null;
+        }
+        const box = message;
+        return box && { box, skip: box.querySelector(".msg-head") };
+    }
+    const match = key.row && findAnchor(main, { view: renderedView, screenTop: 0, row: key.row });
+    const box = match?.exact && match.el instanceof HTMLTableRowElement ? match.el.cells[3] : null;
+    return box ? { box, skip: null } : null;
+}
+
+function selectionPoint(main: HTMLElement, node: Node, offset: number): SelectionPoint | null {
+    const el = node instanceof Element ? node : node.parentElement;
+    const message = el?.closest<HTMLElement>(".msg[data-message-id]");
+    const original = el?.closest<HTMLElement>(".original pre");
+    const evidence = el?.closest<HTMLElement>(".finding-evidence[data-history-key]");
+    const row = el?.closest<HTMLElement>(".file-section[data-file] tr.row");
+    const header = message && el?.closest<HTMLElement>(".msg-head .who, .msg-head .avatar");
+    const key: SelectionKey | null = message ? {
+        messageId: message.dataset.messageId,
+        ...(header ? { header: header.classList.contains("who") ? "who" : "avatar" } : {}),
+    } : original ? { originalThreadId: original.closest<HTMLElement>("[data-thread-id]")?.dataset.threadId }
+        : evidence ? { evidenceKey: evidence.dataset.historyKey }
+        : row ? { row: rowKey(row) ?? undefined } : null;
+    const box = header || message || original || evidence || (row instanceof HTMLTableRowElement ? row.cells[3] : null);
+    const skip = message && !header ? message.querySelector(".msg-head") : null;
+    if (!el || !key || !box || !main.contains(box) || !box.contains(el) || skip?.contains(el)) return null;
+    const range = document.createRange();
+    if (skip) range.setStartAfter(skip);
+    else range.setStart(box, 0);
+    range.setEnd(node, offset);
+    return { ...key, offset: range.toString().length, atNodeStart: offset === 0 };
+}
+
+function captureSelection(main: HTMLElement): ViewSelection | null {
+    const selection = typeof document.getSelection === "function" ? document.getSelection() : null;
+    if (!selection?.rangeCount || selection.isCollapsed || !selection.anchorNode || !selection.focusNode) return null;
+    const anchor = selectionPoint(main, selection.anchorNode, selection.anchorOffset);
+    const focus = anchor && selectionPoint(main, selection.focusNode, selection.focusOffset);
+    return anchor && focus ? { view: renderedView, anchor, focus } : null;
+}
+
+function selectionNode(main: HTMLElement, point: SelectionPoint): { node: Node; offset: number } | null {
+    const text = selectionText(main, point);
+    if (!text) return null;
+    const walker = document.createTreeWalker(text.box, NodeFilter.SHOW_TEXT);
+    let left = point.offset;
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (text.skip?.contains(node)) continue;
+        const length = node.textContent?.length ?? 0;
+        // A start at the next block must not become an end in the previous block, adding a selected newline.
+        if (left < length || (left === length && !point.atNodeStart)) return { node, offset: left };
+        left -= length;
+    }
+    return point.offset === 0 && !text.skip ? { node: text.box, offset: 0 } : null;
+}
+
+function restoreSelection(main: HTMLElement, saved: ViewSelection | null): void {
+    if (!saved || saved.view !== renderedView) return;
+    const anchor = selectionNode(main, saved.anchor);
+    const focus = anchor && selectionNode(main, saved.focus);
+    if (anchor && focus) document.getSelection()?.setBaseAndExtent(anchor.node, anchor.offset, focus.node, focus.offset);
+}
+
+type LinkFocus = { key: SelectionKey | null; href: string; text: string; index: number };
+type ActionFocus = { tag: string; data: [string, string | undefined][] } | { link: LinkFocus };
+
+function matchingFocusLinks(root: HTMLElement, link: Omit<LinkFocus, "index">): HTMLElement[] {
+    const box = link.key ? selectionText(root, link.key)?.box : root;
+    return box ? Array.from(box.querySelectorAll<HTMLElement>("a[href]"))
+        .filter((el) => el.getAttribute("href") === link.href && el.textContent === link.text) : [];
+}
+
+function captureActionFocus(root: HTMLElement): ActionFocus | null {
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement) || !root.contains(active)) return null;
+    if (active.dataset.action) return { tag: active.tagName, data: Object.entries(active.dataset) };
+    const href = active.tagName === "A" ? active.getAttribute("href") : null;
+    if (href === null) return null;
+    const link = { key: selectionPoint(root, active, 0), href, text: active.textContent ?? "" };
+    return { link: { ...link, index: matchingFocusLinks(root, link).indexOf(active) } };
+}
+
+function restoreActionFocus(root: HTMLElement, focus: ActionFocus | null): void {
+    if (!focus) return;
+    if ("link" in focus) {
+        matchingFocusLinks(root, focus.link)[focus.link.index]?.focus({ preventScroll: true });
+        return;
+    }
+    Array.from(root.querySelectorAll<HTMLElement>("[data-action]"))
+        .find((el) => el.tagName === focus.tag && focus.data.every(([key, value]) => el.dataset[key] === value))
+        ?.focus({ preventScroll: true });
+}
+
+// A background render follows an update the reader did not ask for, such as a new capture or loaded content;
+// it leaves the main pane alone when its markup is unchanged.
+function render(options: { background?: boolean } = {}) {
     const active = document.activeElement;
     const focusKey = active instanceof HTMLTextAreaElement ? active.dataset.composer : undefined;
     const selStart = active instanceof HTMLTextAreaElement ? active.selectionStart : null;
     const selEnd = active instanceof HTMLTextAreaElement ? active.selectionEnd : null;
+    const selDirection = active instanceof HTMLTextAreaElement ? active.selectionDirection : undefined;
     // Keep keyboard focus on a swipe or opacity slider across background re-renders.
     const imageControl = active instanceof HTMLInputElement && active.dataset?.imageControl
         ? `input[data-image-control="${CSS.escape(active.dataset.imageControl)}"][data-path="${CSS.escape(active.dataset.path ?? "")}"]` : "";
     const main = $("#main");
     if (!main) return;
     const scroll = main.scrollTop;
-    renderTop();
+    const anchor = captureAnchor(main);
+    const selection = focusKey || imageControl ? null : captureSelection(main);
+    const actionFocus = captureActionFocus(main);
+    renderTop(options.background);
     renderLoadStatus();
     renderBanner();
-    renderSide();
-    renderMain();
-    refreshDestinationPreviews();
-    const outsideReplies = outsideDraftRepliesHtml();
-    if (pinnedComposers.size || outsideReplies) {
-        main.insertAdjacentHTML("afterbegin", outsideReplies + [...pinnedComposers].map(([key, options]) =>
-            `<div class="thread"><div class="muted">Diff changed. This comment keeps its original location in ${esc(options.revisionId)}.</div>${composerHtml(key, options)}</div>`,
-        ).join(""));
+    renderSide(options.background);
+    if (!renderMain(options.background)) {
+        restoreAnchor(main, anchor);
+        refreshDestinationPreviews();
+        renderRuler();
+        syncAgentActivityTimer();
+        return;
     }
+    refreshDestinationPreviews();
+    const prefix = mainPrefixHtml();
+    if (prefix) main.insertAdjacentHTML("afterbegin", prefix);
+    renderedPrefix = prefix;
     paintImageDiffs();
     main.scrollTop = scroll;
+    const view = JSON.stringify(state.view);
+    if (anchor?.view !== view) heldAnchor = null;
+    renderedView = view;
+    restoreAnchor(main, anchor);
+    restoreSelection(main, selection);
     renderRuler();
     syncAgentActivityTimer();
-    if (imageControl) document.querySelector<HTMLElement>(imageControl)?.focus();
+    restoreActionFocus(main, actionFocus);
+    if (imageControl) document.querySelector<HTMLElement>(imageControl)?.focus({ preventScroll: true });
     if (focusKey) {
         const el = document.querySelector<HTMLTextAreaElement>(`textarea[data-composer="${CSS.escape(focusKey)}"]`);
         if (el) {
-            el.focus();
-            if (selStart != null) el.setSelectionRange(selStart, selEnd);
+            el.focus({ preventScroll: true });
+            if (selStart != null) el.setSelectionRange(selStart, selEnd, selDirection);
         }
     }
 }
@@ -1622,10 +1885,13 @@ function pullRequestPills(r: Review, scope: ReviewScope): { heading: string; loc
     return { heading: heading.join(""), localWork };
 }
 
-function renderTop() {
+let renderedTop = "";
+
+function renderTop(background = false) {
     const r = state.review;
     if (!r) return;
     const top = requiredElement("#top");
+    const actionFocus = captureActionFocus(top);
     const previousSettingsMenu = top.querySelector<HTMLDetailsElement>(".review-settings-menu");
     const active = document.activeElement;
     const activeInSettingsMenu = active instanceof HTMLElement && previousSettingsMenu?.contains(active);
@@ -1693,8 +1959,15 @@ function renderTop() {
     if (drafts) controls.push(`<span class="feedback-draft-count">${drafts} draft ${drafts === 1 ? "comment" : "comments"}</span>`);
     if (drafts) controls.push(`<button class="primary" data-action="submit-review" title="Send every draft comment to Copilot together, as one review"${state.submitting ? " disabled>Submitting…" : `>Submit review (${drafts})`}</button>`);
     if (controls.length) parts.push(`<div class="review-controls">${controls.join("")}</div>`);
-    top.innerHTML = parts.join("");
+    const markup = parts.join("");
+    if (background && markup === renderedTop) {
+        renderAgentActivity();
+        return;
+    }
+    top.innerHTML = markup;
+    renderedTop = markup;
     renderAgentActivity();
+    restoreActionFocus(top, actionFocus);
     if (toggleFocused) $('#top .agent-review-launch')?.focus();
     const settingsMenu = top.querySelector<HTMLDetailsElement>(".review-settings-menu");
     if (activeParallelismBadge) {
@@ -2103,7 +2376,7 @@ function agentRunHeadHtml(d: AgentRunDetail): string {
             : "")
         + (d.hasSimplification ? `<span title="${esc(d.reduction.detail)}">Simplification: ${esc(d.reduction.label)}</span>` : "")
         + `<span title="${esc(cost.detail)}">${esc(cost.label)}${cost.amount === null ? "" : `: ${esc(formatCredits(cost.amount))}`}</span>`
-        + (durationMs === null ? "" : `<span title="Wall-clock time from the request until the run finished">Duration: ${esc(formatDuration(durationMs))}</span>`)
+        + (durationMs !== null || d.complete ? `<span title="Wall-clock time from the request until the run finished">Duration: ${durationMs === null ? "unknown" : esc(formatDuration(durationMs))}</span>` : "")
         + stop + `</section>`
         + (run.error ? `<p class="err">${esc(run.error)}</p>` : "")
         + agentReviewDecisionsHtml(d.decisions)
@@ -2262,7 +2535,7 @@ function agentRunLogHtml(d: AgentRunDetail): string {
         + `<p><strong>Criticality</strong> rates the consequence if the finding is real and left unfixed: <strong>Critical</strong> for security exposure, data loss or corruption; <strong>High</strong> for a core workflow broken or silently wrong; <strong>Medium</strong> for a wrong result or disrupted workflow with a workaround; <strong>Low</strong> for minor friction or upkeep. `
         + `It is the median of the reviewers' ratings, using the less critical level for an even split. If any rating is missing or unknown, the finding is not rated. Findings are sorted by criticality within each merge priority. `
         + `<strong>Required / Optional</strong> is merge priority. <strong>Confidence</strong> is derived from the assessment and agreement, not the size of the consequence.</p>`
-        + `<p>Time is the working time of each sub-session: review, then discussion and voting. Tokens are not recorded.</p>`
+        + `<p>Vote-only findings were proposed by other reviewers. Expand the count to see which findings this reviewer voted to publish. Shared findings count once in the run total. Tokens are not recorded.</p>`
         + `<p>${d.findings.length} published; ${d.open} open; ${d.resolved} resolved; ${d.reported} fix reports, ${d.reportWithChecks} with verification notes. Ratings: ${esc(d.ratingSource)}. A reported fix is not an independently verified one.</p>`
         + `</details>`;
     return `<details class="ar-log" data-history-key="${esc(`ar-log:${run.runId}`)}"><summary>Review log · coverage, unpublished findings, setup and definitions</summary>`
@@ -2906,7 +3179,9 @@ function descriptionHtml(): string {
         + `</div>${d ? md(d.body) : `<div class="empty">No saved description. Descriptions are not generated automatically. Ask Copilot below to describe the purpose, behavior, scope, verification, and risks.</div>`}</div>`;
 }
 
-function renderSide(): void {
+let renderedSide = "";
+
+function renderSide(background = false): void {
     const r = state.review;
     if (!r) return;
     const files = state.snapshot?.files ?? [];
@@ -2933,48 +3208,76 @@ function renderSide(): void {
         const after = scopeOf(r) === "all" && r.git?.delivered?.separation === "separated" ? r.git.delivered.pullRequestNumber : null;
         html.push(`<div class="side-empty">${scopeOf(r) === "pending" ? "No uncommitted changes." : after ? `No changes after PR #${after}.` : "No changes against the base."}</div>`);
     }
-    requiredElement("#side").innerHTML = html.join("");
+    const markup = html.join("");
+    if (background && markup === renderedSide) return;
+    const side = requiredElement("#side");
+    const focus = captureActionFocus(side);
+    side.innerHTML = markup;
+    renderedSide = markup;
+    restoreActionFocus(side, focus);
 }
 
-function renderMain(): void {
-    const main = $("#main");
-    if (!main) return;
-    captureDestinationFormDrafts(main);
+// Markup for the main pane's view; a file or folder that is no longer part of the review falls back to the overview.
+function mainHtml(): string {
     if (state.view.type === "file") {
         const file = displayFile(state.view.path);
-        if (file) {
-            main.innerHTML = fileView(file, {}, threadViewContext("file"));
-            return;
-        }
+        if (file) return fileView(file, {}, threadViewContext("file"));
         state.view = { type: "overview" };
     }
     if (state.view.type === "folder") {
-        if (filesUnder(state.view.path).length) {
-            main.innerHTML = folderView(state.view.path, threadViewContext("folder"));
-            return;
-        }
+        if (filesUnder(state.view.path).length) return folderView(state.view.path, threadViewContext("folder"));
         state.view = { type: "overview" };
     }
     if (state.view.type === "history" && !latestCompletion()) state.view = { type: "overview" };
+    return state.view.type === "lessons" ? lessonsView() : state.view.type === "agent-comments" ? agentCommentsView()
+        : state.view.type === "history" ? historyView() : overviewView();
+}
+
+// Notes rendered above the view: unposted replies it does not show and comments whose diff location is gone.
+function mainPrefixHtml(): string {
+    return outsideDraftRepliesHtml() + [...pinnedComposers].map(([key, options]) =>
+        `<div class="thread"><div class="muted">Diff changed. This comment keeps its original location in ${esc(options.revisionId)}.</div>${composerHtml(key, options)}</div>`,
+    ).join("");
+}
+
+let renderedMain: string | null = null;
+let renderedPrefix = "";
+
+// Replaces the main pane and reports whether it did; a background render leaves unchanged markup in place,
+// so an update that changes nothing on screen keeps the reader's DOM, focus and selection untouched.
+function renderMain(background = false): boolean {
+    const main = $("#main");
+    if (!main) return false;
+    captureDestinationFormDrafts(main);
+    const html = mainHtml();
+    if (background && html === renderedMain && mainPrefixHtml() === renderedPrefix) return false;
+    renderedMain = html;
+    renderedPrefix = "";
     // Keep each fold's open state and its focused summary across background renders. An open fold stays open; a closed
     // one stays closed unless the page's default for it newly turns open, e.g. for a new draft or active finding.
     const folds = new Map(Array.from(main.querySelectorAll<HTMLDetailsElement>("details[data-history-key]"),
         (d) => [d.dataset.historyKey, { open: d.open, defaultOpen: d.dataset.defaultOpen === "true" }] as const));
     const focused = document.activeElement?.closest<HTMLDetailsElement>("details[data-history-key]");
     const focusedKey = focused && main.contains(focused) ? focused.dataset.historyKey : undefined;
+    const focusedVote = focusedKey?.startsWith("ar-votes:")
+        ? document.activeElement?.closest<HTMLElement>('[data-action="agent-run-show"]')?.dataset.value : undefined;
     // An agent finding row keeps keyboard focus too; its key is the finding's stable value.
     const focusedRow = document.activeElement?.closest<HTMLElement>(".ar-issue[data-value]");
     const focusedRowValue = focusedRow && main.contains(focusedRow) ? focusedRow.dataset.value : undefined;
-    main.innerHTML = state.view.type === "lessons" ? lessonsView() : state.view.type === "agent-comments" ? agentCommentsView()
-        : state.view.type === "history" ? historyView() : overviewView();
+    main.innerHTML = html;
     for (const details of Array.from(main.querySelectorAll<HTMLDetailsElement>("details[data-history-key]"))) {
         const fold = folds.get(details.dataset.historyKey);
         if (fold) details.open = fold.open || (details.dataset.defaultOpen === "true" && !fold.defaultOpen);
-        if (focusedKey && details.dataset.historyKey === focusedKey) details.querySelector("summary")?.focus();
+        if (focusedKey && details.dataset.historyKey === focusedKey) {
+            const button = focusedVote === undefined ? null
+                : details.querySelector<HTMLElement>(`[data-action="agent-run-show"][data-value="${CSS.escape(focusedVote)}"]`);
+            (button ?? details.querySelector("summary"))?.focus({ preventScroll: true });
+        }
     }
     if (focusedRowValue !== undefined) {
         main.querySelector<HTMLElement>(`.ar-issue[data-value="${CSS.escape(focusedRowValue)}"]`)?.focus({ preventScroll: true });
     }
+    return true;
 }
 
 type ComposerOptions = {
@@ -3091,7 +3394,7 @@ function composerHtml(key: string, {
     }
     const data = [
         `data-key="${esc(key)}"`,
-        `data-revision="${esc(composerRevisionId ?? "")}"`,
+        key.startsWith("reply:") ? "" : `data-revision="${esc(composerRevisionId ?? "")}"`,
         kind ? `data-kind="${kind}"` : "",
         path ? `data-path="${esc(path)}"` : "",
         side ? `data-side="${side}"` : "",
@@ -3351,12 +3654,12 @@ function messageHtml(view: MessageView): string {
                 + (l.savedTo ? ` <span class="muted mono">→ ${esc(l.savedTo)}</span>` : "")
                 + `${saveLessonButton(l, m.messageId, lesson.canSave)}</li>`;
         }).join("")}</ul></div>` : "")
-        + `</div>${findingEvidenceHtml(view.findingEvidence)}`;
+        + `</div>${findingEvidenceHtml(view.findingEvidence, m.messageId)}`;
 }
 
-function findingEvidenceHtml(view: ThreadView["findingEvidence"]): string {
+function findingEvidenceHtml(view: ThreadView["findingEvidence"], messageId: string): string {
     if (!view) return "";
-    return `<details class="finding-evidence"><summary>Evidence and verification</summary><dl>`
+    return `<details class="finding-evidence" data-history-key="evidence:${esc(messageId)}"><summary>Evidence and verification</summary><dl>`
         + view.sections.map((section) => `<dt>${section.label}</dt><dd>${section.text === null ? "Not recorded" : md(section.text)}</dd>`).join("")
         + `</dl>`
         + view.contributions.map((item) => `<section><strong>${esc(item.model)}</strong>`
@@ -3792,7 +4095,10 @@ function repaintImageDiffs(affects: (file: DiffFile) => boolean): void {
         repainted = true;
     }
     paintImageDiffs();
-    if (repainted) renderRuler();
+    if (repainted) {
+        renderedMain = "";
+        renderRuler();
+    }
 }
 
 function imageDiffHtml(file: DiffFile): string {
@@ -4995,7 +5301,7 @@ globalThis.addEventListener?.("resize", () => {
 setInterval(() => {
     if (!state.review || state.dragging) return;
     if (document.activeElement?.tagName === "TEXTAREA") renderTop();
-    else render();
+    else render({ background: true });
 }, 30000);
 
 // Pull request state changes on GitHub without any local event, so poll it while the canvas is on screen.
