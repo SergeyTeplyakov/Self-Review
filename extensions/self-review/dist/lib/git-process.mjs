@@ -1,10 +1,22 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("3a1eee0fb0a3a60578f792e48799baa9a7d84c9d2addd10d9e9b6d8cba67cbdf");
+__selfReviewAssertBuild("f78035d54be23908122eb0588ba254ad8cc590402a83a64e3e4ee5912ddd4fd4");
 // Read-only Git process boundary shared by repository capture and settings identity.
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 const FULL_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const OBJECT_ENV = { GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" };
+// Unlike Promise.all, fail only after every Git read has finished. A Git process that outlives the call keeps
+// its working directory busy, and on Windows that stops the checkout from being deleted.
+export async function allFinished(reads) {
+    const results = await Promise.allSettled(reads);
+    const values = [];
+    for (const result of results) {
+        if (result.status === "rejected")
+            throw result.reason;
+        values.push(result.value);
+    }
+    return values;
+}
 export async function readGitBlob(cwd, oid, maxBytes) {
     if (!FULL_OID.test(oid))
         throw new Error("Expected a full Git object ID.");

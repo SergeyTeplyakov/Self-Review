@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("3a1eee0fb0a3a60578f792e48799baa9a7d84c9d2addd10d9e9b6d8cba67cbdf");
+__selfReviewAssertBuild("f78035d54be23908122eb0588ba254ad8cc590402a83a64e3e4ee5912ddd4fd4");
 // Review lifecycle: snapshots/revisions, threads, messages, delivery state, lessons.
 // Pure persistence + domain logic; agent delivery and HTTP live elsewhere.
 import { EventEmitter } from "node:events";
