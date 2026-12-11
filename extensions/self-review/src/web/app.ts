@@ -1676,7 +1676,9 @@ function findLine(want: LinePlace, hunks: DiffHunk[], base: string): string | nu
     for (let h = 0; h < hunks.length; h++) {
         const rows = hunks[h].rows;
         for (let i = 0; i < rows.length; i++) {
-            if (rowLine(rows[i]) !== want.line) continue;
+            const committedAddition = want.base && base && want.base !== base && want.line.startsWith("add ")
+                && rows[i].t === "ctx" && `add ${rows[i].s}` === want.line;
+            if (rowLine(rows[i]) !== want.line && !committedAddition) continue;
             if (identity) {
                 if (`${rows[i].o ?? ""}` === identity) return `r${h}:${i}`;
                 continue;
