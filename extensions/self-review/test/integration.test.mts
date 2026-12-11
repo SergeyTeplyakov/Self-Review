@@ -1,11 +1,15 @@
 import { test, before, after } from "node:test";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile, readFile, realpath, cp, appendFile } from "node:fs/promises";
 import http from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { Delivery, ReviewService, SettingsService, Store, git as gitModule, runGit, startReviewServer } from "./modules.mjs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { Delivery, ReviewService, SettingsService, Store, git as gitModule, runGit, startReviewServer, loadWebAssets } from "./modules.mjs";
 import type { FileContent, ReviewMessage, ReviewService as ReviewServiceType, ReviewThread } from "../src/lib/review-service.mjs";
 import type { SendOptions } from "../src/lib/delivery.mjs";
 import type { Store as StoreType } from "../src/lib/store.mjs";
@@ -444,7 +448,9 @@ test("comment links use the browser launcher only for authenticated web URLs in 
         assert.equal((await request(port, { pathName: `${pathName}?t=${token}` })).status, 404);
         assert.equal((await post(body, { "X-MR-Token": "invalid" })).status, 403);
         assert.equal((await post(body, { Origin: "https://example.test" })).status, 403);
-        assert.equal((await post(body, { "X-MR-Review": "old-review" })).status, 409);
+        const stale = await post(body, { "X-MR-Review": "old-review" });
+        assert.equal(stale.status, 409);
+        assert.match(stale.text, /This canvas now shows a different review\. Reload and try again\./);
         for (const url of ["https://", "//example.test/path", "file:///temp/notes"]) {
             assert.equal((await post({ url })).status, 400);
         }
@@ -589,10 +595,95 @@ test("HTTP server enforces token/host/origin and delivers posted comments", asyn
     }
 });
 
-test("editing a web asset broadcasts 'assets' to open pages; serving the files does not", async () => {
-    const webCopy = path.join(tmp, "web-copy");
-    await cp(WEB_ROOT, webCopy, { recursive: true });
-    const server = await startReviewServer({ instanceId: "inst-assets", getReviewId: () => reviewId, service, delivery, webRoot: webCopy });
+test("replacing an installed client never changes the assets of a running provider, even on manual reload", async () => {
+    const distribution = path.join(tmp, "replacement-dist");
+    await cp(path.dirname(WEB_ROOT), distribution, { recursive: true });
+    const webRoot = path.join(distribution, "web");
+    const original = await readFile(path.join(webRoot, "app.js"), "utf8");
+    const id = await service.ensureReview({ repoPath: repo, base: "main" });
+    const webAssets = await loadWebAssets(webRoot);
+    const options = { instanceId: "replacement", getReviewId: () => id, service, delivery, webRoot, webAssets };
+    const server = await startReviewServer(options);
+    let laterServer: Awaited<ReturnType<typeof startReviewServer>> | undefined;
+    try {
+        await appendFile(path.join(distribution, "lib", "server.mjs"), "\n// incompatible provider\n");
+        await writeFile(path.join(webRoot, "app.js"), "// incompatible newer client\n");
+        const response = await request(Number(new URL(server.url).port), { pathName: "/app.js" });
+        assert.equal(response.status, 200);
+        assert.ok(response.text === original, "manual reload must serve the original compatible client");
+        await updateAssetManifest(distribution, ["lib/server.mjs"], ["app.js"]);
+        await assert.rejects(webAssets.refresh(), /Reload extensions in this session/);
+        assert.ok((await request(Number(new URL(server.url).port), { pathName: "/app.js" })).text === original);
+        laterServer = await startReviewServer({ ...options, instanceId: "later-canvas" });
+        assert.ok((await request(Number(new URL(laterServer.url).port), { pathName: "/app.js" })).text === original,
+            "a canvas opened after installation also uses the provider-startup snapshot");
+    } finally {
+        await laterServer?.close();
+        await server.close();
+    }
+});
+
+async function updateAssetManifest(distribution: string, providerFiles: string[], webFiles: string[]): Promise<void> {
+    const file = path.join(distribution, "browser-assets.json");
+    const manifest = JSON.parse(await readFile(file, "utf8")) as { provider: Record<string, string>; web: Record<string, string> };
+    for (const [section, root, files] of [
+        [manifest.provider, distribution, providerFiles],
+        [manifest.web, path.join(distribution, "web"), webFiles],
+    ] as const) {
+        for (const name of files) section[name] = createHash("sha256").update(await readFile(path.join(root, name))).digest("hex");
+    }
+    await writeFile(file, JSON.stringify(manifest));
+}
+
+async function replaceProviderDistribution(distribution: string): Promise<void> {
+    const file = path.join(distribution, "browser-assets.json");
+    const manifest = JSON.parse(await readFile(file, "utf8")) as {
+        providerBuildId?: string; provider: Record<string, string>; web: Record<string, string>;
+    };
+    const nextBuildId = "b".repeat(64);
+    for (const name of Object.keys(manifest.provider)) {
+        const module = path.join(distribution, name);
+        const contents = await readFile(module, "utf8");
+        if (manifest.providerBuildId) await writeFile(module, contents.replaceAll(manifest.providerBuildId, nextBuildId));
+    }
+    await appendFile(path.join(distribution, "lib", "server.mjs"), "\n// replacement provider\n");
+    await writeFile(path.join(distribution, "web", "app.js"), "// replacement client\n");
+    manifest.providerBuildId = nextBuildId;
+    await writeFile(file, JSON.stringify(manifest));
+    await updateAssetManifest(distribution, Object.keys(manifest.provider), Object.keys(manifest.web));
+}
+
+test("a loaded provider refuses a complete replacement before initial asset capture", async () => {
+    const distribution = path.join(tmp, "startup-replacement-dist");
+    await cp(path.dirname(WEB_ROOT), distribution, { recursive: true });
+    const loaded: typeof import("../src/lib/server.mjs") =
+        await import(pathToFileURL(path.join(distribution, "lib", "server.mjs")).href);
+    await replaceProviderDistribution(distribution);
+    const id = await service.ensureReview({ repoPath: repo, base: "main" });
+    await assert.rejects(async () => {
+        const server = await loaded.startReviewServer({
+            instanceId: "startup-replacement", getReviewId: () => id, service, delivery,
+            webRoot: path.join(distribution, "web"),
+        });
+        await server.close();
+    }, /Reload extensions in this session/);
+});
+
+test("provider imports reject a mixture of loaded module generations", async () => {
+    const distribution = path.join(tmp, "mixed-provider-dist");
+    await cp(path.dirname(WEB_ROOT), distribution, { recursive: true });
+    await import(pathToFileURL(path.join(distribution, "web", "contracts.mjs")).href);
+    await replaceProviderDistribution(distribution);
+    await assert.rejects(import(pathToFileURL(path.join(distribution, "lib", "server.mjs")).href),
+        /Reload extensions in this session/);
+});
+
+test("a completed UI-only rebuild hot reloads; partial writes and asset reads do not", async () => {
+    const distribution = path.join(tmp, "dev-dist");
+    await cp(path.dirname(WEB_ROOT), distribution, { recursive: true });
+    const webCopy = path.join(distribution, "web");
+    const id = await service.ensureReview({ repoPath: repo, base: "main" });
+    const server = await startReviewServer({ instanceId: "inst-assets", getReviewId: () => id, service, delivery, webRoot: webCopy });
     let req;
     try {
         const url = new URL(server.url);
@@ -607,11 +698,251 @@ test("editing a web asset broadcasts 'assets' to open pages; serving the files d
         assert.doesNotMatch(seen, /event: assets/, "reads of the assets are not changes");
 
         await appendFile(path.join(webCopy, "app.js"), "\n// edited\n");
+        await new Promise((r) => setTimeout(r, 700));
+        assert.doesNotMatch(seen, /event: assets/, "partial builds do not reload the page");
+        assert.doesNotMatch((await request(port, { pathName: "/app.js" })).text, /\/\/ edited/);
+        await updateAssetManifest(distribution, [], ["app.js"]);
         await waitFor(() => /event: assets/.test(seen), "assets event after an edit");
+        assert.match((await request(port, { pathName: "/app.js" })).text, /\/\/ edited/);
     } finally {
         req?.destroy();
         await server.close();
     }
+});
+
+test("the final version marker retries incomplete publication through the real watcher", async () => {
+    const distribution = path.join(tmp, "manifest-first-dist");
+    const staged = path.join(tmp, "manifest-first-staged");
+    const signals = path.join(tmp, "publication-signals");
+    await cp(path.dirname(WEB_ROOT), distribution, { recursive: true });
+    await cp(distribution, staged, { recursive: true });
+    await mkdir(signals);
+    const webRoot = path.join(distribution, "web");
+    const originalStyle = await readFile(path.join(webRoot, "styles.css"), "utf8");
+    const originalVersion = await readFile(path.join(distribution, "version.json"), "utf8");
+    const marker = "/* version-marker retry */";
+    const lateAsset = "zz-unused-browser-module.mjs";
+    await appendFile(path.join(staged, "web", "styles.css"), `\n${marker}\n`);
+    await writeFile(path.join(staged, "web", lateAsset), "// emitted browser module not yet routed by this provider\n");
+    await updateAssetManifest(staged, [], ["styles.css", lateAsset]);
+    const publishedManifest = await readFile(path.join(staged, "browser-assets.json"), "utf8");
+    await writeFile(path.join(staged, "version.json"), JSON.stringify({ version: "0.0.0-fixture", buildId: "0123456789ab" }));
+    const id = await service.ensureReview({ repoPath: repo, base: "main" });
+    const logs: string[] = [];
+    const server = await startReviewServer({
+        instanceId: "publication-retry", getReviewId: () => id, service, delivery, webRoot,
+        log: (message) => { logs.push(message); },
+    });
+    const url = new URL(server.url);
+    const port = Number(url.port);
+    let seen = "";
+    const errors: Error[] = [];
+    const req = http.get({ host: "127.0.0.1", port, path: `/api/events?t=${url.searchParams.get("t")}` },
+        (res) => res.on("data", (chunk: Buffer) => { seen += chunk.toString("utf8"); }));
+    req.on("error", (error) => { errors.push(error); });
+    let publisher: ReturnType<typeof spawn> | undefined;
+    let exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }> | undefined;
+    try {
+        await waitFor(() => seen.includes("event: hello"), "publication watcher SSE hello");
+        const script = fileURLToPath(new URL("./publish-gated-fixture.mjs", import.meta.url));
+        const child = spawn(process.execPath, [script, staged, distribution, signals, lateAsset], {
+            stdio: ["ignore", "ignore", "pipe"], timeout: 30_000,
+        });
+        publisher = child;
+        let stderr = "";
+        let publisherError: Error | undefined;
+        child.stderr?.setEncoding("utf8");
+        child.stderr?.on("data", (text: string) => { stderr += text; });
+        child.once("error", (error) => { publisherError = error; });
+        exited = new Promise((resolve) => child.once("close", (code, signal) => resolve({ code, signal })));
+        const waitAtGate = (gate: string) => waitFor(async () => {
+            if (publisherError) throw publisherError;
+            if (child.exitCode !== null || child.signalCode !== null) {
+                throw new Error(`Publisher exited before ${gate}: ${stderr}`);
+            }
+            return readFile(path.join(signals, `${gate}.waiting`)).then(() => true, (error: unknown) => {
+                if (errorHasCode(error, "ENOENT")) return false;
+                throw error;
+            });
+        }, `publisher ${gate} gate`, 10_000);
+
+        await waitAtGate("asset");
+        assert.equal(await readFile(path.join(distribution, "browser-assets.json"), "utf8"), publishedManifest);
+        assert.match(await readFile(path.join(webRoot, "styles.css"), "utf8"), /version-marker retry/);
+        await assert.rejects(readFile(path.join(webRoot, lateAsset)), { code: "ENOENT" });
+        await waitFor(() => logs.some((message) => message.includes("keeping compatible browser assets") && message.includes(lateAsset)),
+            "watcher rejection of incomplete manifest-first publication", 10_000);
+        // Separate the known-asset writes, the unrouted file, and the final marker into distinct debounce windows.
+        await new Promise((resolve) => setTimeout(resolve, 750));
+        assert.equal((await request(port, { pathName: "/styles.css" })).text, originalStyle);
+        assert.doesNotMatch(seen, /event: assets/);
+
+        await writeFile(path.join(signals, "asset.release"), "");
+        await waitAtGate("version");
+        assert.match(await readFile(path.join(webRoot, lateAsset), "utf8"), /emitted browser module/);
+        assert.equal(await readFile(path.join(distribution, "version.json"), "utf8"), originalVersion);
+        await new Promise((resolve) => setTimeout(resolve, 750));
+        assert.doesNotMatch(seen, /event: assets/, "the unrouted file does not change the static-asset signature");
+        assert.equal((await request(port, { pathName: "/styles.css" })).text, originalStyle);
+
+        await writeFile(path.join(signals, "version.release"), "");
+        const result = await exited;
+        assert.equal(result.code, 0, stderr || `Publisher exited with signal ${result.signal}.`);
+        await waitFor(() => seen.includes("event: assets"), "version-only publication did not trigger an asset retry", 10_000);
+        assert.match((await request(port, { pathName: "/styles.css" })).text, /version-marker retry/);
+        assert.deepEqual(errors, []);
+    } finally {
+        req.destroy();
+        if (publisher && publisher.exitCode === null && publisher.signalCode === null) publisher.kill();
+        await exited;
+        await server.close();
+    }
+});
+
+for (const previous of ["complete", "incomplete"] as const) {
+    test(`overlapping asset refreshes re-read the latest build after an earlier ${previous} capture`, async (t) => {
+        const distribution = path.join(tmp, `overlapping-${previous}`);
+        await cp(path.dirname(WEB_ROOT), distribution, { recursive: true });
+        const webRoot = path.join(distribution, "web");
+        const stylesheet = path.join(webRoot, "styles.css");
+        const assets = await loadWebAssets(webRoot);
+        const notifications: string[] = [];
+        assets.subscribe(() => { notifications.push(assets.get("styles.css").toString("utf8")); });
+        await writeFile(stylesheet, "/* earlier build */");
+        await updateAssetManifest(distribution, [], ["styles.css"]);
+        if (previous === "incomplete") await appendFile(stylesheet, "/* partial write */");
+
+        let captured = false;
+        let release!: () => void;
+        const paused = new Promise<void>((resolve) => { release = resolve; });
+        const originalReadFile = fs.promises.readFile;
+        const readSpy = t.mock.method(fs.promises, "readFile", async (...args: Parameters<typeof originalReadFile>) => {
+            const bytes = await originalReadFile(...args);
+            if (!captured && args[0] === stylesheet) {
+                captured = true;
+                await paused;
+            }
+            return bytes;
+        });
+        syncBuiltinESMExports();
+        const pending: Promise<unknown>[] = [];
+        try {
+            const first = Promise.allSettled([assets.refresh()]);
+            pending.push(first);
+            await waitFor(() => captured, "earlier snapshot captured before a newer build");
+            await writeFile(stylesheet, "/* latest build */");
+            await updateAssetManifest(distribution, [], ["styles.css"]);
+            const second = Promise.allSettled([assets.refresh()]);
+            pending.push(second);
+            release();
+            const [[earlier], [latest]] = await Promise.all([first, second]);
+            assert.equal(earlier.status, previous === "complete" ? "fulfilled" : "rejected");
+            if (earlier.status === "rejected") {
+                assert.ok(earlier.reason instanceof Error);
+                assert.match(earlier.reason.message, /build is incomplete \(styles\.css\)/);
+            }
+            assert.equal(latest.status, "fulfilled");
+            assert.equal(assets.get("styles.css").toString("utf8"), "/* latest build */");
+            assert.deepEqual(notifications, previous === "complete"
+                ? ["/* earlier build */", "/* latest build */"] : ["/* latest build */"]);
+        } finally {
+            release();
+            await Promise.all(pending);
+            readSpy.mock.restore();
+            syncBuiltinESMExports();
+        }
+    });
+}
+
+test("staggered canvas watchers notify every client of a shared compatible rebuild", async () => {
+    const distribution = path.join(tmp, "two-canvas-dist");
+    await cp(path.dirname(WEB_ROOT), distribution, { recursive: true });
+    const webRoot = path.join(distribution, "web");
+    const assets = await loadWebAssets(webRoot);
+    const id = await service.ensureReview({ repoPath: repo, base: "main" });
+    let releaseLater!: () => void;
+    const later = new Promise<void>((resolve) => { releaseLater = resolve; });
+    let stagger = false;
+    const options = { getReviewId: () => id, service, delivery, webRoot };
+    const first = await startReviewServer({ ...options, instanceId: "first-canvas", webAssets: assets });
+    const second = await startReviewServer({
+        ...options, instanceId: "second-canvas", webAssets: {
+            ...assets, refresh: async () => {
+                if (stagger) await later;
+                return assets.refresh();
+            },
+        },
+    });
+    const seen = ["", ""];
+    const errors: Error[] = [];
+    const requests = [first, second].map((server, index) => {
+        const url = new URL(server.url);
+        const req = http.get({ host: "127.0.0.1", port: url.port, path: `/api/events?t=${url.searchParams.get("t")}` },
+            (res) => res.on("data", (chunk: Buffer) => { seen[index] += chunk.toString("utf8"); }));
+        req.on("error", (error) => { errors.push(error); });
+        return req;
+    });
+    try {
+        await waitFor(() => seen.every((events) => events.includes("event: hello")), "both canvas connections");
+        stagger = true;
+        await appendFile(path.join(webRoot, "app.js"), "\n// shared rebuild\n");
+        await updateAssetManifest(distribution, [], ["app.js"]);
+        await waitFor(() => seen[0].includes("event: assets"), "first canvas rebuild");
+        releaseLater();
+        await waitFor(() => seen[1].includes("event: assets"), "second canvas rebuild after the first refresh settled");
+        for (const server of [first, second]) {
+            assert.match((await request(Number(new URL(server.url).port), { pathName: "/app.js" })).text, /shared rebuild/);
+        }
+        assert.deepEqual(errors, []);
+    } finally {
+        releaseLater();
+        for (const req of requests) req.destroy();
+        await first.close();
+        await second.close();
+    }
+});
+
+for (const build of ["complete", "incomplete", "incompatible"] as const) {
+    test(`opening a canvas reconciles a ${build} rebuild made with no canvases open`, async () => {
+        const distribution = path.join(tmp, `closed-canvas-${build}`);
+        await cp(path.dirname(WEB_ROOT), distribution, { recursive: true });
+        const webRoot = path.join(distribution, "web");
+        const webAssets = await loadWebAssets(webRoot);
+        const original = webAssets.get("app.js").toString("utf8");
+        const updated = `${original}\n// rebuilt while closed\n`;
+        await writeFile(path.join(webRoot, "app.js"), updated);
+        await updateAssetManifest(distribution, [], ["app.js"]);
+        if (build === "incomplete") await appendFile(path.join(webRoot, "app.js"), "// partial write\n");
+        if (build === "incompatible") {
+            await appendFile(path.join(distribution, "lib", "server.mjs"), "// changed provider\n");
+            await updateAssetManifest(distribution, ["lib/server.mjs"], []);
+        }
+        const id = await service.ensureReview({ repoPath: repo, base: "main" });
+        const logs: string[] = [];
+        const server = await startReviewServer({
+            instanceId: `closed-canvas-${build}`, getReviewId: () => id, service, delivery, webRoot, webAssets,
+            log: (message) => { logs.push(message); },
+        });
+        try {
+            const response = await request(Number(new URL(server.url).port), { pathName: "/app.js" });
+            assert.equal(response.status, 200);
+            assert.ok(response.text === (build === "complete" ? updated : original),
+                "first GET serves the latest complete compatible snapshot");
+            if (build !== "complete") assert.ok(logs.some((message) => message.includes("keeping compatible browser assets")));
+        } finally {
+            await server.close();
+        }
+    });
+}
+
+test("shared provider/browser dependencies require a provider reload", async () => {
+    const distribution = path.join(tmp, "shared-dist");
+    await cp(path.dirname(WEB_ROOT), distribution, { recursive: true });
+    const assets = await loadWebAssets(path.join(distribution, "web"));
+    await appendFile(path.join(distribution, "web", "contracts.mjs"), "\n// changed contract\n");
+    await updateAssetManifest(distribution, ["web/contracts.mjs"], ["contracts.mjs"]);
+    await assert.rejects(assets.refresh(), /Reload extensions in this session/);
+    assert.doesNotMatch(assets.get("contracts.mjs").toString("utf8"), /changed contract/);
 });
 
 test("review data never leaves the data root and the repo is untouched", async () => {

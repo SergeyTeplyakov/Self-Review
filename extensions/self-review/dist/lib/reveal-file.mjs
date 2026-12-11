@@ -1,3 +1,5 @@
+import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
+__selfReviewAssertBuild("3a1eee0fb0a3a60578f792e48799baa9a7d84c9d2addd10d9e9b6d8cba67cbdf");
 import { execFile, spawn } from "node:child_process";
 import { lstat, realpath, stat } from "node:fs/promises";
 import path from "node:path";

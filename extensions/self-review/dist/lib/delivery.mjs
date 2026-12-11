@@ -1,3 +1,5 @@
+import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
+__selfReviewAssertBuild("3a1eee0fb0a3a60578f792e48799baa9a7d84c9d2addd10d9e9b6d8cba67cbdf");
 // Delivers user review comments to the agent conversation and tracks their lifecycle:
 // saving -> queued -> processing -> replied | no-reply, or failed (retryable).
 import { randomUUID } from "node:crypto";
