@@ -1,3 +1,5 @@
+import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
+__selfReviewAssertBuild("f9190b37b1bd32bb425a0bf3a0f400653dd4779edb900824dccd55924c8285b1");
 import { appendFile, lstat, mkdir, readFile, realpath, readdir } from "node:fs/promises";
 import path from "node:path";
 import { ReviewError } from "../web/contracts.mjs";

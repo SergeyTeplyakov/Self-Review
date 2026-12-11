@@ -1,3 +1,5 @@
+import { assertProviderBuild as __selfReviewAssertBuild } from "./provider-build.mjs";
+__selfReviewAssertBuild("f9190b37b1bd32bb425a0bf3a0f400653dd4779edb900824dccd55924c8285b1");
 // Runtime guards are still required: disk, HTTP, and SDK inputs are not trusted by types.
 export class ReviewError extends Error {
     code;

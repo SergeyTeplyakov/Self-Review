@@ -1,3 +1,5 @@
+import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
+__selfReviewAssertBuild("f9190b37b1bd32bb425a0bf3a0f400653dd4779edb900824dccd55924c8285b1");
 import { randomUUID } from "node:crypto";
 import { isRecord } from "../web/contracts.mjs";
 import { CATEGORY_RULE, FINDING_SEVERITIES, CRITICALITY_VOTE_RULE, LINE_ESTIMATE_RULE, LEGACY_LINE_ESTIMATE_RULE, categoryFamily, estimatesLines, ponytailFindingRules } from "./agent-review.mjs";

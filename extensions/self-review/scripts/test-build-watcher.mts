@@ -1,4 +1,4 @@
-import { appendFile, cp, readFile, readdir, rm, stat } from "node:fs/promises";
+import { appendFile, cp, readFile, readdir, rm, stat, symlink } from "node:fs/promises";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import path from "node:path";
@@ -52,10 +52,12 @@ function waitFor(predicate: () => boolean, message: string, timeoutMs = 5000): P
     });
 }
 
-export async function checkBuildWatcher(fixtureRoot: string, afterAppend?: (styleFile: string) => void) {
+export async function checkBuildWatcher(fixtureRoot: string, beforeCleanup?: (styleFile: string) => void) {
     const fixtureDist = watcherDistribution(repositoryRoot, fixtureRoot);
+    const sourceRoot = path.join(fixtureRoot, "source");
     const webRoot = path.join(fixtureDist, "web");
     const styleFile = path.join(webRoot, "styles.css");
+    const sourceStyleFile = path.join(sourceRoot, "extensions", "self-review", "web", "styles.css");
     const store = new Store(path.join(fixtureRoot, "data"));
     const service = new ReviewService({ store });
     const settings = new SettingsService({ store });
@@ -81,8 +83,17 @@ export async function checkBuildWatcher(fixtureRoot: string, afterAppend?: (styl
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     let pump: Promise<void> | undefined;
     const events: string[] = [];
-
     await runWithCleanup(async () => {
+        for (const relative of [
+            "package.json", "tsconfig.node.json", "tsconfig.web.json",
+            path.join(".github", "plugin", "marketplace.json"),
+            path.join("extensions", "self-review"),
+        ]) await cp(path.join(repositoryRoot, relative), path.join(sourceRoot, relative), {
+            recursive: true,
+            filter: (file) => file !== path.join(extensionRoot, "dist"),
+        });
+        await symlink(path.join(repositoryRoot, "node_modules"), path.join(sourceRoot, "node_modules"),
+            process.platform === "win32" ? "junction" : "dir");
         await cp(path.join(extensionRoot, "dist"), fixtureDist, { recursive: true });
         server = await startReviewServer({
             instanceId: "build-watch-regression",
@@ -131,7 +142,7 @@ export async function checkBuildWatcher(fixtureRoot: string, afterAppend?: (styl
         assert.deepEqual((await Promise.all(liveFiles.map((file) => stat(file)))).map((file) => file.mtimeMs),
             originalStats.map((file) => file.mtimeMs), "an identical rebuild does not touch live files");
         const renderer = await readFile(path.join(webRoot, "app.js"), "utf8");
-        const rendererSource = await readFile(path.join(extensionRoot, "src", "web", "app.ts"), "utf8");
+        const rendererSource = await readFile(path.join(sourceRoot, "extensions", "self-review", "src", "web", "app.ts"), "utf8");
         const rendererMarker = "FOLDER_VIEW_ROW_BUDGET";
         if (!rendererSource.includes(rendererMarker) || !renderer.includes(rendererMarker)) {
             throw new Error("The generated browser asset does not contain the TypeScript renderer.");
@@ -143,13 +154,19 @@ export async function checkBuildWatcher(fixtureRoot: string, afterAppend?: (styl
         await new Promise((resolve) => setTimeout(resolve, 400));
 
         const previousAssetEvents = events.filter((event) => event === "assets").length;
-        await appendFile(styleFile, "\n");
-        afterAppend?.(styleFile);
+        assert.equal(previousAssetEvents, 0, "an identical build does not reload the canvas");
+        const marker = "/* changed source through the normal publisher */";
+        await appendFile(sourceStyleFile, `\n${marker}\n`);
+        await runBuild(fixtureRoot);
         await waitFor(
             () => events.filter((event) => event === "assets").length > previousAssetEvents,
             "The open canvas did not report an asset change after a build.",
         );
-        console.log("Verified asset hot reload remains active after rebuilding the watched distribution.");
+        const styles = await fetch(new URL("styles.css", server.url));
+        assert.equal(styles.status, 200);
+        assert.ok((await styles.text()).includes(marker), "the server serves the changed source after normal publication");
+        beforeCleanup?.(styleFile);
+        console.log("Verified identical rebuilds preserve live files and changed-source builds hot reload the served stylesheet.");
     }, [
         async () => {
             controller.abort();
@@ -157,6 +174,7 @@ export async function checkBuildWatcher(fixtureRoot: string, afterAppend?: (styl
             await server?.close();
             await pump?.catch(() => {});
         },
+        () => rm(path.join(sourceRoot, "node_modules"), { force: true }),
         // A lasting lock can prevent cleanup, but cannot strand edits in tracked output.
         () => removeFixture(fixtureRoot),
     ]);

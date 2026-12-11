@@ -1,11 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { Delivery, ReviewService, Store, runGit, startReviewServer } from "./modules.mjs";
+import { writeWorktreeFile } from "./worktree-write.mjs";
 
 const LINE_COUNT = 400;
 const FILE = "src/long.ts";
@@ -36,7 +37,8 @@ async function fixture() {
     await mkdir(path.join(repo, "src"), { recursive: true });
     const git = (...args: string[]) => runGit(repo, ["-c", "user.name=test", "-c", "user.email=test@example.invalid",
         "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", ...args]);
-    const put = (file: string, text: string) => writeFile(path.join(repo, ...file.split("/")), text);
+    // The panels' watchers capture while the test saves, so a save can meet Git diffing the same file.
+    const put = (file: string, text: string) => writeWorktreeFile(path.join(repo, ...file.split("/")), text);
     await git("init", "-q", "-b", "main");
     await put(FILE, lines());
     await git("add", ".");
@@ -503,7 +505,7 @@ test("background layout changes preserve visible evidence, screen position and e
             body: "Read the [reference](https://example.test/guide), then the same [reference](https://example.test/guide).",
         });
         const discussion = page.locator(`#main [data-thread-id="${thread.threadId}"]`);
-        const link = discussion.locator(`.msg[data-message-id="${thread.messages[0].messageId}"] a[data-markdown-link]`).nth(1);
+        const link = discussion.locator(`.msg[data-message-id="${thread.messages[0].messageId}"] a[data-external-link]`).nth(1);
         await link.focus();
         await f.service.addMessage(f.reviewId, thread.threadId, {
             author: "agent", body: "Another [reference](https://example.test/guide) in a different message.",
