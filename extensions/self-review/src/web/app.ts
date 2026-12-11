@@ -57,7 +57,7 @@ type DiffFile = FileStats & {
     hunks: DiffHunk[];
     full?: boolean;
 };
-type Snapshot = { revisionId: string; files: DiffFile[] };
+type Snapshot = { revisionId: string; baseCommit?: string | null; files: DiffFile[] };
 type ImageEntry =
     | { status: "loading" }
     | { status: "failed" }
@@ -487,7 +487,7 @@ function isThreadStatus(value: string): value is ThreadStatus {
 }
 
 function isSnapshot(value: unknown): value is Snapshot {
-    return isRecord(value) && typeof value.revisionId === "string"
+    return isRecord(value) && typeof value.revisionId === "string" && isOptionalString(value.baseCommit)
         && Array.isArray(value.files) && value.files.every(isDiffFile);
 }
 
@@ -1642,12 +1642,93 @@ function findAnchor(main: HTMLElement, anchor: ViewAnchor): { el: HTMLElement; e
     return best && best.distance !== Infinity ? { el: best.el, exact: best.rank < 3 } : null;
 }
 
+// Where a comment being written sits in a diff, so it can stay there after the diff changes. Unlike the reader's
+// place, it is only found again from unambiguous evidence, never by its new line number, which an identical line added
+// above can take: a line by its base line number while the diff keeps that base, otherwise by the lines next to it;
+// a change by its exact changed lines.
+type LinePlace = { line: string; o: string; base: string; above: string[]; below: string[] };
+const PLACE_CONTEXT = 3;
+const rowLine = (row: DiffRow) => `${row.t} ${row.s}`;
+const isLinePlace = (value: unknown): value is LinePlace => isRecord(value) && typeof value.line === "string"
+    && typeof value.o === "string" && typeof value.base === "string" && isStringArray(value.above) && isStringArray(value.below);
+const placeAbove = (rows: DiffRow[], i: number) => rows.slice(Math.max(0, i - PLACE_CONTEXT), i).reverse().map((row) => row.s);
+const placeBelow = (rows: DiffRow[], i: number) => rows.slice(i + 1, i + 1 + PLACE_CONTEXT).map((row) => row.s);
+// The commit whose lines the current diff's base line numbers count.
+const diffBase = () => state.snapshot?.baseCommit ?? "";
+
+function linePlace(hunk: DiffHunk, i: number, base: string): LinePlace {
+    return { line: rowLine(hunk.rows[i]), o: `${hunk.rows[i].o ?? ""}`, base, above: placeAbove(hunk.rows, i), below: placeBelow(hunk.rows, i) };
+}
+
+// The row key (`r<hunk>:<row>`) of a remembered line in a diff against `base`, or null when no row is unambiguously
+// that line.
+function findLine(want: LinePlace, hunks: DiffHunk[], base: string): string | null {
+    // A base line number names one line of the base, which lines added above do not change. When that line is deleted
+    // or replaced, an identical line elsewhere with the same neighbours is a different line, so nothing is found.
+    const identity = want.o && want.base && want.base === base ? want.o : "";
+    const agree = (wanted: string[], near: string[]) => {
+        let count = 0;
+        while (count < wanted.length && count < near.length && near[count] === wanted[count]) count++;
+        return count;
+    };
+    let best: { key: string; score: number } | null = null;
+    let tied = false;
+    for (let h = 0; h < hunks.length; h++) {
+        const rows = hunks[h].rows;
+        for (let i = 0; i < rows.length; i++) {
+            const committedAddition = want.base && base && want.base !== base && want.line.startsWith("add ")
+                && rows[i].t === "ctx" && `add ${rows[i].s}` === want.line;
+            if (rowLine(rows[i]) !== want.line && !committedAddition) continue;
+            if (identity) {
+                if (`${rows[i].o ?? ""}` === identity) return `r${h}:${i}`;
+                continue;
+            }
+            const score = agree(want.above, placeAbove(rows, i)) + agree(want.below, placeBelow(rows, i));
+            if (best && score === best.score) tied = true;
+            else if (!best || score > best.score) {
+                best = { key: `r${h}:${i}`, score };
+                tied = false;
+            }
+        }
+    }
+    return best && !tied && best.score >= Math.min(1, want.above.length + want.below.length) ? best.key : null;
+}
+
+const changeLines = (hunk: DiffHunk) => hunk.rows.filter((row) => row.t !== "ctx").map(rowLine);
+
+// The hunk key (`h<hunk>`) of a remembered change, or null unless exactly one change has the same changed lines.
+function findChange(want: string[], hunks: DiffHunk[]): string | null {
+    const found = hunks.flatMap((hunk, h) => {
+        const lines = hunk.gap ? [] : changeLines(hunk);
+        return lines.length && lines.length === want.length && lines.every((line, i) => line === want[i]) ? [`h${h}`] : [];
+    });
+    return found.length === 1 ? found[0] : null;
+}
+
+// Where an element starts on screen while any of it shows in the main pane.
+function visibleTop(main: HTMLElement, el: HTMLElement): number | null {
+    if (typeof main.getBoundingClientRect !== "function" || typeof el.getBoundingClientRect !== "function") return null;
+    const box = main.getBoundingClientRect();
+    const rect = el.getBoundingClientRect();
+    return rect.height && rect.bottom > box.top && rect.top < box.bottom ? rect.top : null;
+}
+
 function restoreAnchor(main: HTMLElement, anchor: ViewAnchor | null): void {
     if (!anchor || anchor.view !== renderedView) return;
     heldAnchor = null;
     const match = findAnchor(main, anchor);
     if (match) main.scrollTop += match.el.getBoundingClientRect().top - anchor.screenTop;
     if (!match?.exact) heldAnchor = { anchor, scrollTop: main.scrollTop };
+}
+
+// Puts the comment being written back where it was on screen, ahead of the reader's place; false when it is not showing.
+function keepEditorInPlace(main: HTMLElement, focusKey: string | undefined, editorTop: number | null): boolean {
+    if (!focusKey || editorTop === null) return false;
+    const editor = main.querySelector<HTMLTextAreaElement>(`textarea[data-composer="${CSS.escape(focusKey)}"]`);
+    if (!editor) return false;
+    heldAnchor = null;
+    main.scrollTop += editor.getBoundingClientRect().top - editorTop;
+    return true;
 }
 
 // Selected text in the main pane, kept by the code line or message each end is in and the text offset there,
@@ -1778,6 +1859,9 @@ function render(options: { background?: boolean } = {}) {
     if (!main) return;
     const scroll = main.scrollTop;
     const anchor = captureAnchor(main);
+    // The comment someone is writing stays at its place on screen when an update changes the view around it.
+    const editorTop = options.background && focusKey && active instanceof HTMLTextAreaElement && main.contains(active)
+        ? visibleTop(main, active) : null;
     const selection = focusKey || imageControl ? null : captureSelection(main);
     const actionFocus = captureActionFocus(main);
     renderTop(options.background);
@@ -1785,7 +1869,7 @@ function render(options: { background?: boolean } = {}) {
     renderBanner();
     renderSide(options.background);
     if (!renderMain(options.background)) {
-        restoreAnchor(main, anchor);
+        if (!keepEditorInPlace(main, focusKey, editorTop)) restoreAnchor(main, anchor);
         refreshDestinationPreviews();
         renderRuler();
         syncAgentActivityTimer();
@@ -1800,7 +1884,7 @@ function render(options: { background?: boolean } = {}) {
     const view = JSON.stringify(state.view);
     if (anchor?.view !== view) heldAnchor = null;
     renderedView = view;
-    restoreAnchor(main, anchor);
+    if (!keepEditorInPlace(main, focusKey, editorTop)) restoreAnchor(main, anchor);
     restoreSelection(main, selection);
     renderRuler();
     syncAgentActivityTimer();
@@ -3219,6 +3303,7 @@ function renderSide(background = false): void {
 
 // Markup for the main pane's view; a file or folder that is no longer part of the review falls back to the overview.
 function mainHtml(): string {
+    inlinePinnedComposers.clear();
     if (state.view.type === "file") {
         const file = displayFile(state.view.path);
         if (file) return fileView(file, {}, threadViewContext("file"));
@@ -3235,9 +3320,15 @@ function mainHtml(): string {
 
 // Notes rendered above the view: unposted replies it does not show and comments whose diff location is gone.
 function mainPrefixHtml(): string {
-    return outsideDraftRepliesHtml() + [...pinnedComposers].map(([key, options]) =>
-        `<div class="thread"><div class="muted">Diff changed. This comment keeps its original location in ${esc(options.revisionId)}.</div>${composerHtml(key, options)}</div>`,
-    ).join("");
+    return outsideDraftRepliesHtml() + [...pinnedComposers]
+        .filter(([key]) => !inlinePinnedComposers.has(key))
+        .map(([key, options]) => pinnedComposerHtml(key, options)).join("");
+}
+
+function pinnedComposerHtml(key: string, options: ComposerOptions, inline = false): string {
+    const note = `<div class="muted">Diff changed. This comment keeps its original location in ${esc(options.revisionId)}.</div>`;
+    // Beside its line the note follows the editor, so showing it does not move the editor.
+    return `<div class="thread">${inline ? composerHtml(key, options) + note : note + composerHtml(key, options)}</div>`;
 }
 
 let renderedMain: string | null = null;
@@ -3290,8 +3381,13 @@ type ComposerOptions = {
     endLine?: number;
     alwaysOpen?: boolean;
     revisionId?: string;
+    // Where an unsent line or change comment was written in the diff, so it can stay there after the diff changes.
+    line?: LinePlace;
+    change?: string[];
 };
 const pinnedComposers = new Map<string, ComposerOptions>();
+// Pinned comments the current main view shows in their place, so they are not repeated above the view.
+const inlinePinnedComposers = new Set<string>();
 const composerContexts = new Map<string, ComposerOptions>();
 const pinnedComposersKey = (reviewId: string) => `sr:${reviewId}:pinned-composers`;
 
@@ -3321,6 +3417,8 @@ function restorePinnedComposers(reviewId: string): void {
                 kind: options.kind, path: options.path, revisionId: options.revisionId, alwaysOpen: true,
                 side: options.side, startLine: options.startLine, endLine: options.endLine,
                 label: options.label, placeholder: options.placeholder,
+                line: isLinePlace(options.line) ? options.line : undefined,
+                change: isStringArray(options.change) ? options.change : undefined,
             });
         }
     } catch {
@@ -3329,6 +3427,23 @@ function restorePinnedComposers(reviewId: string): void {
 }
 
 function pinComposers(): void {
+    // Where a shown line or change comment sits in the diff it was written against.
+    const place = (d: DOMStringMap): Pick<ComposerOptions, "line" | "change"> => {
+        const file = d.path ? displayFile(d.path) : null;
+        if (!file) return {};
+        if (d.kind === "change") {
+            const hunk = file.hunks.find((hunk) => {
+                const range = hunk.gap ? null : hunkAnchorRange(hunk);
+                return range && d.key === `change:${file.path}:${range.side}:${range.startLine}-${range.endLine}`;
+            });
+            return hunk ? { change: changeLines(hunk) } : {};
+        }
+        const sel = state.selection;
+        const hunk = sel?.path === file.path ? file.hunks[sel.hunk] : undefined;
+        if (d.kind !== "line" || !sel || !hunk?.rows[sel.to]) return {};
+        const range = selectionRange(file, sel);
+        return d.key === `line:${file.path}:${range.side}:${range.startLine}-${range.endLine}` ? { line: linePlace(hunk, sel.to, diffBase()) } : {};
+    };
     const pin = (key: string, options: ComposerOptions): string | null => {
         if (pinnedComposers.has(key)) return null;
         const draft = getDraft(key);
@@ -3364,6 +3479,7 @@ function pinComposers(): void {
             kind: d.kind, path: d.path, side: d.side === "old" ? "old" : "new",
             startLine: d.start ? Number(d.start) : undefined, endLine: d.end ? Number(d.end) : undefined, revisionId: d.revision,
             label: box.querySelector(".label")?.textContent ?? "Comment on original selection", alwaysOpen: true,
+            ...place(d),
         });
         if (pinnedKey) {
             d.key = pinnedKey;
@@ -4196,10 +4312,23 @@ function fileView(
         html.push(`</section>`);
         return html.join("");
     }
+    // An unsent comment from an earlier diff stays in its place while its file, change or line is still shown.
+    const pinnedHere = new Map<string, string[]>();
+    for (const [key, options] of pinnedComposers) {
+        if (options.path !== file.path) continue;
+        const where = options.kind === "file" ? "file"
+            : options.kind === "change" && options.change ? findChange(options.change, file.hunks)
+            : options.kind === "line" && options.line ? findLine(options.line, file.hunks, diffBase()) : null;
+        if (!where) continue;
+        pinnedHere.set(where, [...pinnedHere.get(where) ?? [], key]);
+        inlinePinnedComposers.add(key);
+    }
+    const pinnedHtml = (where: string) => (pinnedHere.get(where) ?? []).map((key) => pinnedComposerHtml(key, pinnedComposers.get(key) ?? {}, true)).join("");
     html.push((placed.get("file") ?? []).map((t) => threadHtml(t, context)).join(""));
     if (file.oldMode !== file.newMode && (file.oldMode || file.newMode)) {
         html.push(`<div class="card muted">File mode: ${esc(file.oldMode ?? "(absent)")} to ${esc(file.newMode ?? "(absent)")}${file.typeChanged ? " (file type changed)" : ""}</div>`);
     }
+    html.push(pinnedHtml("file"));
     if (state.open.has(fileKey) || getDraft(fileKey) || state.pending.has(fileKey)) {
         html.push(`<div class="thread">${composerHtml(fileKey, { kind: "file", path: file.path, label: `Comment on ${file.path}`, alwaysOpen: true })}</div>`);
     }
@@ -4232,9 +4361,10 @@ function fileView(
                 : `<div class="hunk-head"><span class="h" title="${esc(hunk.header)}">${esc(hunk.header)}</span>${range ? `<button data-action="open" data-key="${esc(changeKey)}">Discuss this change</button>` : ""}</div>`);
         }
         const hunkThreads = placed.get(`h${h}`) ?? [];
+        const hunkPinned = pinnedHtml(`h${h}`);
         const showChangeComposer = Boolean(range && changeKey && (state.open.has(changeKey) || getDraft(changeKey) || state.pending.has(changeKey)));
-        if (hunkThreads.length || showChangeComposer) {
-            html.push(`<div class="hunk-threads">${hunkThreads.map((t) => threadHtml(t, context)).join("")}`
+        if (hunkThreads.length || hunkPinned || showChangeComposer) {
+            html.push(`<div class="hunk-threads">${hunkThreads.map((t) => threadHtml(t, context)).join("")}${hunkPinned}`
                 + (showChangeComposer && range && changeKey ? `<div class="thread">${composerHtml(changeKey, { kind: "change", path: file.path, side: range.side, startLine: range.startLine, endLine: range.endLine, label: `Discuss this change (${range.side === "old" ? "old " : ""}${lineLabel(range)})`, alwaysOpen: true })}</div>` : "")
                 + `</div>`);
         }
@@ -4251,10 +4381,11 @@ function fileView(
                 html.push(`<tr class="eof-note"><td colspan="3"></td><td>\\ No newline at end of file (${side})</td></tr>`);
             }
             const rowThreads = placed.get(`r${h}:${i}`) ?? [];
+            const rowPinned = pinnedHtml(`r${h}:${i}`);
             const composerHere = Boolean(sel && selRange && !state.dragging && sel.hunk === h && sel.to === i);
-            if (rowThreads.length || (composerHere && selRange)) {
+            if (rowThreads.length || rowPinned || (composerHere && selRange)) {
                 const lineKey = composerHere && selRange ? `line:${file.path}:${selRange.side}:${selRange.startLine}-${selRange.endLine}` : "";
-                html.push(`<tr class="inline"><td colspan="4">${rowThreads.map((t) => threadHtml(t, context)).join("")}`
+                html.push(`<tr class="inline"><td colspan="4">${rowThreads.map((t) => threadHtml(t, context)).join("")}${rowPinned}`
                     + (composerHere && selRange ? `<div class="thread">${composerHtml(lineKey, { kind: "line", path: file.path, side: selRange.side, startLine: selRange.startLine, endLine: selRange.endLine, label: `Comment on ${selRange.side === "old" ? "old " : ""}${lineLabel(selRange)}`, alwaysOpen: true })}</div>` : "")
                     + `</td></tr>`);
             }
