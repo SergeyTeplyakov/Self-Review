@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "./provider-build.mjs";
-__selfReviewAssertBuild("3a1eee0fb0a3a60578f792e48799baa9a7d84c9d2addd10d9e9b6d8cba67cbdf");
+__selfReviewAssertBuild("a3e433f261bdd9a9ec678406a9892478770b3b6f83b8d53298e8b33c7d8fe4ca");
 // Runtime guards are still required: disk, HTTP, and SDK inputs are not trusted by types.
 export class ReviewError extends Error {
     code;
@@ -12,6 +12,11 @@ export const DELIVERY_MODES = ["immediate", "batch", "ask"];
 export const COMMENT_CONCURRENCIES = [1, 2, 3, 4];
 export function isCommentConcurrency(value) {
     return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= COMMENT_CONCURRENCIES.length;
+}
+export const DEFAULT_COMMENT_CONCURRENCY = 4;
+// RepoSettings carries only the saved limit; the provider and canvas both resolve the default here.
+export function commentConcurrencyLimit(settings) {
+    return settings.commentConcurrency ?? DEFAULT_COMMENT_CONCURRENCY;
 }
 export const REVIEW_FOCUSES = ["review", "simplify", "both"];
 export const TRIAGE_MODES = ["auto", "required", "ask", "off"];

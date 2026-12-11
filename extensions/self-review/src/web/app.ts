@@ -1,7 +1,7 @@
 // Self review canvas client: renders the diff, inline threads, and composers; talks to the
 // per-instance loopback server with the token from the URL.
 import { createSettingsApi } from "./settings-api.mjs";
-import { isCriticality, isLineEstimate, isTriageMode, TRIAGE_MODES } from "./contracts.mjs";
+import { COMMENT_CONCURRENCIES, commentConcurrencyLimit, DEFAULT_COMMENT_CONCURRENCY, isCriticality, isLineEstimate, isTriageMode, TRIAGE_MODES } from "./contracts.mjs";
 import { REVIEW_COMMANDS, reviewCommandSuggestions } from "./review-commands.mjs";
 import { agentReviewsView, FINDING_SEVERITIES, findingApproval, isActiveAgentRun } from "./agent-reviews-view.mjs";
 import { agentRunView, CRITICALITY_LABELS, FIX_POLICY_LABELS, isAgentRunFilter } from "./agent-run-view.mjs";
@@ -1908,7 +1908,7 @@ function renderTop(background = false) {
     const processing = deliveries.filter(d => d?.state === "processing");
     const ready = processing.filter(d => d?.parallelPhase === "ready").length;
     const applying = processing.filter(d => d?.parallelPhase === "applying").length;
-    const limit = state.settings?.commentConcurrency ?? 1;
+    const limit = state.settings ? commentConcurrencyLimit(state.settings) : 1;
     const running = processing.length - ready - applying;
     const counts = queued || processing.length
         ? ` · comments: ${queued} queued · ${running} running${ready ? ` · ${ready} waiting to apply` : ""}${applying ? ` · ${applying} applying` : ""}`
@@ -2041,7 +2041,7 @@ function dialogHtml(): string {
         + `<button data-action="mapping-add">Add destination mapping</button></fieldset>`
         + `<fieldset class="choices"><legend>Send comments to Copilot</legend>${choicesHtml("delivery", DELIVERY_MODES, DELIVERY, d.delivery)}</fieldset>`
         + `<fieldset class="choices"><legend>Comment processing</legend><label>Concurrent comments <select name="commentConcurrency" aria-describedby="comment-concurrency-hint">${
-            [1, 2, 3, 4].map(n => `<option value="${n}"${n === (d.commentConcurrency ?? 1) ? " selected" : ""}>${n === 1 ? "1 (serial)" : n}</option>`).join("")
+            COMMENT_CONCURRENCIES.map(n => `<option value="${n}"${n === d.commentConcurrency ? " selected" : ""}>${n === 1 ? "1 (serial)" : n === DEFAULT_COMMENT_CONCURRENCY ? `${n} (default)` : n}</option>`).join("")
         }</select></label><p id="comment-concurrency-hint">2–4 comments can be analyzed together in this checkout. Only the coordinator edits, one change at a time. Follow-ups in the same thread wait their turn.</p></fieldset>`
         + (d.error ? `<div class="modal-error" role="alert">${esc(d.error)}</div>` : "")
         + `<div class="modal-actions"><button data-action="dialog-cancel"${d.saving ? " disabled" : ""}>Cancel</button>`
@@ -2087,7 +2087,7 @@ function openConfigure(opener: ConfigureDialog["opener"] = "configure") {
     const mappings = state.settings.instructionMappings.map((mapping) => ({ ...mapping }));
     state.dialog = {
         type: "configure", opener, autoSaveLearnedRules: autoSaveLearnedRules(), delivery: deliveryRepoMode(),
-        commentConcurrency: state.settings.commentConcurrency ?? 1,
+        commentConcurrency: commentConcurrencyLimit(state.settings),
         originalInstructionMappings: mappings.map((mapping) => ({ ...mapping })),
         instructionMappings: mappings,
         saving: false, error: "",
@@ -2101,7 +2101,7 @@ function closeConfigure() {
     const opener = state.dialog.type === "agent-review" ? state.dialog.opener ?? "agent-review" : state.dialog.opener;
     state.dialog = null;
     renderDialog();
-    const returnTo = opener === "configure-parallelism" && (state.settings?.commentConcurrency ?? 1) <= 1 ? "configure" : opener;
+    const returnTo = opener === "configure-parallelism" && (!state.settings || commentConcurrencyLimit(state.settings) <= 1) ? "configure" : opener;
     focusIn(`[data-action="${returnTo}"]`);
 }
 
@@ -3032,7 +3032,8 @@ async function saveConfigure(): Promise<void> {
         const mappingsChanged = JSON.stringify(d.instructionMappings) !== JSON.stringify(d.originalInstructionMappings);
         await updateSettings({
             autoSaveLearnedRules: d.autoSaveLearnedRules, delivery: d.delivery,
-            ...(d.commentConcurrency !== (state.settings?.commentConcurrency ?? 1) ? { commentConcurrency: d.commentConcurrency } : {}),
+            // Leaving the effective limit unchanged keeps an unsaved repository on the default.
+            ...(!state.settings || d.commentConcurrency !== commentConcurrencyLimit(state.settings) ? { commentConcurrency: d.commentConcurrency } : {}),
             ...(mappingsChanged ? {
                 instructionMappings: d.instructionMappings,
                 expectedInstructionMappings: d.originalInstructionMappings,

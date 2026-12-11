@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { AgentReview, Delivery, FindingOutcome, ReviewService, SettingsService, Store, runGit } from "./modules.mjs";
+import { AgentReview, commentConcurrencyLimit, Delivery, FindingOutcome, ReviewService, SettingsService, Store, runGit } from "./modules.mjs";
 import type { SendOptions } from "../src/lib/delivery.mjs";
 import { scriptedHost } from "./host-session-fake.mjs";
 
@@ -26,7 +26,7 @@ async function fixture(t: TestContext, limit: number | null = 2) {
     const reviewId = await service.ensureReview({ repoPath: root, scope: "pending" });
     const sent: SendOptions[] = [];
     const delivery = new Delivery({
-        service, commentConcurrency: async repoRoot => (await settings.get(repoRoot)).commentConcurrency ?? 1,
+        service, commentConcurrency: async repoRoot => commentConcurrencyLimit(await settings.get(repoRoot)),
         autoSaveLearnedRules: async repoRoot => (await settings.get(repoRoot)).autoSaveLearnedRules,
         send: async options => {
             sent.push(options);
@@ -52,7 +52,7 @@ const changed = { body: "Implemented and checked.", outcome: "changed", verifica
 const answered = { body: "Here is the explanation.", outcome: "answered" };
 const proposed = { body: "Re-read a.txt, update its value, then read it back.", outcome: "proposed" };
 
-test("parallel processing is opt-in per repository and switching back restores serial delivery", async t => {
+test("parallel processing is the default per repository and an explicit serial choice persists", async t => {
     const f = await fixture(t, null);
     const other = path.join(path.dirname(f.root), "other");
     await runGit(path.dirname(other), ["clone", "--quiet", f.root, other]);
@@ -63,19 +63,37 @@ test("parallel processing is opt-in per repository and switching back restores s
         assert.equal(result.delivered, true);
         return f.sent.at(-1)?.prompt ?? "";
     };
+    const answerParallel = async () => {
+        const run = f.runId();
+        const { jobs } = await f.delivery.parallel.take(run);
+        assert.equal(jobs.length, 1);
+        await f.delivery.parallel.finish(run, jobs[0].jobId, answered);
+        assert.equal((await f.delivery.parallel.take(run)).done, true);
+    };
 
-    assert.match(await dispatch(f.reviewId), /^\[self-review sr:/);
-    await f.settings.update(f.root, { commentConcurrency: 2 });
+    assert.equal((await f.settings.get(f.root)).commentConcurrency, undefined, "a new repository has no saved limit");
     assert.match(await dispatch(f.reviewId), /^\[self-review parallel:/);
-    const run = f.runId();
-    assert.match(await dispatch(otherReview), /^\[self-review sr:/);
-    const { jobs } = await f.delivery.parallel.take(run);
-    assert.equal(jobs.length, 1);
-    await f.delivery.parallel.finish(run, jobs[0].jobId, answered);
-    assert.equal((await f.delivery.parallel.take(run)).done, true);
+    await answerParallel();
 
     await f.settings.update(f.root, { commentConcurrency: 1 });
+    assert.equal((await f.settings.get(f.root)).commentConcurrency, 1, "serial is saved, not treated as unset");
     assert.match(await dispatch(f.reviewId), /^\[self-review sr:/);
+    assert.match(await dispatch(otherReview), /^\[self-review parallel:/, "a serial choice applies only to its repository");
+    await answerParallel();
+});
+
+test("without a saved limit, up to four independent comments are analyzed together", async t => {
+    const f = await fixture(t, null);
+    for (let i = 0; i < 5; i++) await f.newThread(`Explain item ${i}.`, true);
+    assert.equal((await f.delivery.submit(f.reviewId, "parallel-test")).submitted, 5);
+    const run = f.runId();
+    const first = await f.delivery.parallel.take(run);
+    assert.equal(first.jobs.length, 4);
+    await f.delivery.parallel.finish(run, first.jobs[0].jobId, answered);
+    const next = await f.delivery.parallel.take(run);
+    assert.equal(next.jobs.length, 1, "the fifth comment waits for a free slot");
+    for (const job of [...first.jobs.slice(1), ...next.jobs]) await f.delivery.parallel.finish(run, job.jobId, answered);
+    assert.equal((await f.delivery.parallel.take(run)).done, true);
 });
 
 test("parallel processing starts newly eligible work while earlier workers are still running", async t => {

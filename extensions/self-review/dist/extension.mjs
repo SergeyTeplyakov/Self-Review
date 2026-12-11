@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "./web/provider-build.mjs";
-__selfReviewAssertBuild("3a1eee0fb0a3a60578f792e48799baa9a7d84c9d2addd10d9e9b6d8cba67cbdf");
+__selfReviewAssertBuild("a3e433f261bdd9a9ec678406a9892478770b3b6f83b8d53298e8b33c7d8fe4ca");
 // Extension: self-review
 // PR-style inline review of local git changes. Comments are delivered to the agent as
 // conversation messages; the agent answers in-thread with the `reply` action and, depending on the
@@ -20,7 +20,7 @@ import { startReviewServer } from "./lib/server.mjs";
 import { loadWebAssets } from "./lib/web-assets.mjs";
 import { settingsActions } from "./lib/settings-actions.mjs";
 import { completionHooks } from "./lib/completion-guidance.mjs";
-import { CRITICALITY_LEVELS, isRecord, TRIAGE_MODES } from "./web/contracts.mjs";
+import { commentConcurrencyLimit, CRITICALITY_LEVELS, isRecord, TRIAGE_MODES } from "./web/contracts.mjs";
 import { ReviewSkills } from "./lib/review-skills.mjs";
 const CANVAS_ID = "self-review";
 const WEB_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "web");
@@ -63,7 +63,7 @@ const delivery = new Delivery({
     send,
     reviewIds: openReviewIds,
     autoSaveLearnedRules,
-    commentConcurrency: async (repoRoot) => (await settings.get(repoRoot)).commentConcurrency ?? 1,
+    commentConcurrency: async (repoRoot) => commentConcurrencyLimit(await settings.get(repoRoot)),
     sessionId: () => session?.sessionId,
 });
 const reviewSkills = new ReviewSkills({ store });

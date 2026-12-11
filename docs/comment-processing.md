@@ -1,8 +1,8 @@
 # Comment processing
 
 This document separates the **current contract** from a **proposed future
-design**. It covers sent comments with **Concurrent comments** set to 2–4;
-serial delivery (1) is the default. Held drafts are not queued until sent.
+design**. It covers sent comments with **Concurrent comments** set to 2–4.
+The default is 4; choosing 1 selects serial delivery. Held drafts are not queued until sent.
 
 For finding approval, completion, reopening, and counts, read
 [Agentic findings](workflows/agentic-findings.md). For reviewer creation and
