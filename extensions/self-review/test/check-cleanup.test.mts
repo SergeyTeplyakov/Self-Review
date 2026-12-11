@@ -42,7 +42,9 @@ test("a lasting fixture lock fails cleanup without changing the checkout distrib
     const fixtureRoot = createWatcherFixture(process.cwd());
     const realDist = path.join(process.cwd(), "extensions", "self-review", "dist");
     const realStyle = path.join(realDist, "web", "styles.css");
+    const sourceStyle = path.join(process.cwd(), "extensions", "self-review", "web", "styles.css");
     const original = await readFile(realStyle);
+    const originalSource = await readFile(sourceStyle);
     const version = await readFile(path.join(realDist, "version.json"));
     let lock: number | undefined;
     t.after(async () => {
@@ -51,10 +53,11 @@ test("a lasting fixture lock fails cleanup without changing the checkout distrib
     });
     await assert.rejects(checkBuildWatcher(fixtureRoot, (file) => {
         assert.equal(file, path.join(fixtureRoot, "dist", "web", "styles.css"));
-        // Hold the lock before the hot-reload assertion and beyond the entire cleanup budget.
+        // Hold the lock after verified publication and beyond the entire cleanup budget.
         lock = openSync(file, constants.O_RDONLY | 0x10000000);
     }), { code: "EBUSY" });
     assert.ok(lock !== undefined);
     assert.deepEqual(await readFile(realStyle), original);
+    assert.deepEqual(await readFile(sourceStyle), originalSource);
     assert.deepEqual(await readFile(path.join(realDist, "version.json")), version);
 });

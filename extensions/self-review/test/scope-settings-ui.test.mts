@@ -185,8 +185,8 @@ test("agent reply renders Markdown issue links as external anchors", async () =>
         + "[**docs & notes**](http://example.test/a(b)?x=1&y=2 \"References\").";
     const message = { messageId: "reply", author: "agent", body, createdAt: "2026-01-01T00:00:00Z" };
     const html = renderMessage(app, message);
-    assert.ok(html.includes('<a href="https://github.com/SergeyTeplyakov/Self-Review/issues/31" target="_blank" rel="noopener noreferrer" data-markdown-link>#31</a>'));
-    assert.ok(html.includes('<a href="http://example.test/a(b)?x=1&amp;y=2" target="_blank" rel="noopener noreferrer" data-markdown-link><strong>docs &amp; notes</strong></a>'));
+    assert.ok(html.includes('<a href="https://github.com/SergeyTeplyakov/Self-Review/issues/31" target="_blank" rel="noopener noreferrer" data-external-link>#31</a>'));
+    assert.ok(html.includes('<a href="http://example.test/a(b)?x=1&amp;y=2" target="_blank" rel="noopener noreferrer" data-external-link><strong>docs &amp; notes</strong></a>'));
 });
 
 test("state and lessons from an older server need no learned-rule destination fields", async () => {
@@ -223,9 +223,9 @@ test("reply Markdown respects code inside bold and balanced link labels", async 
     const html = app.run(`md(${JSON.stringify(body)})`);
     assert.ok(html.includes("<strong>Use <code>** [#31](https://example.test/)</code> literally</strong>"));
     assert.equal(html.match(/<a\b/g)?.length, 3);
-    assert.ok(html.includes("data-markdown-link><code>T[]</code></a>"));
-    assert.ok(html.includes("data-markdown-link>array[i]</a>"));
-    assert.ok(html.includes("data-markdown-link><code>x]</code> and [y]</a>"));
+    assert.ok(html.includes("data-external-link><code>T[]</code></a>"));
+    assert.ok(html.includes("data-external-link>array[i]</a>"));
+    assert.ok(html.includes("data-external-link><code>x]</code> and [y]</a>"));
 });
 
 test("reply Markdown accepts angle destinations and decodes references before validating URLs", async () => {
@@ -288,7 +288,7 @@ test("tree root and root folder use the repository identity, retaining the check
 
 const jsonResponse = (data: unknown, status = 200) => ({ ok: status < 400, status, statusText: status < 400 ? "OK" : "Error", json: async () => data });
 
-test("Markdown links in replies and verification prevent canvas navigation and leave Open PR alone", async () => {
+test("reply and PR links prevent canvas navigation and ask the provider to open the external browser", async () => {
     const requests: Array<{ url: string; method?: string; body?: string }> = [];
     const app = await loadApp({ fetch: async (url, opts) => {
         requests.push({ url, method: opts?.method, body: opts?.body });
@@ -300,20 +300,22 @@ test("Markdown links in replies and verification prevent canvas navigation and l
         verification: `[Verification run](${href})`,
     };
     assert.match(renderMessage(app, message),
-        /<div class="verification">Verification: <a [^>]+ data-markdown-link>Verification run<\/a>/);
+        /<div class="verification">Verification: <a [^>]+ data-external-link>Verification run<\/a>/);
     const link = Object.assign(new MockElement("A"), { href });
     const target = new MockElement("STRONG");
-    target.closest = (selector) => selector === "a[data-markdown-link][href]" ? link : null;
+    target.closest = (selector) => selector === "a[data-external-link][href]" ? link : null;
     let prevented = 0;
     const preventDefault = () => { prevented++; };
     app.state.agentActivityOpen = true;
     await app.run("onClick")({ target, preventDefault });
     assert.equal(app.state.agentActivityOpen, false, "opening an outside link dismisses the activity panel");
-    const openPR = new MockElement("A");
-    openPR.closest = () => null;
+    const openPR = Object.assign(new MockElement("A"), { href: "https://github.com/example/repo/pull/42" });
+    openPR.closest = (selector) => selector === "a[data-external-link][href]" ? openPR : null;
     await app.run("onClick")({ target: openPR, preventDefault });
-    assert.equal(prevented, 1);
-    assert.deepEqual(requests, [{ url: "/api/open-comment-link", method: "POST", body: JSON.stringify({ url: href }) }]);
+    assert.equal(prevented, 2);
+    assert.deepEqual(requests, [href, openPR.href].map(url => ({
+        url: "/api/open-comment-link", method: "POST", body: JSON.stringify({ url }),
+    })));
 });
 
 function deferred<T>() {
@@ -321,6 +323,61 @@ function deferred<T>() {
     const promise = new Promise<T>((done) => { resolve = done; });
     return { promise, resolve };
 }
+
+test("in-flight content stays with its review cache, including a return to the same review", async () => {
+    const [file] = parseUnifiedDiff("diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b\n");
+    for (const nextReviewId of ["other", "r"]) {
+        const oldResponse = deferred<ReturnType<typeof jsonResponse>>();
+        let requests = 0;
+        const app = await loadApp({ fetch: async (url) => {
+            assert.equal(url, "/api/content/r1?path=a.ts");
+            requests++;
+            return requests === 1 ? oldResponse.promise : jsonResponse({ available: true, lines: ["b", "new scope"] });
+        } });
+        app.state.review = reviewFixture();
+        const oldLoad = app.run<Promise<void>>(`loadContent("r1", ${JSON.stringify(file)})`);
+        app.run("resetForReview()");
+        app.state.review = reviewFixture({ reviewId: nextReviewId });
+        const newLoad = app.run<Promise<void>>(`loadContent("r1", ${JSON.stringify(file)})`);
+        assert.equal(requests, 2, "a different cache must start its own request");
+        await newLoad;
+        oldResponse.resolve(jsonResponse({ available: true, lines: ["b", "old scope"] }));
+        await oldLoad;
+        const entry = JSON.stringify(app.read('state.content.get("r1:a.ts")'));
+        assert.match(entry, /new scope/);
+        assert.doesNotMatch(entry, /old scope/);
+    }
+});
+
+test("navigation during preload waits for the newly selected file before publishing the snapshot", async () => {
+    const files = parseUnifiedDiff(["a.ts", "b.ts"].map((file) =>
+        `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-a\n+b\n`).join(""));
+    const aStarted = deferred<void>();
+    const bStarted = deferred<void>();
+    const aResponse = deferred<ReturnType<typeof jsonResponse>>();
+    const bResponse = deferred<ReturnType<typeof jsonResponse>>();
+    const app = await loadApp({ fetch: async (url) => {
+        if (url === "/api/state") return jsonResponse({ review: reviewFixture({ currentRevisionId: "r2" }) });
+        if (url === "/api/snapshot/r2") return jsonResponse({ revisionId: "r2", files });
+        if (url === "/api/content/r2?path=a.ts") { aStarted.resolve(); return aResponse.promise; }
+        if (url === "/api/content/r2?path=b.ts") { bStarted.resolve(); return bResponse.promise; }
+        throw new Error(`Unexpected request ${url}`);
+    } });
+    app.state.review = reviewFixture();
+    app.state.snapshot = { revisionId: "r1", files };
+    app.run(`state.view = { type: "file", path: "a.ts" }; var published = [];
+        render = () => published.push({ path: state.view.path, content: state.content.get(state.snapshot.revisionId + ":" + state.view.path)?.status });`);
+    const loading = app.run<Promise<void>>("loadState({ background: true })");
+    await aStarted.promise;
+    app.run('state.view = { type: "file", path: "b.ts" }');
+    aResponse.resolve(jsonResponse({ available: true, lines: ["b"] }));
+    await Promise.race([bStarted.promise, loading]);
+    assert.deepEqual(app.read("published"), [], "publishing must wait for file B's full content");
+    assert.equal(app.state.snapshot?.revisionId, "r1");
+    bResponse.resolve(jsonResponse({ available: true, lines: ["b"] }));
+    await loading;
+    assert.deepEqual(app.read("published"), [{ path: "b.ts", content: "ready" }]);
+});
 
 test("loading waits for a matching snapshot and never publishes an SSE-invalidated Overview", async () => {
     const snapshotStarted = deferred<void>();
@@ -453,6 +510,31 @@ test("refresh progress and load failure preserve the current view and composer D
     refresh = { status: "idle" };
     await app.run("loadState()");
     assert.equal(app.node("#review-status").hidden, true);
+});
+
+test("invalid settings never commit a partial initial or replacement state", async () => {
+    for (const alreadyLoaded of [false, true]) {
+        const app = await loadApp({ fetch: async (url) => {
+            if (url === "/api/state") return jsonResponse({
+                review: reviewFixture({ reviewId: "new-review", currentRevisionId: "r2" }),
+                settings: { ...settingsFixture(), delivery: "invalid" },
+                extensionVersion: { version: "9.0.0", buildId: "abcdef012345" },
+            });
+            if (url === "/api/snapshot/r2") return jsonResponse({ revisionId: "r2", files: [] });
+            throw new Error(`Unexpected request ${url}`);
+        } });
+        if (alreadyLoaded) {
+            app.state.review = reviewFixture();
+            app.state.snapshot = { revisionId: "r1", files: [] };
+            app.state.settings = settingsFixture();
+        }
+        const before = app.read("JSON.stringify(state)");
+        await assert.rejects(app.run<Promise<void>>("loadState()"), /Invalid repository settings response/);
+        assert.equal(app.read("JSON.stringify(state)"), before, "all rendered state remains unchanged");
+        const status = app.node("#review-status").innerHTML;
+        assert.doesNotMatch(status, /response\.\./);
+        assert.equal(status.includes("Showing the last loaded data."), alreadyLoaded);
+    }
 });
 
 test("manual refresh shows progress before the server responds and reports capture failure", async () => {
@@ -705,7 +787,7 @@ test("an unposted reply can be recovered when its thread is outside the current 
         messages: [{ messageId: "m1", author: "user", body: "A comment", createdAt: "2026-01-01T00:00:00Z" }],
     }] });
     app.state.snapshot = { revisionId: "r2", files: [] };
-    app.run('setDraft("reply:t1", "Unfinished reply"); renderMain = () => { $("#main").innerHTML = "Other files remain"; }; renderRuler = () => {}; render();');
+    app.run('setDraft("reply:t1", "Unfinished reply"); renderMain = () => { $("#main").innerHTML = "Other files remain"; return true; }; renderRuler = () => {}; render();');
     assert.match(app.node("#main").innerHTML, /data-action="jump" data-thread="t1"[^>]*>Resume reply/);
     app.document.querySelectorAll = (selector) => selector === "#main [data-thread-id]" ? [{ dataset: { threadId: "t1" } }] : [];
     app.run("render()");
@@ -1544,13 +1626,13 @@ test("a direct reviewer is running until its report is ready; a failed run never
     assert.equal(time("model-a"), "—");
     run.results.push({ model: "model-a", state: "completed", candidates: [], threadIds: [], finishedAt: "2026-01-01T00:01:38Z" });
     assert.equal(row("model-a"), "Report ready · 0 findings · awaiting consensus");
-    assert.equal(time("model-a"), "1m 38s");
+    assert.equal(time("model-a"), "Report: 1m 38s");
     assert.equal(row("model-b"), "Running");
     assert.doesNotMatch(page(), /Duration:/);
     run.finishedAt = "2026-01-01T00:02:07Z";
     assert.match(page(), /Duration: 2m 7s/);
     delete (run as { workers?: unknown }).workers;
-    assert.equal(time("model-a"), "—", "a conversation-mediated run may have queued, so its per-model time is unknown");
+    assert.equal(time("model-a"), "Report: 1m 38s", "request-to-report includes queue time; it is not model execution time");
     run.finishedAt = undefined;
     run.state = "failed";
     run.results = [];
@@ -2003,7 +2085,7 @@ test("reviewer totals distinguish zero, partial billing and historical runs with
     assert.match(cost(complete(0), complete(0)), /Total AI credits: 0/);
     assert.match(cost(complete(125_000_000), complete(875_000_000)), /Total AI credits: 1/);
     assert.match(cost({ ...complete(125_000_000), status: "partial" }, undefined), /AI credits subtotal \(partial\): 0.125/);
-    assert.match(cost(undefined, { status: "unavailable" }), /AI credits unavailable/);
+    assert.match(cost(undefined, { status: "unavailable" }), /Cost unavailable/);
 });
 
 test("sub-session runs total the root, reviewer, and consensus sessions and show each role", async () => {
@@ -2133,7 +2215,7 @@ test("usefulness never substitutes reviewer agreement for ratings", async () => 
     };
     app.state.review = reviewFixture({ threads: threads(false), agentReviews: runs });
     const unrated = show("ar-agreed");
-    assert.match(modelRow(unrated, "model-a"), /title="0 useful · 0 not useful · 3 not rated, of 3 published/);
+    assert.match(modelRow(unrated, "model-a"), /title="0 useful · 0 not useful · 3 not rated · 1 not kept by consensus, of 4 proposed/);
     assert.equal(modelCells(unrated, "model-a")[0], "0/3");
     assert.equal(modelCells(unrated, "model-b")[0], "0/0", "a decided model with no published findings has 0 of 0 useful");
     assert.equal(rowCells(totalRow(unrated))[0], "—", "agreeing votes are not usefulness ratings");
@@ -2904,7 +2986,7 @@ test("the sidebar shows review scope near the file tree, and learning controls o
     app.state.pullRequest = pr();
     app.state.pullRequestStatus = { checkedAt: "2026-01-02T00:00:00Z", error: null, commitsAfterHead: 2 };
     html = top();
-    assert.match(html, /<a class="pill pr-link pr-open" href="https:\/\/github\.com\/SergeyTeplyakov\/Self-Review\/pull\/7" target="_blank" rel="noopener noreferrer" title="[^"]*">PR #7 · Awaiting merge<\/a>/);
+    assert.match(html, /<a class="pill pr-link pr-open" href="https:\/\/github\.com\/SergeyTeplyakov\/Self-Review\/pull\/7" target="_blank" rel="noopener noreferrer" data-external-link title="[^"]*">PR #7 · Awaiting merge<\/a>/);
     assert.match(html, /<span class="pill warn local-work"[^>]*>Not in PR #7: 2 commits · 3 uncommitted<\/span>/, "local work outside the open PR is called out separately");
     assert.doesNotMatch(html, />3 uncommitted</);
     assert.doesNotMatch(html, /Completed/);
@@ -3008,7 +3090,7 @@ test("a merged PR moves its comments to review history with their disposition, a
     assert.match(app.node("#top").innerHTML, /PR #7 head<\/span>/);
 
     let html = app.run("historyView()");
-    assert.match(html, /Completed · <a href="https:\/\/github\.com\/SergeyTeplyakov\/Self-Review\/pull\/7"[^>]*>PR #7<\/a> merged into main/);
+    assert.match(html, /Completed · <a href="https:\/\/github\.com\/SergeyTeplyakov\/Self-Review\/pull\/7"[^>]* data-external-link>PR #7<\/a> merged into main/);
     assert.match(html, /data-thread-id="old-open".*class="badge st-active"[^>]*>Unresolved<\/span>/s);
     assert.match(html, /data-thread-id="old-done".*class="badge st-resolved"[^>]*>Resolved<\/span>/s);
     assert.match(html, /1 was still unresolved/);
@@ -4508,6 +4590,22 @@ const imageEntry = (app: LoadedApp, path: string, side: "old" | "new", oid: stri
     app.read(`state.images.get(imageKey(${JSON.stringify(path)}, "${side}", "${oid}"))`);
 const imageHtml = (app: LoadedApp, file: ImageFile) => app.run(`imageDiffHtml(${JSON.stringify(file)})`);
 const readyImage = (width: number, height: number, size: number, url = "blob:image") => ({ status: "ready", url, width, height, size });
+
+test("a background revision can retry an image preview that failed after a partial repaint", async () => {
+    const { app, file } = await imageReviewApp();
+    app.state.files = [file];
+    app.run(`state.view = { type: "file", path: "${IMAGE_PATH}" }; renderRuler = () => {}; renderMain();`);
+    const imageBlock = Object.assign(new MockElement(), { dataset: { imagePath: IMAGE_PATH }, outerHTML: "" });
+    app.document.querySelectorAll = (selector) => selector === ".image-diff[data-image-path]" ? [imageBlock] : [];
+    setImage(app, "old", OLD_IMAGE, { status: "failed" });
+    setImage(app, "new", NEW_IMAGE, { status: "failed" });
+    app.run("repaintImageDiffs(() => true)");
+    assert.match(imageBlock.outerHTML, /Preview unavailable/);
+    app.state.snapshot = { revisionId: "r2", files: [file] };
+    app.run("pruneImages(state.snapshot)");
+    assert.equal(app.run("renderMain(true)"), true, "the failed subtree must not be mistaken for the cached loading markup");
+    assert.match(app.node("#main").innerHTML, /data-image-pending/, "the retry has a live pending-image element");
+});
 
 test("image previews show loading, size metadata and per-side fallbacks, offering comparison modes only for two different decoded images", async () => {
     const { app, file } = await imageReviewApp();
