@@ -104,6 +104,33 @@ test("pending and all match Git's inventory and patch without counting CRLF inde
     assert.deepEqual(changed.uncommittedFiles.sort(), [testFile, "file.ts", "generated.txt", "new.ts", "staged.ts"]);
 });
 
+test("a file staged during capture appears only once", async (t) => {
+    const f = await fixture(t);
+    await writeFile(path.join(f.repo, "new.ts"), "new content\n");
+    let releaseDiff = () => {};
+    const staged = new Promise<void>((resolve) => { releaseDiff = resolve; });
+    const snapshot = await captureSnapshot({ repoRoot: f.repo, base: null, scope: "pending" }, async (root, args, options) => {
+        if (args[0] === "diff") await staged;
+        const result = await runGit(root, args, options);
+        if (args[0] === "ls-files") {
+            await f.git("add", "new.ts");
+            releaseDiff();
+        }
+        return result;
+    });
+    assert.deepEqual(snapshot.files.filter((file) => file.path === "new.ts").map((file) => [file.status, file.untracked]),
+        [["added", false]]);
+});
+
+test("a recreated untracked file is retained alongside its staged deletion", async (t) => {
+    const f = await fixture(t);
+    await f.git("rm", "file.ts");
+    await writeFile(path.join(f.repo, "file.ts"), "replacement\n");
+    const snapshot = await captureSnapshot({ repoRoot: f.repo, base: null, scope: "pending" });
+    assert.deepEqual(snapshot.files.filter((file) => file.path === "file.ts").map((file) => [file.status, file.untracked]),
+        [["deleted", false], ["added", true]]);
+});
+
 test("debounce waits for the last event and releases every watcher and pending timer on close", async (t) => {
     const f = await fixture(t);
     const sources = new Map<string, { change: (file: string | null) => void; fail: (error: Error) => void; closed: boolean }>();

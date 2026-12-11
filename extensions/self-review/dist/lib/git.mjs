@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("f9190b37b1bd32bb425a0bf3a0f400653dd4779edb900824dccd55924c8285b1");
+__selfReviewAssertBuild("f78035d54be23908122eb0588ba254ad8cc590402a83a64e3e4ee5912ddd4fd4");
 // Read-only git access for capturing review snapshots. Never mutates the repository:
 // GIT_OPTIONAL_LOCKS=0 keeps diff/status from rewriting the index.
 import { allFinished, readGitBlobPrefixes, runGit } from "./git-process.mjs";
@@ -202,7 +202,7 @@ async function addImageSides(repoRoot, baseCommit, patches, textImageIds) {
 const CAPTURE_VERSION = 3;
 // scope "all" diffs the working tree against the merge-base with `base` (the whole branch or PR);
 // scope "pending" diffs it against HEAD, so committed work is left out.
-export async function captureSnapshot({ repoRoot, base, paths, exclude, includeUntracked = true, contextLines = 5, scope = "all", delivered }) {
+export async function captureSnapshot({ repoRoot, base, paths, exclude, includeUntracked = true, contextLines = 5, scope = "all", delivered }, readGit = runGit) {
     // Reads that do not depend on each other run together. Each Git process is slow on a loaded machine,
     // and a refresh that waited for every read in turn took several of those delays.
     const [head, branch, mergeBase, upstream] = await allFinished([
@@ -224,11 +224,11 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
     // Explicit prefixes keep the a/ and b/ headers the parser expects, whatever diff.noprefix or diff.mnemonicPrefix say.
     // --no-textconv keeps hunks in the file's real content, which anchors and agent edits use.
     const [diff, list, status] = await allFinished([
-        runGit(repoRoot, [
+        readGit(repoRoot, [
             "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--full-index", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/", `-U${contextLines}`, baseCommit, "--", ...pathspec,
         ]),
-        includeUntracked ? runGit(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...pathspec]) : null,
-        runGit(repoRoot, ["status", "--porcelain=v1", "-z", `--untracked-files=${includeUntracked ? "all" : "no"}`, "--", ...pathspec]),
+        includeUntracked ? readGit(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...pathspec]) : null,
+        readGit(repoRoot, ["status", "--porcelain=v1", "-z", `--untracked-files=${includeUntracked ? "all" : "no"}`, "--", ...pathspec]),
     ]);
     const textImageIds = new Map();
     const patches = parseDiffPatches(diff.stdout, textImageIds);
@@ -237,7 +237,10 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
     const hash = createHash("sha256").update(`capture v${CAPTURE_VERSION}\0`).update(baseCommit).update("\0").update(diff.stdout);
     if (list) {
         const untracked = list.stdout.split("\0").filter(Boolean).sort();
+        const represented = new Set(files.filter((file) => file.status !== "deleted").map((file) => file.path));
         for (const rel of untracked) {
+            if (represented.has(rel))
+                continue;
             const entry = await readUntracked(repoRoot, rel).catch((err) => {
                 if (errorCode(err) === "ENOENT")
                     return null;
