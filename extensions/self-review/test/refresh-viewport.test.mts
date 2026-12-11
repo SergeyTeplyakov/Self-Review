@@ -364,7 +364,7 @@ test("background layout changes preserve visible evidence, screen position and e
             body: "Read the [reference](https://example.test/guide), then the same [reference](https://example.test/guide).",
         });
         const discussion = page.locator(`#main [data-thread-id="${thread.threadId}"]`);
-        const link = discussion.locator(`.msg[data-message-id="${thread.messages[0].messageId}"] a[data-markdown-link]`).nth(1);
+        const link = discussion.locator(`.msg[data-message-id="${thread.messages[0].messageId}"] a[data-external-link]`).nth(1);
         await link.focus();
         await f.service.addMessage(f.reviewId, thread.threadId, {
             author: "agent", body: "Another [reference](https://example.test/guide) in a different message.",

@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,11 +8,12 @@ import { publishDirectory } from "./publish-distribution.mjs";
 import { watcherDistribution } from "./watcher-fixture.mjs";
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../");
-const extensionRoot = path.join(repositoryRoot, "extensions", "self-review");
 const fixtureIndex = process.argv.indexOf("--watcher-fixture");
 const fixture = fixtureIndex < 0 ? undefined : process.argv[fixtureIndex + 1];
 if (fixtureIndex >= 0 && (!fixture || fixture.startsWith("--"))) throw new Error("--watcher-fixture requires a fixture.");
-const distributionRoot = fixture ? watcherDistribution(repositoryRoot, fixture) : path.join(extensionRoot, "dist");
+const distributionRoot = fixture ? watcherDistribution(repositoryRoot, fixture) : path.join(repositoryRoot, "extensions", "self-review", "dist");
+const sourceRoot = fixture ? path.join(path.dirname(distributionRoot), "source") : repositoryRoot;
+const extensionRoot = path.join(sourceRoot, "extensions", "self-review");
 const toolsDistributionRoot = path.join(repositoryRoot, ".build", "extensions", "self-review");
 const compiler = path.join(repositoryRoot, "node_modules", "typescript", "bin", "tsc");
 
@@ -28,6 +30,7 @@ function distributionFiles(directory: string): string[] {
 
 function build(staged: string) {
     const webOutput = path.join(staged, "web");
+    let providerFiles: string[] = [];
     for (const [project, output] of [
         ["tsconfig.node.build.json", staged],
         ["tsconfig.web.build.json", webOutput],
@@ -35,6 +38,7 @@ function build(staged: string) {
         execFileSync(process.execPath, [
             compiler, "-p", path.join(extensionRoot, project), "--outDir", output,
         ], { cwd: repositoryRoot, stdio: "inherit" });
+        if (output === staged) providerFiles = distributionFiles(staged);
     }
 
     for (const asset of ["index.html", "styles.css"]) {
@@ -44,15 +48,38 @@ function build(staged: string) {
         cpSync(path.join(extensionRoot, directory), path.join(staged, directory), { recursive: true });
     }
 
-    const marketplace: unknown = JSON.parse(readFileSync(path.join(repositoryRoot, ".github", "plugin", "marketplace.json"), "utf8"));
+    const marketplace: unknown = JSON.parse(readFileSync(path.join(sourceRoot, ".github", "plugin", "marketplace.json"), "utf8"));
     const selfReviewPlugin = isRecord(marketplace) && Array.isArray(marketplace.plugins)
         ? marketplace.plugins.find((plugin) => isRecord(plugin) && plugin.name === "self-review-canvas")
         : undefined;
     if (!isRecord(selfReviewPlugin) || typeof selfReviewPlugin.version !== "string" || !selfReviewPlugin.version.trim()) {
         throw new Error("The Self-Review plugin metadata has no valid version.");
     }
+    normalizeDistributionLineEndings(distributionFiles(staged));
+    const hashes = (root: string, files: string[]) => Object.fromEntries(files.sort().map((file) => [
+        path.relative(root, file).split(path.sep).join("/"),
+        createHash("sha256").update(readFileSync(file)).digest("hex"),
+    ]));
+    const providerBuildId = createHash("sha256").update(JSON.stringify(hashes(staged, providerFiles))).digest("hex");
+    const guard = path.join(webOutput, "provider-build.mjs");
+    const marker = "__SELF_REVIEW_PROVIDER_BUILD__";
+    const guardSource = readFileSync(guard, "utf8");
+    if (!guardSource.includes(marker)) throw new Error("Provider build identity marker is missing.");
+    writeFileSync(guard, guardSource.replace(marker, providerBuildId));
+    for (const file of providerFiles) {
+        if (file === guard) continue;
+        const relative = path.relative(path.dirname(file), guard).split(path.sep).join("/");
+        const specifier = relative.startsWith(".") ? relative : `./${relative}`;
+        writeFileSync(file, `import { assertProviderBuild as __selfReviewAssertBuild } from ${JSON.stringify(specifier)};\n`
+            + `__selfReviewAssertBuild(${JSON.stringify(providerBuildId)});\n` + readFileSync(file, "utf8"));
+    }
+    // The Node compiler's outputs include shared browser modules imported by the provider.
+    writeFileSync(path.join(staged, "browser-assets.json"), `${JSON.stringify({
+        providerBuildId,
+        provider: hashes(staged, providerFiles),
+        web: hashes(webOutput, distributionFiles(webOutput)),
+    }, null, 2)}\n`);
     const files = distributionFiles(staged);
-    normalizeDistributionLineEndings(files);
     const buildId = distributionBuildId(staged, files);
     writeFileSync(path.join(staged, "version.json"), `${JSON.stringify({
         version: selfReviewPlugin.version,

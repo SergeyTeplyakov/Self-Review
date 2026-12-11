@@ -1,3 +1,5 @@
+import { assertProviderBuild as __selfReviewAssertBuild } from "./web/provider-build.mjs";
+__selfReviewAssertBuild("3a1eee0fb0a3a60578f792e48799baa9a7d84c9d2addd10d9e9b6d8cba67cbdf");
 // Extension: self-review
 // PR-style inline review of local git changes. Comments are delivered to the agent as
 // conversation messages; the agent answers in-thread with the `reply` action and, depending on the
@@ -15,12 +17,14 @@ import { AgentReview, REVIEW_FOCUSES, FINDING_ASSESSMENTS, FINDING_SEVERITIES, E
 import { createHostSession } from "./lib/host-session.mjs";
 import { FindingOutcome } from "./lib/finding-outcome.mjs";
 import { startReviewServer } from "./lib/server.mjs";
+import { loadWebAssets } from "./lib/web-assets.mjs";
 import { settingsActions } from "./lib/settings-actions.mjs";
 import { completionHooks } from "./lib/completion-guidance.mjs";
 import { CRITICALITY_LEVELS, isRecord, TRIAGE_MODES } from "./web/contracts.mjs";
 import { ReviewSkills } from "./lib/review-skills.mjs";
 const CANVAS_ID = "self-review";
 const WEB_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "web");
+const webAssets = await loadWebAssets(WEB_ROOT);
 const MODULE_DIRECTORY = path.dirname(fileURLToPath(import.meta.url));
 const DISTRIBUTION_DIRECTORY = path.basename(MODULE_DIRECTORY) === "dist" ? MODULE_DIRECTORY : path.join(MODULE_DIRECTORY, "dist");
 const VERSION_FILE = path.join(DISTRIBUTION_DIRECTORY, "version.json");
@@ -172,6 +176,7 @@ async function ensureServer(instanceId, reviewId) {
             settings,
             reviewSkills,
             webRoot: WEB_ROOT,
+            webAssets,
             log,
         }).then((server) => {
             created.server = server;

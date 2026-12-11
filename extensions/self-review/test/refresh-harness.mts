@@ -1,9 +1,10 @@
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { Delivery, ReviewService, Store, runGit, startReviewServer } from "./modules.mjs";
+import { writeWorktreeFile } from "./worktree-write.mjs";
 
 const LINE_COUNT = 400;
 export const FILE = "src/long.ts";
@@ -35,7 +36,7 @@ export async function fixture(shared: (lines: string[]) => void = () => {}) {
     await mkdir(path.join(repo, "src"), { recursive: true });
     const git = (...args: string[]) => runGit(repo, ["-c", "user.name=test", "-c", "user.email=test@example.invalid",
         "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", ...args]);
-    const put = (file: string, text: string) => writeFile(path.join(repo, ...file.split("/")), text);
+    const put = (file: string, text: string) => writeWorktreeFile(path.join(repo, ...file.split("/")), text);
     await git("init", "-q", "-b", "main");
     await put(FILE, lines(shared));
     await git("add", ".");
