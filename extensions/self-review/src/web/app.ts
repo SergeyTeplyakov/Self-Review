@@ -3301,13 +3301,20 @@ function renderSide(background = false): void {
     restoreActionFocus(side, focus);
 }
 
-// Markup for the main pane's view; a file or folder that is no longer part of the review falls back to the overview.
+function focusedPinnedComposer(path: string): boolean {
+    const active = document.activeElement;
+    const key = active instanceof HTMLTextAreaElement ? active.dataset.composer : undefined;
+    return !!key && [...pinnedComposers].some(([pinnedKey, options]) => options.path === path
+        && (pinnedKey === key || pinnedKey.endsWith(`:${key}`)));
+}
+
+// Markup for the main pane; a missing file stays selected only while its pinned composer has focus.
 function mainHtml(): string {
     inlinePinnedComposers.clear();
     if (state.view.type === "file") {
         const file = displayFile(state.view.path);
         if (file) return fileView(file, {}, threadViewContext("file"));
-        state.view = { type: "overview" };
+        if (!focusedPinnedComposer(state.view.path)) state.view = { type: "overview" };
     }
     if (state.view.type === "folder") {
         if (filesUnder(state.view.path).length) return folderView(state.view.path, threadViewContext("folder"));

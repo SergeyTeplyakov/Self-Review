@@ -54,3 +54,70 @@ test("a draft stays beside an added line committed while another nearby edit rem
     });
     assert.deepEqual(result, { text: added, value: "Keep this draft", revision: originalRevision });
 });
+
+test("an empty active editor reattaches to its added line after the commit is undone", { timeout: 300_000 }, async (t) => {
+    const browser = await launch();
+    if (!browser) {
+        t.skip("No Chromium-based browser is available.");
+        return;
+    }
+    const f = await fixture();
+    const added = "// a newly added line";
+    await f.put(FILE, lines((l) => {
+        l[19] = "export const line20 = 2000;";
+        l[379] = "export const line380 = 38000;";
+        l.splice(249, 0, added);
+    }));
+    const reviewId = await f.service.ensureReview({ repoPath: f.repo, base: "main", scope: "pending" });
+    const pending = { ...f, reviewId };
+    const server = await startServer(pending, "undo-commit-editor");
+    t.after(async () => {
+        await browser.close().catch(() => undefined);
+        await server.close().catch(() => undefined);
+        await rm(f.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    });
+    const page = await browser.newPage({ viewport: { width: 1000, height: 700 } });
+    await openAnchor(page, server.url);
+    await page.locator("#main tr.row.add").filter({ has: page.locator("td.code", { hasText: added }) }).locator("td.ln").nth(1).click();
+    const originalRevision = (await f.service.getReview(reviewId)).currentRevisionId;
+    const position = await watchAnchor(page, "focused-editor");
+    const initial = await position.samples();
+    const start = initial[0]?.offset;
+    assert.ok(start !== null && start !== undefined);
+
+    await runGit(f.repo, ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "add", FILE]);
+    await runGit(f.repo, ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "add line"]);
+    await f.service.refresh(reviewId);
+    await settle(pending, page, position);
+    const beforeUndo = await page.evaluate(() => {
+        const main = document.querySelector<HTMLElement>("#main");
+        return main && document.activeElement instanceof HTMLTextAreaElement
+            ? document.activeElement.getBoundingClientRect().top - main.getBoundingClientRect().top : null;
+    });
+    assert.ok(beforeUndo !== null, "the empty editor remains focused while its line is committed");
+    const beforeUndoSamples = (await position.samples()).length;
+    await runGit(f.repo, ["reset", "--soft", "HEAD^"]);
+    await f.service.refresh(reviewId);
+    await settle(pending, page, position);
+
+    const result = await page.evaluate(() => {
+        const el = document.activeElement;
+        if (!(el instanceof HTMLTextAreaElement)) return null;
+        let row = el.closest("tr.inline")?.previousElementSibling;
+        while (row && !row.matches("tr.row")) row = row.previousElementSibling;
+        const main = document.querySelector<HTMLElement>("#main");
+        return {
+            text: row?.querySelector("td.code")?.textContent ?? null,
+            value: el.value,
+            revision: el.closest<HTMLElement>(".composer")?.dataset.revision ?? "",
+            top: main ? el.getBoundingClientRect().top - main.getBoundingClientRect().top : null,
+        };
+    });
+    assert.equal(result?.text, added, "the editor returns beside its line");
+    assert.equal(result?.value, "");
+    assert.equal(result?.revision, originalRevision);
+    assert.ok(result && result.top !== null && Math.abs(result.top - beforeUndo) <= 1,
+        "the editor keeps its screen coordinate through the undo");
+    assert.deepEqual((await position.samples()).slice(beforeUndoSamples).filter((sample) => sample.offset === null
+        || Math.abs(sample.offset - beforeUndo) > 1).slice(0, 10), [], "the focused editor stays in place during the undo refresh");
+});
