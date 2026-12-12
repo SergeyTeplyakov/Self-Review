@@ -124,6 +124,43 @@ test("capture reads status after the tracked diff", async (t) => {
     assert.ok(snapshot.files.some((file) => file.path === "file.ts"));
 });
 
+test("a failed file-list read does not block the concurrent diff", async (t) => {
+    const f = await fixture(t);
+    let releaseDiff = () => {};
+    const staged = new Promise<void>((resolve) => { releaseDiff = resolve; });
+    const failure = new Error("file-list read failed");
+    const snapshot = captureSnapshot({ repoRoot: f.repo, base: null, scope: "pending" }, async (root, args, options) => {
+        if (args[0] === "diff") await staged;
+        if (args[0] === "ls-files") {
+            try {
+                throw failure;
+            } finally {
+                releaseDiff();
+            }
+        }
+        return runGit(root, args, options);
+    });
+    const snapshotOutcome: Promise<"resolved" | "rejected"> = snapshot.then(
+        (): "resolved" => "resolved",
+        (error: unknown): "rejected" => {
+            assert.equal(error, failure);
+            return "rejected";
+        },
+    );
+    let cancelTimeout = () => {};
+    const outcomePromise = new Promise<"pending">((resolve) => {
+        const timeout = setTimeout(() => resolve("pending"), 5_000);
+        cancelTimeout = () => clearTimeout(timeout);
+    });
+    let outcome: "resolved" | "rejected" | "pending";
+    try {
+        outcome = await Promise.race([snapshotOutcome, outcomePromise]);
+    } finally {
+        cancelTimeout();
+    }
+    assert.equal(outcome, "rejected", "capture should reject instead of waiting forever for the diff");
+});
+
 test("a file staged during capture appears only once", async (t) => {
     const f = await fixture(t);
     await writeFile(path.join(f.repo, "new.ts"), "new content\n");
@@ -131,11 +168,16 @@ test("a file staged during capture appears only once", async (t) => {
     const staged = new Promise<void>((resolve) => { releaseDiff = resolve; });
     const snapshot = await captureSnapshot({ repoRoot: f.repo, base: null, scope: "pending" }, async (root, args, options) => {
         if (args[0] === "diff") await staged;
-        const result = await runGit(root, args, options);
         if (args[0] === "ls-files") {
-            await f.git("add", "new.ts");
-            releaseDiff();
+            try {
+                const result = await runGit(root, args, options);
+                await f.git("add", "new.ts");
+                return result;
+            } finally {
+                releaseDiff();
+            }
         }
+        const result = await runGit(root, args, options);
         return result;
     });
     assert.deepEqual(snapshot.files.filter((file) => file.path === "new.ts").map((file) => [file.status, file.untracked]),
