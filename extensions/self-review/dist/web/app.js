@@ -1537,9 +1537,10 @@ function findLine(want, hunks, base) {
     for (let h = 0; h < hunks.length; h++) {
         const rows = hunks[h].rows;
         for (let i = 0; i < rows.length; i++) {
-            const committedAddition = want.base && base && want.base !== base && want.line.startsWith("add ")
-                && rows[i].t === "ctx" && `add ${rows[i].s}` === want.line;
-            if (rowLine(rows[i]) !== want.line && !committedAddition)
+            const changedBaseLine = !!(want.base && base && want.base !== base
+                && ((want.line.startsWith("add ") && rows[i].t === "ctx" && `add ${rows[i].s}` === want.line)
+                    || (want.line.startsWith("ctx ") && rows[i].t === "add" && `ctx ${rows[i].s}` === want.line)));
+            if (rowLine(rows[i]) !== want.line && !changedBaseLine)
                 continue;
             if (identity) {
                 if (`${rows[i].o ?? ""}` === identity)
@@ -1550,12 +1551,13 @@ function findLine(want, hunks, base) {
             if (best && score === best.score)
                 tied = true;
             else if (!best || score > best.score) {
-                best = { key: `r${h}:${i}`, score };
+                best = { key: `r${h}:${i}`, score, changedBaseLine };
                 tied = false;
             }
         }
     }
-    return best && !tied && best.score >= Math.min(1, want.above.length + want.below.length) ? best.key : null;
+    return best && !tied && (best.score >= Math.min(1, want.above.length + want.below.length)
+        || best.changedBaseLine) ? best.key : null;
 }
 const changeLines = (hunk) => hunk.rows.filter((row) => row.t !== "ctx").map(rowLine);
 // The hunk key (`h<hunk>`) of a remembered change, or null unless exactly one change has the same changed lines.

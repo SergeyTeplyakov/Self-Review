@@ -1671,14 +1671,15 @@ function findLine(want: LinePlace, hunks: DiffHunk[], base: string): string | nu
         while (count < wanted.length && count < near.length && near[count] === wanted[count]) count++;
         return count;
     };
-    let best: { key: string; score: number } | null = null;
+    let best: { key: string; score: number; changedBaseLine: boolean } | null = null;
     let tied = false;
     for (let h = 0; h < hunks.length; h++) {
         const rows = hunks[h].rows;
         for (let i = 0; i < rows.length; i++) {
-            const committedAddition = want.base && base && want.base !== base && want.line.startsWith("add ")
-                && rows[i].t === "ctx" && `add ${rows[i].s}` === want.line;
-            if (rowLine(rows[i]) !== want.line && !committedAddition) continue;
+            const changedBaseLine = !!(want.base && base && want.base !== base
+                && ((want.line.startsWith("add ") && rows[i].t === "ctx" && `add ${rows[i].s}` === want.line)
+                    || (want.line.startsWith("ctx ") && rows[i].t === "add" && `ctx ${rows[i].s}` === want.line)));
+            if (rowLine(rows[i]) !== want.line && !changedBaseLine) continue;
             if (identity) {
                 if (`${rows[i].o ?? ""}` === identity) return `r${h}:${i}`;
                 continue;
@@ -1686,12 +1687,13 @@ function findLine(want: LinePlace, hunks: DiffHunk[], base: string): string | nu
             const score = agree(want.above, placeAbove(rows, i)) + agree(want.below, placeBelow(rows, i));
             if (best && score === best.score) tied = true;
             else if (!best || score > best.score) {
-                best = { key: `r${h}:${i}`, score };
+                best = { key: `r${h}:${i}`, score, changedBaseLine };
                 tied = false;
             }
         }
     }
-    return best && !tied && best.score >= Math.min(1, want.above.length + want.below.length) ? best.key : null;
+    return best && !tied && (best.score >= Math.min(1, want.above.length + want.below.length)
+        || best.changedBaseLine) ? best.key : null;
 }
 
 const changeLines = (hunk: DiffHunk) => hunk.rows.filter((row) => row.t !== "ctx").map(rowLine);

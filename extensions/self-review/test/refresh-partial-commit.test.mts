@@ -121,3 +121,74 @@ test("an empty active editor reattaches to its added line after the commit is un
     assert.deepEqual((await position.samples()).slice(beforeUndoSamples).filter((sample) => sample.offset === null
         || Math.abs(sample.offset - beforeUndo) > 1).slice(0, 10), [], "the focused editor stays in place during the undo refresh");
 });
+
+test("an active draft on a committed context line reattaches after a soft reset", { timeout: 300_000 }, async (t) => {
+    const browser = await launch();
+    if (!browser) {
+        t.skip("No Chromium-based browser is available.");
+        return;
+    }
+    const f = await fixture();
+    const added = "// a newly committed line";
+    await f.put(FILE, lines((l) => {
+        l[19] = "export const line20 = 2000;";
+        l[379] = "export const line380 = 38000;";
+        l.splice(249, 0, added);
+    }));
+    await runGit(f.repo, ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "add", FILE]);
+    await runGit(f.repo, ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "add line"]);
+    await f.put(FILE, lines((l) => {
+        l[19] = "export const line20 = 2000;";
+        l[379] = "export const line380 = 38000;";
+        l.splice(249, 0, added);
+        l[250] = "// a nearby pending edit";
+    }));
+    const reviewId = await f.service.ensureReview({ repoPath: f.repo, base: "main", scope: "pending" });
+    const pending = { ...f, reviewId };
+    const server = await startServer(pending, "soft-reset-context-editor");
+    t.after(async () => {
+        await browser.close().catch(() => undefined);
+        await server.close().catch(() => undefined);
+        await rm(f.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    });
+    const page = await browser.newPage({ viewport: { width: 1000, height: 700 } });
+    await openAnchor(page, server.url);
+    const contextRow = page.locator("#main tr.row.ctx").filter({ has: page.locator("td.code", { hasText: added }) });
+    await contextRow.locator("td.ln").nth(1).click();
+    await page.locator("#main textarea:focus").waitFor();
+    await page.keyboard.type("Keep this draft");
+    const originalRevision = (await f.service.getReview(reviewId)).currentRevisionId;
+    const position = await watchAnchor(page, "focused-editor");
+    const beforeReset = await page.evaluate(() => {
+        const main = document.querySelector<HTMLElement>("#main");
+        return main && document.activeElement instanceof HTMLTextAreaElement
+            ? document.activeElement.getBoundingClientRect().top - main.getBoundingClientRect().top : null;
+    });
+    assert.ok(beforeReset !== null);
+    const beforeResetSamples = (await position.samples()).length;
+
+    await runGit(f.repo, ["reset", "--soft", "HEAD^"]);
+    await f.service.refresh(reviewId);
+    await settle(pending, page, position);
+
+    const result = await page.evaluate(() => {
+        const el = document.activeElement;
+        if (!(el instanceof HTMLTextAreaElement)) return null;
+        let row = el.closest("tr.inline")?.previousElementSibling;
+        while (row && !row.matches("tr.row")) row = row.previousElementSibling;
+        const main = document.querySelector<HTMLElement>("#main");
+        return {
+            text: row?.querySelector("td.code")?.textContent ?? null,
+            value: el.value,
+            revision: el.closest<HTMLElement>(".composer")?.dataset.revision ?? "",
+            top: main ? el.getBoundingClientRect().top - main.getBoundingClientRect().top : null,
+        };
+    });
+    assert.equal(result?.text, added, "the editor returns beside the unchanged line");
+    assert.equal(result?.value, "Keep this draft");
+    assert.equal(result?.revision, originalRevision);
+    assert.ok(result && result.top !== null && Math.abs(result.top - beforeReset) <= 1,
+        "the editor keeps its screen coordinate through the reset");
+    assert.deepEqual((await position.samples()).slice(beforeResetSamples).filter((sample) => sample.offset === null
+        || Math.abs(sample.offset - beforeReset) > 1).slice(0, 10), [], "the focused editor stays in place during the reset refresh");
+});
