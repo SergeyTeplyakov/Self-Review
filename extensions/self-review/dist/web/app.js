@@ -1539,6 +1539,7 @@ function findLine(want, hunks, base) {
     };
     let best = null;
     let tied = false;
+    let ambiguous = false;
     for (let h = 0; h < hunks.length; h++) {
         const rows = hunks[h].rows;
         for (let i = 0; i < rows.length; i++) {
@@ -1547,6 +1548,9 @@ function findLine(want, hunks, base) {
                     || (want.line.startsWith("ctx ") && rows[i].t === "add" && `ctx ${rows[i].s}` === want.line)));
             if (rowLine(rows[i]) !== want.line && !changedBaseLine)
                 continue;
+            if ((!want.above.length || !want.below.length)
+                && (rows[i - 1]?.s === rows[i].s || rows[i + 1]?.s === rows[i].s))
+                ambiguous = true;
             if (identity) {
                 if (`${rows[i].o ?? ""}` === identity)
                     return `r${h}:${i}`;
@@ -1561,7 +1565,7 @@ function findLine(want, hunks, base) {
             }
         }
     }
-    return best && !tied && best.score >= Math.min(1, want.above.length + want.below.length) ? best.key : null;
+    return best && !tied && !ambiguous && best.score >= Math.min(1, want.above.length + want.below.length) ? best.key : null;
 }
 const changeLines = (hunk) => hunk.rows.filter((row) => row.t !== "ctx").map(rowLine);
 // The hunk key (`h<hunk>`) of a remembered change, or null unless exactly one change has the same changed lines.

@@ -1679,6 +1679,7 @@ function findLine(want: LinePlace, hunks: DiffHunk[], base: string): string | nu
     };
     let best: { key: string; score: number } | null = null;
     let tied = false;
+    let ambiguous = false;
     for (let h = 0; h < hunks.length; h++) {
         const rows = hunks[h].rows;
         for (let i = 0; i < rows.length; i++) {
@@ -1686,6 +1687,8 @@ function findLine(want: LinePlace, hunks: DiffHunk[], base: string): string | nu
                 && ((want.line.startsWith("add ") && rows[i].t === "ctx" && `add ${rows[i].s}` === want.line)
                     || (want.line.startsWith("ctx ") && rows[i].t === "add" && `ctx ${rows[i].s}` === want.line)));
             if (rowLine(rows[i]) !== want.line && !changedBaseLine) continue;
+            if ((!want.above.length || !want.below.length)
+                && (rows[i - 1]?.s === rows[i].s || rows[i + 1]?.s === rows[i].s)) ambiguous = true;
             if (identity) {
                 if (`${rows[i].o ?? ""}` === identity) return `r${h}:${i}`;
                 continue;
@@ -1698,7 +1701,7 @@ function findLine(want: LinePlace, hunks: DiffHunk[], base: string): string | nu
             }
         }
     }
-    return best && !tied && best.score >= Math.min(1, want.above.length + want.below.length) ? best.key : null;
+    return best && !tied && !ambiguous && best.score >= Math.min(1, want.above.length + want.below.length) ? best.key : null;
 }
 
 const changeLines = (hunk: DiffHunk) => hunk.rows.filter((row) => row.t !== "ctx").map(rowLine);
