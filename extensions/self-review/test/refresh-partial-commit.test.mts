@@ -304,3 +304,62 @@ test("a draft with one-sided context does not choose between adjacent duplicate 
     assert.equal(result.value, "Keep this draft");
     assert.equal(result.attachedLineNumber, null, "one-sided context cannot select either adjacent copy");
 });
+
+test("a distant adjacent duplicate pair does not make a unique EOF anchor ambiguous", { timeout: 300_000 }, async (t) => {
+    const browser = await launch();
+    if (!browser) {
+        t.skip("No Chromium-based browser is available.");
+        return;
+    }
+    const f = await fixture();
+    const target = "// unique EOF target";
+    await f.put(FILE, lines((l) => {
+        l.push("const a = 1;", "const b = 2;", "const c = 3;", target);
+    }));
+    const reviewId = await f.service.ensureReview({ repoPath: f.repo, base: "main", scope: "pending" });
+    const pending = { ...f, reviewId };
+    const server = await startServer(pending, "distant-duplicate-editor");
+    t.after(async () => {
+        await browser.close().catch(() => undefined);
+        await server.close().catch(() => undefined);
+        await rm(f.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    });
+    const page = await browser.newPage({ viewport: { width: 1000, height: 700 } });
+    await openAnchor(page, server.url);
+    const targetRows = page.locator("#main tr.row.add").filter({ has: page.locator("td.code", { hasText: target }) });
+    await targetRows.locator("td.ln").nth(1).click();
+    await page.keyboard.type("Keep this draft");
+
+    await f.put(FILE, lines((l) => {
+        l.splice(99, 0, target, target);
+        l.push("const a = 1;", "const b = 2;", "const c = 3;", target);
+    }));
+    const position = await watchAnchor(page, "focused-editor");
+    await f.service.refresh(reviewId);
+    await settle(pending, page, position);
+    assert.equal(await targetRows.count(), 3);
+
+    const result = await page.evaluate(() => {
+        const editor = document.activeElement;
+        if (!(editor instanceof HTMLTextAreaElement)) return null;
+        const inline = editor.closest("tr.inline");
+        let row = inline?.previousElementSibling;
+        while (row && !row.matches("tr.row")) row = row.previousElementSibling;
+        return {
+            value: editor.value,
+            attachedText: row?.querySelector("td.code")?.textContent ?? null,
+        };
+    });
+    assert.ok(result, "the draft remains available after the refresh");
+    assert.equal(result.value, "Keep this draft");
+    assert.equal(result.attachedText, target, "the highest-scoring unique candidate remains selected");
+    const attachedRowIndex = await page.evaluate(() => {
+        const editor = document.activeElement;
+        if (!(editor instanceof HTMLTextAreaElement)) return null;
+        let row = editor.closest("tr.inline")?.previousElementSibling;
+        while (row && !row.matches("tr.row")) row = row.previousElementSibling;
+        return row instanceof HTMLTableRowElement ? row.rowIndex : null;
+    });
+    const eofRowIndex = await targetRows.nth(2).evaluate((row) => (row as HTMLTableRowElement).rowIndex);
+    assert.equal(attachedRowIndex, eofRowIndex, "the editor stays on the EOF occurrence rather than the distant pair");
+});
