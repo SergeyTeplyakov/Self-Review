@@ -192,3 +192,66 @@ test("an active draft on a committed context line reattaches after a soft reset"
     assert.deepEqual((await position.samples()).slice(beforeResetSamples).filter((sample) => sample.offset === null
         || Math.abs(sample.offset - beforeReset) > 1).slice(0, 10), [], "the focused editor stays in place during the reset refresh");
 });
+
+test("a deleted committed addition does not move its draft to an identical context line", { timeout: 300_000 }, async (t) => {
+    const browser = await launch();
+    if (!browser) {
+        t.skip("No Chromium-based browser is available.");
+        return;
+    }
+    const f = await fixture();
+    const repeated = "// repeated committed line";
+    await f.put(FILE, lines((l) => {
+        l[19] = "export const line20 = 2000;";
+        l[379] = "export const line380 = 38000;";
+        l.splice(99, 0, repeated);
+        l.splice(249, 0, repeated);
+    }));
+    const reviewId = await f.service.ensureReview({ repoPath: f.repo, base: "main", scope: "pending" });
+    const pending = { ...f, reviewId };
+    const server = await startServer(pending, "deleted-committed-addition-editor");
+    t.after(async () => {
+        await browser.close().catch(() => undefined);
+        await server.close().catch(() => undefined);
+        await rm(f.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    });
+    const page = await browser.newPage({ viewport: { width: 1000, height: 700 } });
+    await openAnchor(page, server.url);
+    const repeatedRows = page.locator("#main tr.row.add").filter({ has: page.locator("td.code", { hasText: repeated }) });
+    await repeatedRows.nth(0).locator("td.ln").nth(1).click();
+    await page.keyboard.type("Keep this draft");
+    await runGit(f.repo, ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "add", FILE]);
+    await runGit(f.repo, ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "add repeated lines"]);
+    await f.put(FILE, lines((l) => {
+        l[19] = "export const line20 = 2000;";
+        l[379] = "export const line380 = 38000;";
+        l.splice(99, 0, repeated);
+        l.splice(249, 0, repeated);
+        const first = l.indexOf(repeated);
+        assert.notEqual(first, -1);
+        l.splice(first, 1);
+        const remaining = l.indexOf(repeated);
+        assert.notEqual(remaining, -1);
+        l[remaining + 1] = "// a pending edit beside the other occurrence";
+    }));
+    const position = await watchAnchor(page, "focused-editor");
+    await f.service.refresh(reviewId);
+    await settle(pending, page, position);
+    await page.locator("#main tr.row.del").filter({ has: page.locator("td.code", { hasText: repeated }) }).waitFor();
+    assert.equal(await page.locator("#main tr.row.ctx").filter({ has: page.locator("td.code", { hasText: repeated }) }).count(), 1);
+
+    const result = await page.evaluate(() => {
+        const editor = document.activeElement;
+        if (!(editor instanceof HTMLTextAreaElement)) return null;
+        const inline = editor.closest("tr.inline");
+        let row = inline?.previousElementSibling;
+        while (row && !row.matches("tr.row")) row = row.previousElementSibling;
+        return {
+            value: editor.value,
+            attachedText: row?.querySelector("td.code")?.textContent ?? null,
+        };
+    });
+    assert.ok(result, "the draft remains available after the refresh");
+    assert.equal(result.value, "Keep this draft");
+    assert.equal(result.attachedText, null, "the draft is not attached to the unrelated identical line");
+});

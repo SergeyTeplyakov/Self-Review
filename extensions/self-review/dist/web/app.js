@@ -1527,10 +1527,15 @@ function findLine(want, hunks, base) {
     // or replaced, an identical line elsewhere with the same neighbours is a different line, so nothing is found.
     const identity = want.o && want.base && want.base === base ? want.o : "";
     const agree = (wanted, near) => {
-        let count = 0;
-        while (count < wanted.length && count < near.length && near[count] === wanted[count])
-            count++;
-        return count;
+        // Nearby edits can shift the context window while preserving its lines and order.
+        const scores = Array.from({ length: wanted.length + 1 }, () => Array(near.length + 1).fill(0));
+        for (let i = 0; i < wanted.length; i++) {
+            for (let j = 0; j < near.length; j++) {
+                scores[i + 1][j + 1] = wanted[i] === near[j]
+                    ? scores[i][j] + 1 : Math.max(scores[i][j + 1], scores[i + 1][j]);
+            }
+        }
+        return scores[wanted.length][near.length];
     };
     let best = null;
     let tied = false;
@@ -1551,13 +1556,12 @@ function findLine(want, hunks, base) {
             if (best && score === best.score)
                 tied = true;
             else if (!best || score > best.score) {
-                best = { key: `r${h}:${i}`, score, changedBaseLine };
+                best = { key: `r${h}:${i}`, score };
                 tied = false;
             }
         }
     }
-    return best && !tied && (best.score >= Math.min(1, want.above.length + want.below.length)
-        || best.changedBaseLine) ? best.key : null;
+    return best && !tied && best.score >= Math.min(1, want.above.length + want.below.length) ? best.key : null;
 }
 const changeLines = (hunk) => hunk.rows.filter((row) => row.t !== "ctx").map(rowLine);
 // The hunk key (`h<hunk>`) of a remembered change, or null unless exactly one change has the same changed lines.
