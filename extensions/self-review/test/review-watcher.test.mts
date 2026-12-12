@@ -2,7 +2,7 @@ import { test } from "node:test";
 import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { readdirSync, writeFileSync } from "node:fs";
+import { readdirSync, writeFileSync, type FSWatcher } from "node:fs";
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -24,7 +24,8 @@ async function until(predicate: () => boolean | Promise<boolean>): Promise<void>
     }
 }
 
-async function fixture(t: TestContext) {
+type WatchChange = (file: string | null, event?: "rename" | "change") => void;
+async function fixture(t: TestContext, captureWatchers = false) {
     const tmp = await realpath(await mkdtemp(path.join(os.tmpdir(), "sr-watch-")));
     const repo = path.join(tmp, "repo");
     const git = (...args: string[]) => runGit(repo, ["-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "core.autocrlf=false", ...args]);
@@ -37,13 +38,18 @@ async function fixture(t: TestContext) {
     const service = new ReviewService({ store });
     const id = await service.ensureReview({ repoPath: repo, scope: "pending", exclude: ["excluded.ts"] });
     let refreshes = 0;
+    const watchers = new Map<string, WatchChange>();
     const logs: string[] = [];
+    const watchDirectory = (root: string, changed: WatchChange, _failed: (error: Error) => void): Pick<FSWatcher, "close"> => {
+        watchers.set(root, changed);
+        return { close() {} };
+    };
     const watcher = new ReviewWatcher({
         getReview: (id) => service.getReview(id),
         refresh: async (id, current) => { refreshes++; return service.refresh(id, current); },
-    }, (text) => logs.push(text), 100);
+    }, (text) => logs.push(text), 100, captureWatchers ? watchDirectory : undefined);
     t.after(async () => { await watcher.close(); await rm(tmp, { recursive: true, force: true }); });
-    return { tmp, repo, git, store, service, id, watcher, logs, count: () => refreshes };
+    return { tmp, repo, git, store, service, id, watcher, logs, watchers, count: () => refreshes };
 }
 
 test("pending and all match Git's inventory and patch without counting CRLF index stat mismatches", async (t) => {
@@ -786,17 +792,21 @@ test("HEAD/index changes in linked worktrees and shared base refs refresh; close
 });
 
 test("switching reviews releases the former checkout and failed setup leaves manual refresh usable", async (t) => {
-    const f = await fixture(t);
+    const f = await fixture(t, true);
     await f.watcher.setReview(f.id);
+    const formerCheckoutChanged = f.watchers.get(f.repo);
+    assert.ok(formerCheckoutChanged);
     const other = path.join(f.tmp, "other");
     await f.git("worktree", "add", "-qb", "other", other);
     const otherId = await f.service.ensureReview({ repoPath: other, scope: "pending" });
     await f.watcher.setReview(otherId);
     const count = f.count();
-    await writeFile(path.join(f.repo, "file.ts"), "no longer watched\n");
-    await delay(400);
-    assert.equal(f.count(), count);
-    await writeFile(path.join(other, "file.ts"), "watched\n");
+    formerCheckoutChanged("file.ts", "change");
+    await delay(150);
+    assert.equal(f.count(), count, "a queued event from the former checkout is ignored after switching reviews");
+    const currentCheckoutChanged = f.watchers.get(other);
+    assert.ok(currentCheckoutChanged);
+    currentCheckoutChanged("file.ts", "change");
     await until(() => f.count() > count);
     await f.watcher.setReview("missing-review");
     assert.match(f.logs[0] ?? "", /automatic refresh unavailable.*Manual Refresh remains available/);
