@@ -97,6 +97,43 @@ test("an active line comment editor keeps its screen coordinate, draft, focus an
     });
 });
 
+test("an empty active line editor survives a background refresh", { timeout: 300_000 }, async (t) => {
+    const browser = await launch();
+    if (!browser) {
+        t.skip("No Chromium-based browser is available.");
+        return;
+    }
+    const f = await fixture();
+    const server = await startServer(f, "viewport-empty-editor");
+    t.after(async () => {
+        await browser.close().catch(() => undefined);
+        await server.close().catch(() => undefined);
+        await rm(f.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    });
+    const page = await browser.newPage({ viewport: { width: 1000, height: 700 } });
+    await openAnchor(page, server.url);
+    await page.locator("#main tr.row").filter({ has: page.locator("td.code", { hasText: ANCHOR }) }).locator("td.ln").nth(1).click();
+    const field = page.locator(`#main textarea[data-composer="line:${FILE}:new:250-250"]`);
+    await field.waitFor();
+    await field.focus();
+
+    const position = await watchAnchor(page, "focused-editor");
+    await f.put(FILE, lines((l) => { l.splice(100, 0, ...Array.from({ length: 10 }, (_, i) => `// inserted ${i}`)); }));
+    await f.service.refresh(f.reviewId);
+    await settle(f, page, position);
+
+    const activeEditor = page.locator("#main textarea:focus");
+    assert.equal(await activeEditor.count(), 1, "the empty editor stays open and focused");
+    assert.ok(await activeEditor.isVisible());
+    const [initial] = await position.samples();
+    const start = initial.offset;
+    assert.ok(start !== null);
+    assert.deepEqual((await position.samples()).filter((sample) => sample.offset === null
+        || Math.abs(sample.offset - start) > 1).slice(0, 10), [], "the empty editor keeps its screen coordinate");
+    await page.keyboard.type("Continue writing");
+    assert.equal(await activeEditor.inputValue(), "Continue writing");
+});
+
 test("an active reply editor keeps its screen coordinate, draft, focus and selection when lines are added above its discussion", { timeout: 300_000 }, async (t) => {
     await editorKeepsItsPlace(t, "viewport-reply", async (page, f, url) => {
         const { thread } = await f.service.createThread(f.reviewId, {

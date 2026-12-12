@@ -3450,9 +3450,11 @@ function pinComposers(): void {
         const images = getDraftImages(key);
         const upload = imageUploads.get(key);
         const pending = state.pending.get(key);
+        const active = document.activeElement;
+        const focused = active instanceof HTMLTextAreaElement && active.dataset.composer === key;
         state.open.delete(key);
         composerContexts.delete(key);
-        if (!draft && !images.length && !upload && !pending) return null;
+        if (!draft && !images.length && !upload && !pending && !focused) return null;
         const pinnedKey = `pinned:${options.revisionId}:${key}`;
         pinnedComposers.set(pinnedKey, { ...options, alwaysOpen: true });
         setDraft(pinnedKey, draft);
