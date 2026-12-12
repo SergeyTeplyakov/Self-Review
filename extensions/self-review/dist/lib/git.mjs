@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("f78035d54be23908122eb0588ba254ad8cc590402a83a64e3e4ee5912ddd4fd4");
+__selfReviewAssertBuild("8f6c9d17743c48770bd110261b12e9e3dd299f9dc045a8e169a9219090fa5551");
 // Read-only git access for capturing review snapshots. Never mutates the repository:
 // GIT_OPTIONAL_LOCKS=0 keeps diff/status from rewriting the index.
 import { allFinished, readGitBlobPrefixes, runGit } from "./git-process.mjs";
@@ -223,13 +223,13 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
     const pathspec = buildPathspec(paths, exclude);
     // Explicit prefixes keep the a/ and b/ headers the parser expects, whatever diff.noprefix or diff.mnemonicPrefix say.
     // --no-textconv keeps hunks in the file's real content, which anchors and agent edits use.
-    const [diff, list, status] = await allFinished([
+    const [diff, list] = await allFinished([
         readGit(repoRoot, [
             "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--full-index", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/", `-U${contextLines}`, baseCommit, "--", ...pathspec,
         ]),
         includeUntracked ? readGit(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...pathspec]) : null,
-        readGit(repoRoot, ["status", "--porcelain=v1", "-z", `--untracked-files=${includeUntracked ? "all" : "no"}`, "--", ...pathspec]),
     ]);
+    const status = await readGit(repoRoot, ["status", "--porcelain=v1", "-z", `--untracked-files=${includeUntracked ? "all" : "no"}`, "--", ...pathspec]);
     const textImageIds = new Map();
     const patches = parseDiffPatches(diff.stdout, textImageIds);
     await addImageSides(repoRoot, baseCommit, patches, textImageIds);

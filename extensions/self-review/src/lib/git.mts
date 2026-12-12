@@ -244,13 +244,13 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
 
     // Explicit prefixes keep the a/ and b/ headers the parser expects, whatever diff.noprefix or diff.mnemonicPrefix say.
     // --no-textconv keeps hunks in the file's real content, which anchors and agent edits use.
-    const [diff, list, status] = await allFinished([
+    const [diff, list] = await allFinished([
         readGit(repoRoot, [
             "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--full-index", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/", `-U${contextLines}`, baseCommit, "--", ...pathspec,
         ]),
         includeUntracked ? readGit(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...pathspec]) : null,
-        readGit(repoRoot, ["status", "--porcelain=v1", "-z", `--untracked-files=${includeUntracked ? "all" : "no"}`, "--", ...pathspec]),
     ]);
+    const status = await readGit(repoRoot, ["status", "--porcelain=v1", "-z", `--untracked-files=${includeUntracked ? "all" : "no"}`, "--", ...pathspec]);
     const textImageIds = new Map<DiffFile, [string, string]>();
     const patches = parseDiffPatches(diff.stdout, textImageIds);
     await addImageSides(repoRoot, baseCommit, patches, textImageIds);

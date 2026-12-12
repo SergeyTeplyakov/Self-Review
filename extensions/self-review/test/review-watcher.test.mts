@@ -110,6 +110,20 @@ test("pending and all match Git's inventory and patch without counting CRLF inde
     assert.deepEqual(changed.uncommittedFiles.sort(), [testFile, "file.ts", "generated.txt", "new.ts", "staged.ts"]);
 });
 
+test("capture reads status after the tracked diff", async (t) => {
+    const f = await fixture(t);
+    await writeFile(path.join(f.repo, "file.ts"), "edited\n");
+    let diffFinished = false;
+    const snapshot = await captureSnapshot({ repoRoot: f.repo, base: null, scope: "pending" }, async (root, args, options) => {
+        if (args[0] === "status") assert.equal(diffFinished, true, "status must follow the tracked diff");
+        const result = await runGit(root, args, options);
+        if (args[0] === "diff" && !args.includes("--name-only")) diffFinished = true;
+        return result;
+    });
+    assert.deepEqual(snapshot.uncommittedFiles, ["file.ts"]);
+    assert.ok(snapshot.files.some((file) => file.path === "file.ts"));
+});
+
 test("a file staged during capture appears only once", async (t) => {
     const f = await fixture(t);
     await writeFile(path.join(f.repo, "new.ts"), "new content\n");
