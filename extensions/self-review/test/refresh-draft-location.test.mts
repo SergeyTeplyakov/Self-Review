@@ -138,3 +138,39 @@ test("a draft stays beside a surviving addition when adjacent base lines are del
         assert.equal(await editor.evaluate(el => el.closest("tr.inline")?.previousElementSibling?.querySelector("td.code")?.textContent), target, label);
     }
 });
+
+test("one trailing neighbor cannot distinguish an added line from its new adjacent copy", async (t) => {
+    const target = "// target";
+    const source = (copy: boolean) => lines(l => l.push("A", "B", "C", ...(copy ? [target] : []), target, "Y"));
+    const opened = await pendingDraft(t, source(false));
+    if (!opened) return;
+    const { page, pending } = opened;
+    const rows = page.locator("#main tr.row.add").filter({ has: page.locator("td.code", { hasText: target }) });
+    await rows.locator("td.ln").nth(1).click();
+    await page.keyboard.type("Keep my original draft");
+    const position = await watchAnchor(page, "focused-editor");
+    await pending.put(FILE, source(true));
+    await pending.service.refresh(pending.reviewId);
+    await settle(pending, page, position);
+    assert.equal(await rows.count(), 2);
+    const editor = page.locator("#main textarea:focus");
+    assert.equal(await editor.inputValue(), "Keep my original draft");
+    assert.equal(await editor.evaluate(el => el.closest("tr.inline")?.previousElementSibling?.querySelector("td.code")?.textContent ?? null), null);
+});
+
+test("a draft on the second of two identical additions keeps its place when the pair stays intact", async (t) => {
+    const target = "// same";
+    const source = (extra: string[]) => lines(l => l.push("A", ...extra, target, target, "Y"));
+    const opened = await pendingDraft(t, source([]));
+    if (!opened) return;
+    const { page, pending } = opened;
+    const rows = page.locator("#main tr.row.add").filter({ has: page.locator("td.code", { hasText: target }) });
+    await rows.nth(1).locator("td.ln").nth(1).click();
+    await page.keyboard.type("Keep the second copy");
+    const position = await watchAnchor(page, "focused-editor");
+    await pending.put(FILE, source(["B", "C", "D"]));
+    await pending.service.refresh(pending.reviewId);
+    await settle(pending, page, position);
+    assert.equal(await rows.count(), 2);
+    assert.equal(await rows.nth(1).locator("xpath=following-sibling::*[1]").locator("textarea:focus").inputValue(), "Keep the second copy");
+});

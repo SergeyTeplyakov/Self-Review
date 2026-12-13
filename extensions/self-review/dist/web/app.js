@@ -1516,6 +1516,7 @@ const isLinePlace = (value) => isRecord(value) && typeof value.line === "string"
     && (value.afterOld === undefined || isBoundary(value.afterOld))
     && (value.siteStart === undefined || (isBoundary(value.siteStart) && value.afterOld !== undefined && value.siteStart <= value.afterOld))
     && (value.uniqueAtSite === undefined || typeof value.uniqueAtSite === "boolean")
+    && (value.copies === undefined || (isRecord(value.copies) && isBoundary(value.copies.count) && isBoundary(value.copies.index) && value.copies.index < value.copies.count))
     && typeof value.o === "string" && typeof value.base === "string" && isStringArray(value.above) && isStringArray(value.below);
 const placeAbove = (rows, i) => rows.slice(Math.max(0, i - PLACE_CONTEXT), i).reverse().map((row) => row.s);
 const placeBelow = (rows, i) => rows.slice(i + 1, i + 1 + PLACE_CONTEXT).map((row) => row.s);
@@ -1536,6 +1537,13 @@ function insertionSite(hunk, firstAddition) {
 }
 function linePlace(hunk, i, base) {
     const row = hunk.rows[i];
+    let first = i, last = i;
+    const same = (other) => other?.t === row.t && other.s === row.s;
+    while (same(hunk.rows[first - 1]))
+        first--;
+    while (same(hunk.rows[last + 1]))
+        last++;
+    const copies = { count: last - first + 1, index: i - first };
     let site;
     let uniqueAtSite;
     if (row.t === "add") {
@@ -1552,7 +1560,7 @@ function linePlace(hunk, i, base) {
                 uniqueAtSite = false;
         }
     }
-    return { line: rowLine(row), o: `${row.o ?? ""}`, siteStart: site?.start, afterOld: site?.end, uniqueAtSite, base, above: placeAbove(hunk.rows, i), below: placeBelow(hunk.rows, i) };
+    return { line: rowLine(row), o: `${row.o ?? ""}`, siteStart: site?.start, afterOld: site?.end, uniqueAtSite, copies, base, above: placeAbove(hunk.rows, i), below: placeBelow(hunk.rows, i) };
 }
 // The row key (`r<hunk>:<row>`) of a remembered line in a diff against `base`, or null when no row is unambiguously
 // that line.
@@ -1561,6 +1569,9 @@ function findLine(want, hunks, base) {
     // or replaced, an identical line elsewhere with the same neighbours is a different line, so nothing is found.
     const identity = want.o && want.base && want.base === base ? want.o : "";
     const sameBaseAddition = want.base !== "" && want.base === base && want.line.startsWith("add ");
+    const changedBase = !!(want.base && base && want.base !== base);
+    const matches = (row) => rowLine(row) === want.line || (changedBase
+        && ((row.t === "ctx" && `add ${row.s}` === want.line) || (row.t === "add" && `ctx ${row.s}` === want.line)));
     const agree = (wanted, near) => {
         // Nearby edits can shift the context window while preserving its lines and order.
         const scores = Array.from({ length: wanted.length + 1 }, () => Array(near.length + 1).fill(0));
@@ -1579,13 +1590,11 @@ function findLine(want, hunks, base) {
     for (let h = 0; h < hunks.length; h++) {
         const rows = hunks[h].rows;
         let site;
+        let firstCopy = 0, endCopies = 0;
         for (let i = 0; i < rows.length; i++) {
             if (sameBaseAddition && rows[i].t === "add" && rows[i - 1]?.t !== "add")
                 site = insertionSite(hunks[h], i);
-            const changedBaseLine = !!(want.base && base && want.base !== base
-                && ((want.line.startsWith("add ") && rows[i].t === "ctx" && `add ${rows[i].s}` === want.line)
-                    || (want.line.startsWith("ctx ") && rows[i].t === "add" && `ctx ${rows[i].s}` === want.line)));
-            if (rowLine(rows[i]) !== want.line && !changedBaseLine)
+            if (!matches(rows[i]))
                 continue;
             if (sameBaseAddition) {
                 const start = want.siteStart ?? want.afterOld;
@@ -1594,13 +1603,23 @@ function findLine(want, hunks, base) {
                 exactSite = start === site.start && want.afterOld === site.end;
             }
             candidates++;
-            const ambiguous = (!want.above.length || !want.below.length)
-                && (rows[i - 1]?.s === rows[i].s || rows[i + 1]?.s === rows[i].s);
             if (identity) {
                 if (`${rows[i].o ?? ""}` === identity)
                     return `r${h}:${i}`;
                 continue;
             }
+            if (i >= endCopies) {
+                firstCopy = i;
+                endCopies = i + 1;
+                while (endCopies < rows.length && matches(rows[endCopies]))
+                    endCopies++;
+            }
+            // Context can identify a run, not which identical copy was inserted or removed. An unchanged
+            // run preserves the draft's ordinal; a changed run must not win on an asymmetric context score.
+            const count = endCopies - firstCopy;
+            const ambiguous = want.copies ? count !== want.copies.count : count !== 1 || want.above[0] === rows[i].s || want.below[0] === rows[i].s;
+            if (!ambiguous && i - firstCopy !== (want.copies?.index ?? 0))
+                continue;
             const score = agree(want.above, placeAbove(rows, i)) + agree(want.below, placeBelow(rows, i));
             if (best && score === best.score)
                 tied = true;
