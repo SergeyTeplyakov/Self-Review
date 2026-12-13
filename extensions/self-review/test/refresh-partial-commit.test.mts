@@ -31,8 +31,7 @@ test("a draft stays beside an added line committed while another nearby edit rem
     await page.keyboard.type("Keep this draft");
     const originalRevision = (await f.service.getReview(reviewId)).currentRevisionId;
     const position = await watchAnchor(page, "focused-editor");
-    await runGit(f.repo, ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "add", FILE]);
-    await runGit(f.repo, ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "add line"]);
+    await f.commitFile("add line");
     await f.put(FILE, lines((l) => {
         l[19] = "export const line20 = 2000;";
         l[379] = "export const line380 = 38000;";
@@ -85,8 +84,7 @@ test("an empty active editor reattaches to its added line after the commit is un
     const start = initial[0]?.offset;
     assert.ok(start !== null && start !== undefined);
 
-    await runGit(f.repo, ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "add", FILE]);
-    await runGit(f.repo, ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "add line"]);
+    await f.commitFile("add line");
     await f.service.refresh(reviewId);
     await settle(pending, page, position);
     const beforeUndo = await page.evaluate(() => {
@@ -135,8 +133,7 @@ test("an active draft on a committed context line reattaches after a soft reset"
         l[379] = "export const line380 = 38000;";
         l.splice(249, 0, added);
     }));
-    await runGit(f.repo, ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "add", FILE]);
-    await runGit(f.repo, ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "add line"]);
+    await f.commitFile("add line");
     await f.put(FILE, lines((l) => {
         l[19] = "export const line20 = 2000;";
         l[379] = "export const line380 = 38000;";
@@ -220,8 +217,7 @@ test("a deleted committed addition does not move its draft to an identical conte
     const repeatedRows = page.locator("#main tr.row.add").filter({ has: page.locator("td.code", { hasText: repeated }) });
     await repeatedRows.nth(0).locator("td.ln").nth(1).click();
     await page.keyboard.type("Keep this draft");
-    await runGit(f.repo, ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "add", FILE]);
-    await runGit(f.repo, ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "add repeated lines"]);
+    await f.commitFile("add repeated lines");
     await f.put(FILE, lines((l) => {
         l[19] = "export const line20 = 2000;";
         l[379] = "export const line380 = 38000;";
@@ -348,18 +344,12 @@ test("a distant adjacent duplicate pair does not make a unique EOF anchor ambigu
         return {
             value: editor.value,
             attachedText: row?.querySelector("td.code")?.textContent ?? null,
+            attachedRowIndex: row instanceof HTMLTableRowElement ? row.rowIndex : null,
         };
     });
     assert.ok(result, "the draft remains available after the refresh");
     assert.equal(result.value, "Keep this draft");
     assert.equal(result.attachedText, target, "the highest-scoring unique candidate remains selected");
-    const attachedRowIndex = await page.evaluate(() => {
-        const editor = document.activeElement;
-        if (!(editor instanceof HTMLTextAreaElement)) return null;
-        let row = editor.closest("tr.inline")?.previousElementSibling;
-        while (row && !row.matches("tr.row")) row = row.previousElementSibling;
-        return row instanceof HTMLTableRowElement ? row.rowIndex : null;
-    });
     const eofRowIndex = await targetRows.nth(2).evaluate((row) => (row as HTMLTableRowElement).rowIndex);
-    assert.equal(attachedRowIndex, eofRowIndex, "the editor stays on the EOF occurrence rather than the distant pair");
+    assert.equal(result.attachedRowIndex, eofRowIndex, "the editor stays on the EOF occurrence rather than the distant pair");
 });

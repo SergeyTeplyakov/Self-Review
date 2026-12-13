@@ -50,7 +50,11 @@ export async function fixture(shared: (lines: string[]) => void = () => {}) {
     await git("commit", "-qam", "feature");
     const service = new ReviewService({ store: new Store(path.join(tmp, "data")) });
     const reviewId = await service.ensureReview({ repoPath: repo, base: "main", scope: "all" });
-    return { tmp, repo, put, service, reviewId };
+    const commitFile = async (message: string) => {
+        await git("add", "--", FILE);
+        await git("commit", "-qm", message, "--", FILE);
+    };
+    return { tmp, repo, put, service, reviewId, commitFile };
 }
 
 export type Fixture = Awaited<ReturnType<typeof fixture>>;

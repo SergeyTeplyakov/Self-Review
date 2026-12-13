@@ -1645,19 +1645,39 @@ function findAnchor(main: HTMLElement, anchor: ViewAnchor): { el: HTMLElement; e
 // Where a comment being written sits in a diff, so it can stay there after the diff changes. Unlike the reader's
 // place, it is only found again from unambiguous evidence, never by its new line number, which an identical line added
 // above can take: a line by its base line number while the diff keeps that base, otherwise by the lines next to it;
-// a change by its exact changed lines.
-type LinePlace = { line: string; o: string; base: string; above: string[]; below: string[] };
+// a change by its changed lines and their base positions or surrounding context.
+type LinePlace = { line: string; o: string; afterOld?: number; uniqueAtSite?: boolean; base: string; above: string[]; below: string[] };
 const PLACE_CONTEXT = 3;
 const rowLine = (row: DiffRow) => `${row.t} ${row.s}`;
 const isLinePlace = (value: unknown): value is LinePlace => isRecord(value) && typeof value.line === "string"
+    && (value.afterOld === undefined || (typeof value.afterOld === "number" && Number.isSafeInteger(value.afterOld) && value.afterOld >= 0))
+    && (value.uniqueAtSite === undefined || typeof value.uniqueAtSite === "boolean")
     && typeof value.o === "string" && typeof value.base === "string" && isStringArray(value.above) && isStringArray(value.below);
 const placeAbove = (rows: DiffRow[], i: number) => rows.slice(Math.max(0, i - PLACE_CONTEXT), i).reverse().map((row) => row.s);
 const placeBelow = (rows: DiffRow[], i: number) => rows.slice(i + 1, i + 1 + PLACE_CONTEXT).map((row) => row.s);
 // The commit whose lines the current diff's base line numbers count.
 const diffBase = () => state.snapshot?.baseCommit ?? "";
 
+// A zero-length old range starts immediately after oldStart, not before it.
+const oldBeforeHunk = (hunk: DiffHunk) => hunk.oldStart === undefined ? undefined : hunk.oldStart - (hunk.oldLines === 0 ? 0 : 1);
+
 function linePlace(hunk: DiffHunk, i: number, base: string): LinePlace {
-    return { line: rowLine(hunk.rows[i]), o: `${hunk.rows[i].o ?? ""}`, base, above: placeAbove(hunk.rows, i), below: placeBelow(hunk.rows, i) };
+    const row = hunk.rows[i];
+    let afterOld: number | undefined;
+    let uniqueAtSite: boolean | undefined;
+    if (row.t === "add") {
+        let j = i - 1;
+        uniqueAtSite = true;
+        while (j >= 0 && hunk.rows[j].t === "add") {
+            if (hunk.rows[j].s === row.s) uniqueAtSite = false;
+            j--;
+        }
+        afterOld = hunk.rows[j]?.o ?? oldBeforeHunk(hunk);
+        for (let k = i + 1; hunk.rows[k]?.t === "add"; k++) {
+            if (hunk.rows[k].s === row.s) uniqueAtSite = false;
+        }
+    }
+    return { line: rowLine(row), o: `${row.o ?? ""}`, afterOld, uniqueAtSite, base, above: placeAbove(hunk.rows, i), below: placeBelow(hunk.rows, i) };
 }
 
 // The row key (`r<hunk>:<row>`) of a remembered line in a diff against `base`, or null when no row is unambiguously
@@ -1666,6 +1686,7 @@ function findLine(want: LinePlace, hunks: DiffHunk[], base: string): string | nu
     // A base line number names one line of the base, which lines added above do not change. When that line is deleted
     // or replaced, an identical line elsewhere with the same neighbours is a different line, so nothing is found.
     const identity = want.o && want.base && want.base === base ? want.o : "";
+    const sameBaseAddition = want.base !== "" && want.base === base && want.line.startsWith("add ");
     const agree = (wanted: string[], near: string[]) => {
         // Nearby edits can shift the context window while preserving its lines and order.
         const scores = Array.from({ length: wanted.length + 1 }, () => Array<number>(near.length + 1).fill(0));
@@ -1679,13 +1700,18 @@ function findLine(want: LinePlace, hunks: DiffHunk[], base: string): string | nu
     };
     let best: { key: string; score: number; ambiguous: boolean } | null = null;
     let tied = false;
+    let candidates = 0;
     for (let h = 0; h < hunks.length; h++) {
         const rows = hunks[h].rows;
+        let old = oldBeforeHunk(hunks[h]);
         for (let i = 0; i < rows.length; i++) {
+            old = rows[i].o ?? old;
             const changedBaseLine = !!(want.base && base && want.base !== base
                 && ((want.line.startsWith("add ") && rows[i].t === "ctx" && `add ${rows[i].s}` === want.line)
                     || (want.line.startsWith("ctx ") && rows[i].t === "add" && `ctx ${rows[i].s}` === want.line)));
             if (rowLine(rows[i]) !== want.line && !changedBaseLine) continue;
+            if (sameBaseAddition && (want.afterOld === undefined || old !== want.afterOld)) continue;
+            candidates++;
             const ambiguous = (!want.above.length || !want.below.length)
                 && (rows[i - 1]?.s === rows[i].s || rows[i + 1]?.s === rows[i].s);
             if (identity) {
@@ -1700,16 +1726,41 @@ function findLine(want: LinePlace, hunks: DiffHunk[], base: string): string | nu
             }
         }
     }
-    return best && !tied && !best.ambiguous && best.score >= Math.min(1, want.above.length + want.below.length) ? best.key : null;
+    if (!best || tied || best.ambiguous) return null;
+    // Unique on both sides of the refresh at the same insertion site, even when new rows displace every neighbor.
+    if (sameBaseAddition && want.uniqueAtSite && candidates === 1) return best.key;
+    return best.score >= Math.min(1, want.above.length + want.below.length) ? best.key : null;
 }
 
-const changeLines = (hunk: DiffHunk) => hunk.rows.filter((row) => row.t !== "ctx").map(rowLine);
+type ChangePlace = { base: string; lines: string[]; positions: number[]; above: string[]; below: string[] };
+const isChangePlace = (v: unknown): v is ChangePlace => isRecord(v) && typeof v.base === "string"
+    && isStringArray(v.lines) && v.lines.length > 0 && Array.isArray(v.positions) && v.positions.length === v.lines.length
+    && v.positions.every(n => Number.isSafeInteger(n) && n >= 0) && isStringArray(v.above) && isStringArray(v.below);
+const sameSequence = <T>(a: T[], b: T[]) => a.length === b.length && a.every((v, i) => v === b[i]);
 
-// The hunk key (`h<hunk>`) of a remembered change, or null unless exactly one change has the same changed lines.
-function findChange(want: string[], hunks: DiffHunk[]): string | null {
+function changePlace(hunk: DiffHunk, base: string): ChangePlace | undefined {
+    const lines: string[] = [], positions: number[] = [];
+    let first = -1, last = -1;
+    let old = oldBeforeHunk(hunk);
+    for (const [i, row] of hunk.rows.entries()) {
+        old = row.o ?? old;
+        if (row.t === "ctx") continue;
+        if (old === undefined) return undefined;
+        if (first < 0) first = i;
+        last = i;
+        lines.push(rowLine(row));
+        positions.push(old);
+    }
+    return first < 0 ? undefined : { base, lines, positions, above: placeAbove(hunk.rows, first), below: placeBelow(hunk.rows, last) };
+}
+
+function findChange(want: ChangePlace, hunks: DiffHunk[], base: string): string | null {
     const found = hunks.flatMap((hunk, h) => {
-        const lines = hunk.gap ? [] : changeLines(hunk);
-        return lines.length && lines.length === want.length && lines.every((line, i) => line === want[i]) ? [`h${h}`] : [];
+        const candidate = !hunk.gap && changePlace(hunk, base);
+        if (!candidate || !sameSequence(want.lines, candidate.lines)) return [];
+        const matches = want.base && base === want.base ? sameSequence(want.positions, candidate.positions)
+            : (want.above.length || want.below.length) && sameSequence(want.above, candidate.above) && sameSequence(want.below, candidate.below);
+        return matches ? [`h${h}`] : [];
     });
     return found.length === 1 ? found[0] : null;
 }
@@ -3310,24 +3361,25 @@ function renderSide(background = false): void {
     restoreActionFocus(side, focus);
 }
 
-function focusedPinnedComposer(path: string): boolean {
+function focusedPinnedComposer(view: Extract<View, { path: string }>): boolean {
     const active = document.activeElement;
     const key = active instanceof HTMLTextAreaElement ? active.dataset.composer : undefined;
-    return !!key && [...pinnedComposers].some(([pinnedKey, options]) => options.path === path
+    return !!key && [...pinnedComposers].some(([pinnedKey, options]) => options.path !== undefined
+        && (view.type === "folder" ? inDir(options.path, view.path) : options.path === view.path)
         && (pinnedKey === key || pinnedKey.endsWith(`:${key}`)));
 }
 
-// Markup for the main pane; a missing file stays selected only while its pinned composer has focus.
+// A missing file or folder stays selected only while its pinned composer has focus.
 function mainHtml(): string {
     inlinePinnedComposers.clear();
     if (state.view.type === "file") {
         const file = displayFile(state.view.path);
         if (file) return fileView(file, {}, threadViewContext("file"));
-        if (!focusedPinnedComposer(state.view.path)) state.view = { type: "overview" };
+        if (!focusedPinnedComposer(state.view)) state.view = { type: "overview" };
     }
     if (state.view.type === "folder") {
         if (filesUnder(state.view.path).length) return folderView(state.view.path, threadViewContext("folder"));
-        state.view = { type: "overview" };
+        if (!focusedPinnedComposer(state.view)) state.view = { type: "overview" };
     }
     if (state.view.type === "history" && !latestCompletion()) state.view = { type: "overview" };
     return state.view.type === "lessons" ? lessonsView() : state.view.type === "agent-comments" ? agentCommentsView()
@@ -3399,7 +3451,7 @@ type ComposerOptions = {
     revisionId?: string;
     // Where an unsent line or change comment was written in the diff, so it can stay there after the diff changes.
     line?: LinePlace;
-    change?: string[];
+    change?: ChangePlace;
 };
 const pinnedComposers = new Map<string, ComposerOptions>();
 // Pinned comments the current main view shows in their place, so they are not repeated above the view.
@@ -3434,7 +3486,7 @@ function restorePinnedComposers(reviewId: string): void {
                 side: options.side, startLine: options.startLine, endLine: options.endLine,
                 label: options.label, placeholder: options.placeholder,
                 line: isLinePlace(options.line) ? options.line : undefined,
-                change: isStringArray(options.change) ? options.change : undefined,
+                change: isChangePlace(options.change) ? options.change : undefined,
             });
         }
     } catch {
@@ -3452,7 +3504,7 @@ function pinComposers(): void {
                 const range = hunk.gap ? null : hunkAnchorRange(hunk);
                 return range && d.key === `change:${file.path}:${range.side}:${range.startLine}-${range.endLine}`;
             });
-            return hunk ? { change: changeLines(hunk) } : {};
+            return hunk ? { change: changePlace(hunk, diffBase()) } : {};
         }
         const sel = state.selection;
         const hunk = sel?.path === file.path ? file.hunks[sel.hunk] : undefined;
@@ -4335,7 +4387,7 @@ function fileView(
     for (const [key, options] of pinnedComposers) {
         if (options.path !== file.path) continue;
         const where = options.kind === "file" ? "file"
-            : options.kind === "change" && options.change ? findChange(options.change, file.hunks)
+            : options.kind === "change" && options.change ? findChange(options.change, file.hunks, diffBase())
             : options.kind === "line" && options.line ? findLine(options.line, file.hunks, diffBase()) : null;
         if (!where) continue;
         pinnedHere.set(where, [...pinnedHere.get(where) ?? [], key]);
