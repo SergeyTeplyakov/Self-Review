@@ -1676,29 +1676,62 @@ function insertionSite(hunk: DiffHunk, firstAddition: number): { start: number; 
     return { start: end - (firstAddition - first), end };
 }
 
-// Once the base changes, an addition may become context (or vice versa). Count equal lines on the
-// new side in both snapshots, ignoring deleted rows that do not exist on that side.
-function copyEdge(rows: DiffRow[], i: number, direction: -1 | 1, newSide: boolean) {
+function copyEdge(rows: DiffRow[], i: number, direction: -1 | 1) {
     let count = 0, last = i;
     for (let j = i + direction; j >= 0 && j < rows.length; j += direction) {
         const other = rows[j];
-        if (newSide && other.t === "del") continue;
-        if (other.s !== rows[i].s || (!newSide && other.t !== rows[i].t)) break;
+        if (other.s !== rows[i].s || other.t !== rows[i].t) break;
         count++;
         last = j;
     }
     return { count, last };
 }
 
-function copiesAt(rows: DiffRow[], i: number, newSide: boolean): Copies {
-    const index = copyEdge(rows, i, -1, newSide).count;
-    return { index, count: index + 1 + copyEdge(rows, i, 1, newSide).count };
+// Hunk boundaries are a display detail. Locate new-file neighbors by consecutive line numbers,
+// including rendered gap rows but never crossing an omitted line.
+function newSideLines(hunks: DiffHunk[]) {
+    const lines = new Map<number, string>();
+    for (const { rows } of hunks) {
+        for (const { n, s } of rows) if (n != null) lines.set(n, s);
+    }
+    const neighbors = (n: number, step: -1 | 1) => {
+        const found: string[] = [];
+        for (let k = 1; k <= PLACE_CONTEXT; k++) {
+            const text = lines.get(n + k * step);
+            if (text === undefined) break;
+            found.push(text);
+        }
+        return found;
+    };
+    return {
+        context: (n: number) => ({ above: neighbors(n, -1), below: neighbors(n, 1) }),
+        run(n: number) {
+            const text = lines.get(n);
+            let first = n, last = n;
+            if (text !== undefined) {
+                while (lines.get(first - 1) === text) first--;
+                while (lines.get(last + 1) === text) last++;
+            }
+            return { first, last };
+        },
+    };
 }
 
-function linePlace(hunk: DiffHunk, i: number, base: string): LinePlace {
+function linePlace(hunks: DiffHunk[], h: number, i: number, base: string): LinePlace {
+    const hunk = hunks[h];
     const row = hunk.rows[i];
-    const copies = copiesAt(hunk.rows, i, false);
-    const newSideCopies = row.t === "del" ? undefined : copiesAt(hunk.rows, i, true);
+    const index = copyEdge(hunk.rows, i, -1).count;
+    const copies = { index, count: index + 1 + copyEdge(hunk.rows, i, 1).count };
+    let newSideCopies: Copies | undefined;
+    let context: Pick<LinePlace, "above" | "below">;
+    if (row.n != null) {
+        const lines = newSideLines(hunks);
+        const run = lines.run(row.n);
+        newSideCopies = { count: run.last - run.first + 1, index: row.n - run.first };
+        context = lines.context(row.n);
+    } else {
+        context = { above: placeAbove(hunk.rows, i), below: placeBelow(hunk.rows, i) };
+    }
     let site: ReturnType<typeof insertionSite>;
     let uniqueAtSite: boolean | undefined;
     if (row.t === "add") {
@@ -1713,7 +1746,7 @@ function linePlace(hunk: DiffHunk, i: number, base: string): LinePlace {
             if (hunk.rows[k].s === row.s) uniqueAtSite = false;
         }
     }
-    return { line: rowLine(row), o: `${row.o ?? ""}`, siteStart: site?.start, afterOld: site?.end, uniqueAtSite, copies, newSideCopies, base, above: placeAbove(hunk.rows, i), below: placeBelow(hunk.rows, i) };
+    return { line: rowLine(row), o: `${row.o ?? ""}`, siteStart: site?.start, afterOld: site?.end, uniqueAtSite, copies, newSideCopies, base, ...context };
 }
 
 // The row key (`r<hunk>:<row>`) of a remembered line in a diff against `base`, or null when no row is unambiguously
@@ -1726,6 +1759,8 @@ function findLine(want: LinePlace, hunks: DiffHunk[], base: string): string | nu
     const changedBase = !!(want.base && base && want.base !== base);
     const newSide = changedBase && !want.line.startsWith("del ");
     const copies = newSide ? want.newSideCopies : want.copies;
+    const newLines = !identity && !want.line.startsWith("del ") ? newSideLines(hunks) : null;
+    let newRun: { first: number; last: number } | undefined;
     const matches = (row: DiffRow) => rowLine(row) === want.line || (changedBase
         && ((row.t === "ctx" && `add ${row.s}` === want.line) || (row.t === "add" && `ctx ${row.s}` === want.line)));
     const agree = (wanted: string[], near: string[]) => {
@@ -1760,8 +1795,13 @@ function findLine(want: LinePlace, hunks: DiffHunk[], base: string): string | nu
                 if (`${rows[i].o ?? ""}` === identity) return `r${h}:${i}`;
                 continue;
             }
-            if (i > lastCopy) {
-                const edge = copyEdge(rows, i, 1, newSide);
+            const n = rows[i].n;
+            if (newSide && newLines && n != null) {
+                if (!newRun || n > newRun.last || n < newRun.first) newRun = newLines.run(n);
+                count = newRun.last - newRun.first + 1;
+                index = n - newRun.first;
+            } else if (i > lastCopy) {
+                const edge = copyEdge(rows, i, 1);
                 lastCopy = edge.last;
                 count = edge.count + 1;
                 index = 0;
@@ -1770,7 +1810,8 @@ function findLine(want: LinePlace, hunks: DiffHunk[], base: string): string | nu
             // run preserves the draft's ordinal; a changed run must not win on an asymmetric context score.
             const ambiguous = copies ? count !== copies.count : count !== 1 || want.above[0] === rows[i].s || want.below[0] === rows[i].s;
             if (!ambiguous && index !== (copies?.index ?? 0)) continue;
-            const score = agree(want.above, placeAbove(rows, i)) + agree(want.below, placeBelow(rows, i));
+            const near = newLines && n != null ? newLines.context(n) : { above: placeAbove(rows, i), below: placeBelow(rows, i) };
+            const score = agree(want.above, near.above) + agree(want.below, near.below);
             if (best && score === best.score) tied = true;
             else if (!best || score > best.score) {
                 best = { key: `r${h}:${i}`, score, ambiguous };
@@ -3563,7 +3604,7 @@ function pinComposers(): void {
         const hunk = sel?.path === file.path ? file.hunks[sel.hunk] : undefined;
         if (d.kind !== "line" || !sel || !hunk?.rows[sel.to]) return {};
         const range = selectionRange(file, sel);
-        return d.key === `line:${file.path}:${range.side}:${range.startLine}-${range.endLine}` ? { line: linePlace(hunk, sel.to, diffBase()) } : {};
+        return d.key === `line:${file.path}:${range.side}:${range.startLine}-${range.endLine}` ? { line: linePlace(file.hunks, sel.hunk, sel.to, diffBase()) } : {};
     };
     const pin = (key: string, options: ComposerOptions): string | null => {
         if (pinnedComposers.has(key)) return null;

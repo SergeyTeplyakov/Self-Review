@@ -2901,11 +2901,28 @@ test("pinned drafts keep their occurrence in mixed context and added copies acro
     const oneMoreCopy = hunk("@@ -1 +1,4 @@\n X\n+X\n+X\n+Y");
     const app = await loadApp({ unchanged, beforeCommit, afterCommit, replacement, oneMoreCopy });
     assert.deepEqual(app.read(`[
-        findLine(linePlace(unchanged, 1, "before"), [unchanged], "after"),
-        findLine(linePlace(beforeCommit, 0, "before"), [afterCommit], "after"),
-        findLine(linePlace(replacement, 2, "before"), [afterCommit], "after"),
-        findLine(linePlace(unchanged, 1, "before"), [oneMoreCopy], "after")
+        findLine(linePlace([unchanged], 0, 1, "before"), [unchanged], "after"),
+        findLine(linePlace([beforeCommit], 0, 0, "before"), [afterCommit], "after"),
+        findLine(linePlace([replacement], 0, 2, "before"), [afterCommit], "after"),
+        findLine(linePlace([unchanged], 0, 1, "before"), [oneMoreCopy], "after")
     ]`), ["r0:1", "r0:0", "r0:1", null]);
+});
+
+test("a partial commit can split a visible pair across a full-file gap without changing the draft's occurrence", async () => {
+    const file = (hunk: string) => parseUnifiedDiff(`diff --git a/f b/f\n--- a/f\n+++ b/f\n${hunk}\n`)[0];
+    const before = file("@@ -1,3 +1,4 @@\n A\n+X\n X\n B");
+    const after = file("@@ -3,2 +3,3 @@\n X\n B\n+Y");
+    const atStart = file("@@ -1,2 +1,3 @@\n+X\n A\n B");
+    const oneLineGap = file("@@ -2,2 +2,3 @@\n A\n B\n+Y");
+    const app = await loadApp({ before, after, atStart, oneLineGap });
+    assert.deepEqual(app.read(`(() => {
+        const a = buildFullFile(before, ["A", "X", "X", "B"]);
+        const b = buildFullFile(after, ["A", "X", "X", "B", "Y"]);
+        const c = buildFullFile(atStart, ["X", "A", "B"]);
+        const d = buildFullFile(oneLineGap, ["X", "A", "B", "Y"]);
+        const map = (original, h, i, refreshed) => findLine(linePlace(original.hunks, h, i, "before"), refreshed.hunks, "after");
+        return [map(a, 0, 1, b), map(b, 1, 0, a), map(c, 0, 0, d)];
+    })()`), ["r0:1", "r0:2", "r0:0"]);
 });
 
 test("pinned composer text and original revision survive reload and scope switches", async () => {
