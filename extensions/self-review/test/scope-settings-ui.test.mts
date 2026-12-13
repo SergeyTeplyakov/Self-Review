@@ -2892,6 +2892,22 @@ test("a completed send cannot clear text or image drafts after switching reviews
     assert.equal(app.run(`JSON.stringify(getDraftImages("overview:new"))`), '["keep-image"]');
 });
 
+test("pinned drafts keep their occurrence in mixed context and added copies across a base change", async () => {
+    const hunk = (rows: string) => parseUnifiedDiff(`diff --git a/f b/f\n--- a/f\n+++ b/f\n${rows}\n`)[0].hunks[0];
+    const unchanged = hunk("@@ -1 +1,3 @@\n X\n+X\n+Y");
+    const beforeCommit = hunk("@@ -1 +1,3 @@\n+X\n X\n+Y");
+    const afterCommit = hunk("@@ -1,2 +1,3 @@\n X\n X\n+Y");
+    const replacement = hunk("@@ -1,2 +1,3 @@\n X\n-Z\n+X\n+Y");
+    const oneMoreCopy = hunk("@@ -1 +1,4 @@\n X\n+X\n+X\n+Y");
+    const app = await loadApp({ unchanged, beforeCommit, afterCommit, replacement, oneMoreCopy });
+    assert.deepEqual(app.read(`[
+        findLine(linePlace(unchanged, 1, "before"), [unchanged], "after"),
+        findLine(linePlace(beforeCommit, 0, "before"), [afterCommit], "after"),
+        findLine(linePlace(replacement, 2, "before"), [afterCommit], "after"),
+        findLine(linePlace(unchanged, 1, "before"), [oneMoreCopy], "after")
+    ]`), ["r0:1", "r0:0", "r0:1", null]);
+});
+
 test("pinned composer text and original revision survive reload and scope switches", async () => {
     let activeReview = reviewFixture();
     const fetch: MockFetch = async (url) => {
