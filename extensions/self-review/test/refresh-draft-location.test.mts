@@ -118,3 +118,23 @@ test("inserting a block immediately before a unique EOF addition preserves its d
     assert.equal(await editor.evaluate(el => el.closest("tr.inline")?.previousElementSibling?.querySelector("td.code")?.textContent), "X");
     assert.ok((await position.samples()).every(s => s.offset !== null && Math.abs(s.offset - offset) <= 1));
 });
+
+test("a draft stays beside a surviving addition when adjacent base lines are deleted or replaced", async (t) => {
+    const target = "// surviving addition";
+    const source = (remove: number, ...replacement: string[]) => lines(l => l.splice(250, remove, target, ...replacement));
+    const opened = await pendingDraft(t, source(0));
+    if (!opened) return;
+    const { page, pending } = opened;
+    const row = page.locator("#main tr.row.add").filter({ has: page.locator("td.code", { hasText: target }) });
+    await row.locator("td.ln").nth(1).click();
+    await page.keyboard.type("Keep my draft beside the addition");
+    const position = await watchAnchor(page, "focused-editor");
+    for (const [label, updated] of [["delete the next base line", source(1)], ["replace two base lines", source(2, "// replacement")]]) {
+        await pending.put(FILE, updated);
+        await pending.service.refresh(pending.reviewId);
+        await settle(pending, page, position);
+        const editor = page.locator("#main textarea:focus");
+        assert.equal(await editor.inputValue(), "Keep my draft beside the addition");
+        assert.equal(await editor.evaluate(el => el.closest("tr.inline")?.previousElementSibling?.querySelector("td.code")?.textContent), target, label);
+    }
+});

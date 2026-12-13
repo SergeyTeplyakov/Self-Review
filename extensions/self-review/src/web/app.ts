@@ -1646,11 +1646,13 @@ function findAnchor(main: HTMLElement, anchor: ViewAnchor): { el: HTMLElement; e
 // place, it is only found again from unambiguous evidence, never by its new line number, which an identical line added
 // above can take: a line by its base line number while the diff keeps that base, otherwise by the lines next to it;
 // a change by its changed lines and their base positions or surrounding context.
-type LinePlace = { line: string; o: string; afterOld?: number; uniqueAtSite?: boolean; base: string; above: string[]; below: string[] };
+type LinePlace = { line: string; o: string; siteStart?: number; afterOld?: number; uniqueAtSite?: boolean; base: string; above: string[]; below: string[] };
 const PLACE_CONTEXT = 3;
 const rowLine = (row: DiffRow) => `${row.t} ${row.s}`;
+const isBoundary = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const isLinePlace = (value: unknown): value is LinePlace => isRecord(value) && typeof value.line === "string"
-    && (value.afterOld === undefined || (typeof value.afterOld === "number" && Number.isSafeInteger(value.afterOld) && value.afterOld >= 0))
+    && (value.afterOld === undefined || isBoundary(value.afterOld))
+    && (value.siteStart === undefined || (isBoundary(value.siteStart) && value.afterOld !== undefined && value.siteStart <= value.afterOld))
     && (value.uniqueAtSite === undefined || typeof value.uniqueAtSite === "boolean")
     && typeof value.o === "string" && typeof value.base === "string" && isStringArray(value.above) && isStringArray(value.below);
 const placeAbove = (rows: DiffRow[], i: number) => rows.slice(Math.max(0, i - PLACE_CONTEXT), i).reverse().map((row) => row.s);
@@ -1661,9 +1663,19 @@ const diffBase = () => state.snapshot?.baseCommit ?? "";
 // A zero-length old range starts immediately after oldStart, not before it.
 const oldBeforeHunk = (hunk: DiffHunk) => hunk.oldStart === undefined ? undefined : hunk.oldStart - (hunk.oldLines === 0 ? 0 : 1);
 
+// Git lists the deletions before the additions of a replacement. An added row may have survived at
+// any boundary in that deleted span; a pure insertion has just one possible boundary.
+function insertionSite(hunk: DiffHunk, firstAddition: number): { start: number; end: number } | undefined {
+    let first = firstAddition;
+    while (first > 0 && hunk.rows[first - 1].t === "del") first--;
+    const end = hunk.rows[firstAddition - 1]?.o ?? oldBeforeHunk(hunk);
+    if (end === undefined) return undefined;
+    return { start: end - (firstAddition - first), end };
+}
+
 function linePlace(hunk: DiffHunk, i: number, base: string): LinePlace {
     const row = hunk.rows[i];
-    let afterOld: number | undefined;
+    let site: ReturnType<typeof insertionSite>;
     let uniqueAtSite: boolean | undefined;
     if (row.t === "add") {
         let j = i - 1;
@@ -1672,12 +1684,12 @@ function linePlace(hunk: DiffHunk, i: number, base: string): LinePlace {
             if (hunk.rows[j].s === row.s) uniqueAtSite = false;
             j--;
         }
-        afterOld = hunk.rows[j]?.o ?? oldBeforeHunk(hunk);
+        site = insertionSite(hunk, j + 1);
         for (let k = i + 1; hunk.rows[k]?.t === "add"; k++) {
             if (hunk.rows[k].s === row.s) uniqueAtSite = false;
         }
     }
-    return { line: rowLine(row), o: `${row.o ?? ""}`, afterOld, uniqueAtSite, base, above: placeAbove(hunk.rows, i), below: placeBelow(hunk.rows, i) };
+    return { line: rowLine(row), o: `${row.o ?? ""}`, siteStart: site?.start, afterOld: site?.end, uniqueAtSite, base, above: placeAbove(hunk.rows, i), below: placeBelow(hunk.rows, i) };
 }
 
 // The row key (`r<hunk>:<row>`) of a remembered line in a diff against `base`, or null when no row is unambiguously
@@ -1701,16 +1713,21 @@ function findLine(want: LinePlace, hunks: DiffHunk[], base: string): string | nu
     let best: { key: string; score: number; ambiguous: boolean } | null = null;
     let tied = false;
     let candidates = 0;
+    let exactSite = false;
     for (let h = 0; h < hunks.length; h++) {
         const rows = hunks[h].rows;
-        let old = oldBeforeHunk(hunks[h]);
+        let site: ReturnType<typeof insertionSite>;
         for (let i = 0; i < rows.length; i++) {
-            old = rows[i].o ?? old;
+            if (sameBaseAddition && rows[i].t === "add" && rows[i - 1]?.t !== "add") site = insertionSite(hunks[h], i);
             const changedBaseLine = !!(want.base && base && want.base !== base
                 && ((want.line.startsWith("add ") && rows[i].t === "ctx" && `add ${rows[i].s}` === want.line)
                     || (want.line.startsWith("ctx ") && rows[i].t === "add" && `ctx ${rows[i].s}` === want.line)));
             if (rowLine(rows[i]) !== want.line && !changedBaseLine) continue;
-            if (sameBaseAddition && (want.afterOld === undefined || old !== want.afterOld)) continue;
+            if (sameBaseAddition) {
+                const start = want.siteStart ?? want.afterOld;
+                if (!site || start === undefined || want.afterOld === undefined || start > site.end || want.afterOld < site.start) continue;
+                exactSite = start === site.start && want.afterOld === site.end;
+            }
             candidates++;
             const ambiguous = (!want.above.length || !want.below.length)
                 && (rows[i - 1]?.s === rows[i].s || rows[i + 1]?.s === rows[i].s);
@@ -1728,8 +1745,9 @@ function findLine(want: LinePlace, hunks: DiffHunk[], base: string): string | nu
     }
     if (!best || tied || best.ambiguous) return null;
     // Unique on both sides of the refresh at the same insertion site, even when new rows displace every neighbor.
-    if (sameBaseAddition && want.uniqueAtSite && candidates === 1) return best.key;
-    return best.score >= Math.min(1, want.above.length + want.below.length) ? best.key : null;
+    if (exactSite && want.uniqueAtSite && candidates === 1) return best.key;
+    const requiredScore = sameBaseAddition ? 1 : Math.min(1, want.above.length + want.below.length);
+    return best.score >= requiredScore ? best.key : null;
 }
 
 type ChangePlace = { base: string; lines: string[]; positions: number[]; above: string[]; below: string[] };
