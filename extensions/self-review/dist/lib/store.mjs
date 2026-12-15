@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("3a1eee0fb0a3a60578f792e48799baa9a7d84c9d2addd10d9e9b6d8cba67cbdf");
+__selfReviewAssertBuild("8f6c9d17743c48770bd110261b12e9e3dd299f9dc045a8e169a9219090fa5551");
 // Durable review storage under ~/.copilot/extension-data/self-review.
 // Writes are atomic (temp file + rename) and serialized per key so concurrent
 // UI posts and agent replies cannot lose each other's updates.
