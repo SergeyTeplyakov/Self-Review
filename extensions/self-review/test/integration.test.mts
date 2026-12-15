@@ -504,7 +504,7 @@ test("file locations open only paths inside the active review's repository", asy
     }
 });
 
-test("HTTP server enforces token/host/origin and delivers posted comments", async () => {
+test("HTTP server enforces token/host/origin and delivers posted comments", async (t) => {
     const extensionVersion = { version: "0.3.0", buildId: "a1b2c3d4e5f6" };
     const server = await startReviewServer({ instanceId: "inst-1", getReviewId: () => reviewId, service, delivery, webRoot: WEB_ROOT, extensionVersion });
     try {
@@ -553,22 +553,33 @@ test("HTTP server enforces token/host/origin and delivers posted comments", asyn
         assert.equal((await request(port, { method: "POST", pathName: "/api/threads", headers: json, body: { kind: "line", path: "a.cs", startLine: -1, body: "x" } })).status, 400);
 
         const before = sent.length;
+        // POST starts delivery before responding, but the review lock can delay the queued write.
+        const deliveries = t.mock.method(delivery, "deliver");
+        const assertDelivered = async (count: number, id: string) => {
+            assert.equal(deliveries.mock.callCount(), count);
+            const call = deliveries.mock.calls[count - 1];
+            assert.equal(call.arguments[2], id);
+            const result = await required(call.result);
+            assert.equal(result.delivered, true, result.error);
+            assert.equal(await deliveryState(id), "queued");
+            assert.equal(sent.length, before + count);
+        };
         const posted = await request(port, { method: "POST", pathName: "/api/threads", headers: { ...json, Origin: `http://127.0.0.1:${port}` }, body: { kind: "file", path: "notes.md", body: "Is this file needed?", clientRequestId: "http-1" } });
         assert.equal(posted.status, 200);
         const postedJson = required(posted.json);
         const messageId = required(postedJson.messageId);
         const threadId = required(postedJson.threadId);
-        await waitFor(async () => (await deliveryState(messageId)) === "queued", "HTTP comment delivery");
-        assert.equal(sent.length, before + 1);
+        await assertDelivered(1, messageId);
         assert.match(required(sent.at(-1)).prompt, /file notes\.md/);
 
         const again = await request(port, { method: "POST", pathName: "/api/threads", headers: json, body: { kind: "file", path: "notes.md", body: "Is this file needed?", clientRequestId: "http-1" } });
         assert.equal(required(again.json).duplicate, true);
+        assert.equal(deliveries.mock.callCount(), 1);
         assert.equal(sent.length, before + 1, "duplicate submit is not re-delivered");
 
         const reply = await request(port, { method: "POST", pathName: `/api/threads/${threadId}/messages`, headers: json, body: { body: "Follow-up" } });
         assert.equal(reply.status, 200);
-        await waitFor(() => sent.length === before + 2, "reply delivery");
+        await assertDelivered(2, required(reply.json?.messageId));
         assert.match(required(sent.at(-1)).prompt, /Earlier messages in this thread/);
 
         const status = await request(port, { method: "POST", pathName: `/api/threads/${threadId}/status`, headers: json, body: { status: "resolved" } });
