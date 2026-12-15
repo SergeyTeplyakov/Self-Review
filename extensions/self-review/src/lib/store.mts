@@ -206,6 +206,18 @@ export class Store {
         return await readJson(this.reviewFile(reviewId)) as Review | null;
     }
 
+    // Hold the cross-process lock only for admission, never while the coordinator edits.
+    // The index locates the last writer's review; its delivery state owns the reservation.
+    async claimCommentEdit(checkout: string, reviewId: string, claim: (previous: Review | null) => Promise<void>) {
+        const key = `comment-edit:${checkout}`;
+        await this.lock(key, async () => {
+            const index = path.join(this.root, "comment-writers", `${createHash("sha256").update(key).digest("hex")}.json`);
+            const previousId = await readJson(index);
+            await claim(await this.readReview(previousId === null ? reviewId : assertReviewId(previousId)));
+            if (previousId !== reviewId) await writeJsonAtomic(index, reviewId);
+        });
+    }
+
     // Read-modify-write under the review lock.
     // mutate(current | null) => { review?, value?, write? = true }
     async updateReview<T = void>(reviewId: string, mutate: (review: Review | null) => ReviewUpdate<T> | Promise<ReviewUpdate<T>>): Promise<T> {

@@ -40,12 +40,14 @@ async function fixture(t: TestContext, limit: number | null = 2) {
     const newThread = (body: string, hold = false) => service.createThread(reviewId, { kind: "overview", body, hold });
     const send = async ({ thread, message }: Awaited<ReturnType<typeof newThread>>) =>
         delivery.deliver(reviewId, thread.threadId, message.messageId, "parallel-test");
-    const runId = () => {
-        const marker = /^\[self-review parallel:([^\]]+)\]/.exec(sent.at(-1)?.prompt ?? "");
-        assert.ok(marker);
-        return marker[1];
-    };
+    const runId = () => dispatchId(sent.at(-1)?.prompt ?? "");
     return { delivery, sent, service, settings, reviewId, root, read, write, newThread, send, runId };
+}
+
+function dispatchId(prompt: string) {
+    const marker = /^\[self-review parallel:([^\]]+)\]/.exec(prompt);
+    assert.ok(marker);
+    return marker[1];
 }
 
 const changed = { body: "Implemented and checked.", outcome: "changed", verification: "fixture check passed" };
@@ -180,6 +182,55 @@ test("a newly submitted independent comment immediately wakes the active run and
     await f.delivery.parallel.finish(run, second.jobs[0].jobId, answered);
     assert.deepEqual(await f.delivery.parallel.take(run), { done: true, jobs: [] });
 });
+
+for (const scope of ["pending", "all"] as const) {
+    test(`two providers cannot both apply overlapping comments in one checkout (pending and ${scope})`, async t => {
+        await overlappingComments(t, scope);
+    });
+}
+
+async function overlappingComments(t: TestContext, scope: "pending" | "all") {
+    const f = await fixture(t, null);
+    const other = new ReviewService({ store: new Store(f.service.store.root) });
+    const reviewId = scope === "pending" ? f.reviewId : await other.ensureReview({ repoPath: f.root, base: "main", scope });
+    let dispatch = "";
+    const second = new Delivery({
+        service: other, commentConcurrency: async () => commentConcurrencyLimit(await f.settings.get(f.root)),
+        send: async options => { dispatch = options.prompt; return "second"; },
+    });
+    const a = await f.newThread("Append A to a.txt");
+    const b = await other.createThread(reviewId, { kind: "overview", body: "Append B to a.txt" });
+    await f.send(a);
+    await second.deliver(reviewId, b.thread.threadId, b.message.messageId, "second");
+    const run = f.runId();
+    const otherRun = dispatchId(dispatch);
+    const [firstJob] = (await f.delivery.parallel.take(run)).jobs;
+    const [secondJob] = (await second.parallel.take(otherRun)).jobs;
+    await f.delivery.parallel.finish(run, firstJob.jobId, proposed);
+    await second.parallel.finish(otherRun, secondJob.jobId, proposed);
+    const first = await f.delivery.parallel.take(run);
+    assert.equal(first.edit?.jobId, firstJob.jobId);
+    const original = await f.read("a.txt");
+    assert.deepEqual(await second.parallel.take(otherRun), { done: true, jobs: [] }, "no competing write or phantom worker");
+    const saved = await f.service.findMessage(reviewId, b.message.messageId);
+    assert.equal(saved.message.body, "Append B to a.txt");
+    assert.equal(saved.message.delivery?.state, "no-reply");
+    assert.match(saved.message.delivery.error ?? "", /resend/i);
+    await f.write("a.txt", original + " A");
+    assert.equal((await f.delivery.parallel.finish(run, firstJob.jobId, changed)).outcome, "changed");
+    assert.equal((await f.delivery.parallel.take(run)).done, true);
+
+    await second.deliver(reviewId, b.thread.threadId, b.message.messageId, "second", { retry: true });
+    const retry = dispatchId(dispatch);
+    const [job] = (await second.parallel.take(retry)).jobs;
+    await second.parallel.finish(retry, job.jobId, proposed);
+    assert.equal((await second.parallel.take(retry)).edit?.jobId, job.jobId);
+    await f.write("a.txt", (await f.read("a.txt")) + " B");
+    assert.equal(await f.read("a.txt"), original + " A B");
+    assert.equal((await second.parallel.finish(retry, job.jobId, changed)).outcome, "changed");
+    assert.equal((await second.parallel.take(retry)).done, true);
+    assert.equal((await other.findMessage(reviewId, b.message.messageId)).thread.messages.length, 2);
+}
 
 test("re-analyze a stale proposal after an earlier edit and after a user's concurrent edit", async t => {
     const f = await fixture(t);

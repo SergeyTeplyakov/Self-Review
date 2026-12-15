@@ -87,8 +87,18 @@ starts only once the current review has no unfinished analyses. While that
 edit is applying, takes do not admit more work. Ready jobs are selected in
 active-job insertion order, not necessarily proposal completion order.
 [Admission and edit serialization](../extensions/self-review/test/parallel-comments.test.mts#L80).
-Actual write isolation and every ordering edge case are not independently
-enforced or tested.
+
+Providers sharing a data directory reserve one parallel comment edit per
+physical checkout, even across Pending and All changes reviews. A short store
+lock protects admission. `comment-writers/` records the last review ID for
+each checkout; only a live `processing` delivery in its `applying` phase
+holds the slot. The provider reserves it before refreshing the diff, and
+reanalysis, completion or interruption releases it through the delivery state.
+A competing provider marks the comment `no-reply` and asks for a recheck and
+resend instead of handing out a second edit. This coordinates parallel comment
+assignments, not arbitrary filesystem writes, serial prompts, or older providers
+that do not participate.
+[Overlapping comments and resend](../extensions/self-review/test/parallel-comments.test.mts).
 
 **R4 — Staleness.** Before applying a proposal, the provider refreshes the
 review. A changed branch or HEAD fails the attempt with a recheck/resend reason.

@@ -1449,6 +1449,30 @@ export class ReviewService extends EventEmitter {
         return applied;
     }
 
+    async claimCommentEdit(reviewId: string, messageId: string, attemptId: string) {
+        const { repoRoot } = await this.getReview(reviewId);
+        const root = await stat(repoRoot, { bigint: true });
+        const checkout = root.ino ? `${root.dev}:${root.ino}` : pathKey(await realpath(repoRoot));
+        await this.store.claimCommentEdit(checkout, reviewId, async previous => {
+            const busy = previous && allMessages(previous).some(({ message }) => {
+                const d = message.delivery;
+                return d?.state === "processing" && d.parallelPhase === "applying"
+                    && (!d.claimPid || d.claimPid === this.pid || this.isProcessAlive(d.claimPid));
+            });
+            if (busy) throw new ReviewError("conflict", "Another comment is being applied in this checkout. Recheck the changes and resend.");
+            await this.store.updateReview(reviewId, review => {
+                const current = review && allMessages(review).find(e => e.message.messageId === messageId)?.message.delivery;
+                if (!review || current?.attemptId !== attemptId || current.state !== "processing" || current.parallelPhase !== "ready") {
+                    throw new ReviewError("conflict", "This comment attempt is no longer ready to apply.");
+                }
+                current.parallelPhase = "applying";
+                current.updatedAt = nowIso();
+                return { review };
+            });
+        });
+        this.changed(reviewId, "delivery");
+    }
+
     // Applies a delivery transition; later states win within the claimed attempt.
     // Non-state fields (e.g. sessionMessageId) are merged even when the state change is ignored.
     async setDelivery(reviewId: string, messageId: string, patch: Partial<MessageDelivery>, { attemptId }: { attemptId?: string } = {}) {

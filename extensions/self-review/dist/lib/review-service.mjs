@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("ca570a8ddb15f85664a2b40c22f4509c730792f0f9d01f172789d3fb28c50529");
+__selfReviewAssertBuild("57925a0ccb1d96c1fd03418e9dfc723f04bca3d5790dbdb8fa41e9311e8c481b");
 // Review lifecycle: snapshots/revisions, threads, messages, delivery state, lessons.
 // Pure persistence + domain logic; agent delivery and HTTP live elsewhere.
 import { EventEmitter } from "node:events";
@@ -1431,6 +1431,30 @@ export class ReviewService extends EventEmitter {
         if (applied)
             this.changed(reviewId, "delivery");
         return applied;
+    }
+    async claimCommentEdit(reviewId, messageId, attemptId) {
+        const { repoRoot } = await this.getReview(reviewId);
+        const root = await stat(repoRoot, { bigint: true });
+        const checkout = root.ino ? `${root.dev}:${root.ino}` : pathKey(await realpath(repoRoot));
+        await this.store.claimCommentEdit(checkout, reviewId, async (previous) => {
+            const busy = previous && allMessages(previous).some(({ message }) => {
+                const d = message.delivery;
+                return d?.state === "processing" && d.parallelPhase === "applying"
+                    && (!d.claimPid || d.claimPid === this.pid || this.isProcessAlive(d.claimPid));
+            });
+            if (busy)
+                throw new ReviewError("conflict", "Another comment is being applied in this checkout. Recheck the changes and resend.");
+            await this.store.updateReview(reviewId, review => {
+                const current = review && allMessages(review).find(e => e.message.messageId === messageId)?.message.delivery;
+                if (!review || current?.attemptId !== attemptId || current.state !== "processing" || current.parallelPhase !== "ready") {
+                    throw new ReviewError("conflict", "This comment attempt is no longer ready to apply.");
+                }
+                current.parallelPhase = "applying";
+                current.updatedAt = nowIso();
+                return { review };
+            });
+        });
+        this.changed(reviewId, "delivery");
     }
     // Applies a delivery transition; later states win within the claimed attempt.
     // Non-state fields (e.g. sessionMessageId) are merged even when the state change is ignored.

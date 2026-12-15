@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("ca570a8ddb15f85664a2b40c22f4509c730792f0f9d01f172789d3fb28c50529");
+__selfReviewAssertBuild("57925a0ccb1d96c1fd03418e9dfc723f04bca3d5790dbdb8fa41e9311e8c481b");
 import { randomUUID } from "node:crypto";
 import { parseReviewCommand } from "../web/review-commands.mjs";
 import { commentImagePath } from "./comment-images.mjs";
@@ -107,13 +107,13 @@ export class ParallelComments {
         this.kick.admitted = true;
     }
     take(runId) {
-        return this.locked(async () => {
+        const takeNext = async () => {
             this.assertRun(runId);
             const active = [...this.active.values()];
             const first = this.waiting[0];
             const reviewId = first?.reviewId ?? active[0]?.job.reviewId;
             const current = reviewId ? active.filter(entry => entry.job.reviewId === reviewId) : [];
-            if (current.some(entry => entry.applying))
+            if (active.some(entry => entry.applying))
                 return { done: false, jobs: [] };
             if (first) {
                 const limit = Math.min(first.limit, ...current.map(entry => entry.job.limit));
@@ -159,12 +159,13 @@ export class ParallelComments {
                 return { done: false, jobs: [] };
             const ready = remaining.find(entry => entry.proposal && !entry.applying);
             if (ready)
-                return this.nextEdit(ready);
+                return await this.nextEdit(ready) ?? takeNext();
             if (this.waiting.length || this.active.size)
                 return { done: false, jobs: [] };
             this.kick = undefined;
             return { done: true, jobs: [] };
-        });
+        };
+        return this.locked(takeNext);
     }
     async prepare(job) {
         const context = await this.service.promptContext(job.reviewId, job.threadId);
@@ -195,6 +196,9 @@ export class ParallelComments {
     async nextEdit(active) {
         const { job } = active;
         try {
+            // A different provider can finish a write between analysis and admission.
+            // Reserve the checkout before refreshing so the recheck sees that write.
+            await this.service.claimCommentEdit(job.reviewId, job.messageId, job.attemptId);
             const { revisionId } = await this.service.refresh(job.reviewId);
             const { review, thread } = await this.service.promptContext(job.reviewId, job.threadId);
             const comment = thread.messages.find(m => m.messageId === job.messageId);
@@ -208,7 +212,6 @@ export class ParallelComments {
                 await this.service.setDelivery(job.reviewId, job.messageId, { parallelPhase: "analyzing" }, job);
                 return { done: false, jobs: [assignment] };
             }
-            await this.service.setDelivery(job.reviewId, job.messageId, { parallelPhase: "applying" }, job);
             const analysisRevision = active.revision;
             active.revision = revisionId;
             active.applying = true;
@@ -226,7 +229,7 @@ export class ParallelComments {
         catch (error) {
             await this.fail(job, message(error));
             this.active.delete(job.attemptId);
-            return { done: false, jobs: [] };
+            return undefined;
         }
     }
     finish(runId, jobId, report) {
