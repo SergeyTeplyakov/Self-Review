@@ -1517,6 +1517,8 @@ const isLinePlace = (value) => isRecord(value) && typeof value.line === "string"
     && (value.afterOld === undefined || isBoundary(value.afterOld))
     && (value.siteStart === undefined || (isBoundary(value.siteStart) && value.afterOld !== undefined && value.siteStart <= value.afterOld))
     && (value.uniqueAtSite === undefined || typeof value.uniqueAtSite === "boolean")
+    && (value.separators === undefined || (Array.isArray(value.separators) && value.separators.length <= 2
+        && value.separators.every(s => isRecord(s) && typeof s.text === "string" && isBoundary(s.before) && isBoundary(s.after))))
     && (value.copies === undefined || isCopies(value.copies)) && (value.newSideCopies === undefined || isCopies(value.newSideCopies))
     && typeof value.o === "string" && typeof value.base === "string" && isStringArray(value.above) && isStringArray(value.below);
 const placeAbove = (rows, i) => rows.slice(Math.max(0, i - PLACE_CONTEXT), i).reverse().map((row) => row.s);
@@ -1546,6 +1548,49 @@ function copyEdge(rows, i, direction) {
         last = j;
     }
     return { count, last };
+}
+// When two runs of identical additions share a site, remember a line between them. Its occurrence
+// counts on either side distinguish the runs even if the same separator occurs more than once.
+function additionSeparators(rows, first, last, i, copies) {
+    const start = i - copies.index, end = start + copies.count - 1;
+    const texts = new Set();
+    for (let j = first; j <= last; j++) {
+        if (rows[j].s !== rows[i].s)
+            continue;
+        if (j < start)
+            texts.add(rows[start - 1].s);
+        if (j > end)
+            texts.add(rows[end + 1].s);
+    }
+    return [...texts].map(text => {
+        let before = 0, after = 0;
+        for (let j = first; j <= last; j++) {
+            if (rows[j].s === text) {
+                if (j < i)
+                    before++;
+                else
+                    after++;
+            }
+        }
+        return { text, before, after };
+    });
+}
+function betweenSeparators(rows, first, separators) {
+    let start = first, end = rows.length;
+    for (const { text, before, after } of separators) {
+        let seen = 0;
+        for (let i = first; rows[i]?.t === "add"; i++) {
+            if (rows[i].s !== text)
+                continue;
+            if (++seen === before)
+                start = Math.max(start, i + 1);
+            if (seen === before + 1)
+                end = Math.min(end, i);
+        }
+        if (seen !== before + after)
+            return null;
+    }
+    return { start, end };
 }
 // Hunk boundaries are a display detail. Locate new-file neighbors by consecutive line numbers,
 // including rendered gap rows but never crossing an omitted line.
@@ -1599,21 +1644,18 @@ function linePlace(hunks, h, i, base) {
     }
     let site;
     let uniqueAtSite;
+    let separators;
     if (row.t === "add") {
-        let j = i - 1;
-        uniqueAtSite = true;
-        while (j >= 0 && hunk.rows[j].t === "add") {
-            if (hunk.rows[j].s === row.s)
-                uniqueAtSite = false;
-            j--;
-        }
-        site = insertionSite(hunk, j + 1);
-        for (let k = i + 1; hunk.rows[k]?.t === "add"; k++) {
-            if (hunk.rows[k].s === row.s)
-                uniqueAtSite = false;
-        }
+        let first = i, last = i;
+        while (hunk.rows[first - 1]?.t === "add")
+            first--;
+        while (hunk.rows[last + 1]?.t === "add")
+            last++;
+        site = insertionSite(hunk, first);
+        separators = additionSeparators(hunk.rows, first, last, i, copies);
+        uniqueAtSite = copies.count === 1 && !separators.length;
     }
-    return { line: rowLine(row), o: `${row.o ?? ""}`, siteStart: site?.start, afterOld: site?.end, uniqueAtSite, copies, newSideCopies, base, ...context };
+    return { line: rowLine(row), o: `${row.o ?? ""}`, siteStart: site?.start, afterOld: site?.end, uniqueAtSite, separators, copies, newSideCopies, base, ...context };
 }
 // The row key (`r<hunk>:<row>`) of a remembered line in a diff against `base`, or null when no row is unambiguously
 // that line.
@@ -1647,15 +1689,20 @@ function findLine(want, hunks, base) {
     for (let h = 0; h < hunks.length; h++) {
         const rows = hunks[h].rows;
         let site;
+        let bounds;
         let lastCopy = -1, count = 0, index = 0;
         for (let i = 0; i < rows.length; i++) {
-            if (sameBaseAddition && rows[i].t === "add" && rows[i - 1]?.t !== "add")
+            if (sameBaseAddition && rows[i].t === "add" && rows[i - 1]?.t !== "add") {
                 site = insertionSite(hunks[h], i);
+                bounds = want.separators?.length ? betweenSeparators(rows, i, want.separators) : undefined;
+            }
             if (!matches(rows[i]))
                 continue;
             if (sameBaseAddition) {
                 const start = want.siteStart ?? want.afterOld;
                 if (!site || start === undefined || want.afterOld === undefined || start > site.end || want.afterOld < site.start)
+                    continue;
+                if (bounds === null || (bounds && (i < bounds.start || i >= bounds.end)))
                     continue;
                 exactSite = start === site.start && want.afterOld === site.end;
             }
@@ -1696,6 +1743,8 @@ function findLine(want, hunks, base) {
         }
     }
     if (!best || tied || best.ambiguous)
+        return null;
+    if (sameBaseAddition && want.uniqueAtSite === false && !want.separators && candidates === 1)
         return null;
     // Unique on both sides of the refresh at the same insertion site, even when new rows displace every neighbor.
     if (exactSite && want.uniqueAtSite && candidates === 1)

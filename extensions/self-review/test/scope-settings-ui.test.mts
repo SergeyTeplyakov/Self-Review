@@ -2892,6 +2892,27 @@ test("a completed send cannot clear text or image drafts after switching reviews
     assert.equal(app.run(`JSON.stringify(getDraftImages("overview:new"))`), '["keep-image"]');
 });
 
+test("deleting a separated duplicate addition keeps only the surviving draft inline", async () => {
+    const block = (lines: string[]) => parseUnifiedDiff(
+        `diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1,${lines.length + 1} @@\n base\n${lines.map(line => `+${line}\n`).join("")}`,
+    )[0].hunks;
+    const app = await loadApp({
+        original: block(["A", "X", "M", "X", "B"]),
+        leftRemoved: block(["A", "M", "X", "B"]),
+        rightRemoved: block(["A", "X", "M", "B"]),
+        neitherIdentifiable: block(["A", "X", "B"]),
+        repeated: block(["X", "M", "X", "M", "X"]),
+        middleRemoved: block(["X", "M", "M", "X"]),
+    });
+    assert.deepEqual(app.read(`(() => {
+        const drafts = [2, 4].map(i => linePlace(original, 0, i, "base"));
+        return [leftRemoved, rightRemoved, neitherIdentifiable].map(hunks =>
+            drafts.map(draft => findLine(draft, hunks, "base")));
+    })()`), [[null, "r0:3"], ["r0:2", null], [null, null]]);
+    assert.deepEqual(app.read(`[1, 3, 5].map(i => findLine(linePlace(repeated, 0, i, "base"), middleRemoved, "base"))`),
+        ["r0:1", null, "r0:4"]);
+});
+
 test("pinned drafts keep their occurrence in mixed context and added copies across a base change", async () => {
     const hunk = (rows: string) => parseUnifiedDiff(`diff --git a/f b/f\n--- a/f\n+++ b/f\n${rows}\n`)[0].hunks[0];
     const unchanged = hunk("@@ -1 +1,3 @@\n X\n+X\n+Y");
