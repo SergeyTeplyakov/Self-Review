@@ -290,7 +290,7 @@ function isThreadStatus(value) {
     return value === "active" || value === "resolved" || value === "wontfix" || value === "closed";
 }
 function isSnapshot(value) {
-    return isRecord(value) && typeof value.revisionId === "string"
+    return isRecord(value) && typeof value.revisionId === "string" && isOptionalString(value.baseCommit)
         && Array.isArray(value.files) && value.files.every(isDiffFile);
 }
 function parseSnapshot(value) {
@@ -1509,6 +1509,290 @@ function findAnchor(main, anchor) {
     }
     return best && best.distance !== Infinity ? { el: best.el, exact: best.rank < 3 } : null;
 }
+const PLACE_CONTEXT = 3;
+const rowLine = (row) => `${row.t} ${row.s}`;
+const isBoundary = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const isCopies = (v) => isRecord(v) && isBoundary(v.count) && isBoundary(v.index) && v.index < v.count;
+const isLinePlace = (value) => isRecord(value) && typeof value.line === "string"
+    && (value.afterOld === undefined || isBoundary(value.afterOld))
+    && (value.siteStart === undefined || (isBoundary(value.siteStart) && value.afterOld !== undefined && value.siteStart <= value.afterOld))
+    && (value.uniqueAtSite === undefined || typeof value.uniqueAtSite === "boolean")
+    && (value.separators === undefined || (Array.isArray(value.separators) && value.separators.length <= 2
+        && value.separators.every(s => isRecord(s) && typeof s.text === "string" && isBoundary(s.before) && isBoundary(s.after))))
+    && (value.copies === undefined || isCopies(value.copies)) && (value.newSideCopies === undefined || isCopies(value.newSideCopies))
+    && typeof value.o === "string" && typeof value.base === "string" && isStringArray(value.above) && isStringArray(value.below);
+const placeAbove = (rows, i) => rows.slice(Math.max(0, i - PLACE_CONTEXT), i).reverse().map((row) => row.s);
+const placeBelow = (rows, i) => rows.slice(i + 1, i + 1 + PLACE_CONTEXT).map((row) => row.s);
+// The commit whose lines the current diff's base line numbers count.
+const diffBase = () => state.snapshot?.baseCommit ?? "";
+// A zero-length old range starts immediately after oldStart, not before it.
+const oldBeforeHunk = (hunk) => hunk.oldStart === undefined ? undefined : hunk.oldStart - (hunk.oldLines === 0 ? 0 : 1);
+// Git lists the deletions before the additions of a replacement. An added row may have survived at
+// any boundary in that deleted span; a pure insertion has just one possible boundary.
+function insertionSite(hunk, firstAddition) {
+    let first = firstAddition;
+    while (first > 0 && hunk.rows[first - 1].t === "del")
+        first--;
+    const end = hunk.rows[firstAddition - 1]?.o ?? oldBeforeHunk(hunk);
+    if (end === undefined)
+        return undefined;
+    return { start: end - (firstAddition - first), end };
+}
+function copyEdge(rows, i, direction) {
+    let count = 0, last = i;
+    for (let j = i + direction; j >= 0 && j < rows.length; j += direction) {
+        const other = rows[j];
+        if (other.s !== rows[i].s || other.t !== rows[i].t)
+            break;
+        count++;
+        last = j;
+    }
+    return { count, last };
+}
+// When two runs of identical additions share a site, remember a line between them. Its occurrence
+// counts on either side distinguish the runs even if the same separator occurs more than once.
+function additionSeparators(rows, first, last, i, copies) {
+    const start = i - copies.index, end = start + copies.count - 1;
+    const texts = new Set();
+    for (let j = first; j <= last; j++) {
+        if (rows[j].s !== rows[i].s)
+            continue;
+        if (j < start)
+            texts.add(rows[start - 1].s);
+        if (j > end)
+            texts.add(rows[end + 1].s);
+    }
+    return [...texts].map(text => {
+        let before = 0, after = 0;
+        for (let j = first; j <= last; j++) {
+            if (rows[j].s === text) {
+                if (j < i)
+                    before++;
+                else
+                    after++;
+            }
+        }
+        return { text, before, after };
+    });
+}
+function betweenSeparators(rows, first, separators) {
+    let start = first, end = rows.length;
+    for (const { text, before, after } of separators) {
+        let seen = 0;
+        for (let i = first; rows[i]?.t === "add"; i++) {
+            if (rows[i].s !== text)
+                continue;
+            if (++seen === before)
+                start = Math.max(start, i + 1);
+            if (seen === before + 1)
+                end = Math.min(end, i);
+        }
+        if (seen !== before + after)
+            return null;
+    }
+    return { start, end };
+}
+// Hunk boundaries are a display detail. Locate new-file neighbors by consecutive line numbers,
+// including rendered gap rows but never crossing an omitted line.
+function newSideLines(hunks) {
+    const lines = new Map();
+    for (const { rows } of hunks) {
+        for (const { n, s } of rows)
+            if (n != null)
+                lines.set(n, s);
+    }
+    const neighbors = (n, step) => {
+        const found = [];
+        for (let k = 1; k <= PLACE_CONTEXT; k++) {
+            const text = lines.get(n + k * step);
+            if (text === undefined)
+                break;
+            found.push(text);
+        }
+        return found;
+    };
+    return {
+        context: (n) => ({ above: neighbors(n, -1), below: neighbors(n, 1) }),
+        run(n) {
+            const text = lines.get(n);
+            let first = n, last = n;
+            if (text !== undefined) {
+                while (lines.get(first - 1) === text)
+                    first--;
+                while (lines.get(last + 1) === text)
+                    last++;
+            }
+            return { first, last };
+        },
+    };
+}
+function linePlace(hunks, h, i, base) {
+    const hunk = hunks[h];
+    const row = hunk.rows[i];
+    const index = copyEdge(hunk.rows, i, -1).count;
+    const copies = { index, count: index + 1 + copyEdge(hunk.rows, i, 1).count };
+    let newSideCopies;
+    let context;
+    if (row.n != null) {
+        const lines = newSideLines(hunks);
+        const run = lines.run(row.n);
+        newSideCopies = { count: run.last - run.first + 1, index: row.n - run.first };
+        context = lines.context(row.n);
+    }
+    else {
+        context = { above: placeAbove(hunk.rows, i), below: placeBelow(hunk.rows, i) };
+    }
+    let site;
+    let uniqueAtSite;
+    let separators;
+    if (row.t === "add") {
+        let first = i, last = i;
+        while (hunk.rows[first - 1]?.t === "add")
+            first--;
+        while (hunk.rows[last + 1]?.t === "add")
+            last++;
+        site = insertionSite(hunk, first);
+        separators = additionSeparators(hunk.rows, first, last, i, copies);
+        uniqueAtSite = copies.count === 1 && !separators.length;
+    }
+    return { line: rowLine(row), o: `${row.o ?? ""}`, siteStart: site?.start, afterOld: site?.end, uniqueAtSite, separators, copies, newSideCopies, base, ...context };
+}
+// The row key (`r<hunk>:<row>`) of a remembered line in a diff against `base`, or null when no row is unambiguously
+// that line.
+function findLine(want, hunks, base) {
+    // A base line number names one line of the base, which lines added above do not change. When that line is deleted
+    // or replaced, an identical line elsewhere with the same neighbours is a different line, so nothing is found.
+    const identity = want.o && want.base && want.base === base ? want.o : "";
+    const sameBaseAddition = want.base !== "" && want.base === base && want.line.startsWith("add ");
+    const changedBase = !!(want.base && base && want.base !== base);
+    const newSide = changedBase && !want.line.startsWith("del ");
+    const copies = newSide ? want.newSideCopies : want.copies;
+    const newLines = !identity && !want.line.startsWith("del ") ? newSideLines(hunks) : null;
+    let newRun;
+    const matches = (row) => rowLine(row) === want.line || (changedBase
+        && ((row.t === "ctx" && `add ${row.s}` === want.line) || (row.t === "add" && `ctx ${row.s}` === want.line)));
+    const agree = (wanted, near) => {
+        // Nearby edits can shift the context window while preserving its lines and order.
+        const scores = Array.from({ length: wanted.length + 1 }, () => Array(near.length + 1).fill(0));
+        for (let i = 0; i < wanted.length; i++) {
+            for (let j = 0; j < near.length; j++) {
+                scores[i + 1][j + 1] = wanted[i] === near[j]
+                    ? scores[i][j] + 1 : Math.max(scores[i][j + 1], scores[i + 1][j]);
+            }
+        }
+        return scores[wanted.length][near.length];
+    };
+    let best = null;
+    let tied = false;
+    let candidates = 0;
+    let exactSite = false;
+    for (let h = 0; h < hunks.length; h++) {
+        const rows = hunks[h].rows;
+        let site;
+        let bounds;
+        let lastCopy = -1, count = 0, index = 0;
+        for (let i = 0; i < rows.length; i++) {
+            if (sameBaseAddition && rows[i].t === "add" && rows[i - 1]?.t !== "add") {
+                site = insertionSite(hunks[h], i);
+                bounds = want.separators?.length ? betweenSeparators(rows, i, want.separators) : undefined;
+            }
+            if (!matches(rows[i]))
+                continue;
+            if (sameBaseAddition) {
+                const start = want.siteStart ?? want.afterOld;
+                if (!site || start === undefined || want.afterOld === undefined || start > site.end || want.afterOld < site.start)
+                    continue;
+                if (bounds === null || (bounds && (i < bounds.start || i >= bounds.end)))
+                    continue;
+                exactSite = start === site.start && want.afterOld === site.end;
+            }
+            candidates++;
+            if (identity) {
+                if (`${rows[i].o ?? ""}` === identity)
+                    return `r${h}:${i}`;
+                continue;
+            }
+            const n = rows[i].n;
+            if (newSide && newLines && n != null) {
+                if (!newRun || n > newRun.last || n < newRun.first)
+                    newRun = newLines.run(n);
+                count = newRun.last - newRun.first + 1;
+                index = n - newRun.first;
+            }
+            else if (i > lastCopy) {
+                const edge = copyEdge(rows, i, 1);
+                lastCopy = edge.last;
+                count = edge.count + 1;
+                index = 0;
+            }
+            else
+                index++;
+            // Context can identify a run, not which identical copy was inserted or removed. An unchanged
+            // run preserves the draft's ordinal; a changed run must not win on an asymmetric context score.
+            const ambiguous = copies ? count !== copies.count : count !== 1 || want.above[0] === rows[i].s || want.below[0] === rows[i].s;
+            if (!ambiguous && index !== (copies?.index ?? 0))
+                continue;
+            const near = newLines && n != null ? newLines.context(n) : { above: placeAbove(rows, i), below: placeBelow(rows, i) };
+            const score = agree(want.above, near.above) + agree(want.below, near.below);
+            if (best && score === best.score)
+                tied = true;
+            else if (!best || score > best.score) {
+                best = { key: `r${h}:${i}`, score, ambiguous };
+                tied = false;
+            }
+        }
+    }
+    if (!best || tied || best.ambiguous)
+        return null;
+    if (sameBaseAddition && want.uniqueAtSite === false && !want.separators && candidates === 1)
+        return null;
+    // Unique on both sides of the refresh at the same insertion site, even when new rows displace every neighbor.
+    if (exactSite && want.uniqueAtSite && candidates === 1)
+        return best.key;
+    const requiredScore = sameBaseAddition ? 1 : Math.min(1, want.above.length + want.below.length);
+    return best.score >= requiredScore ? best.key : null;
+}
+const isChangePlace = (v) => isRecord(v) && typeof v.base === "string"
+    && isStringArray(v.lines) && v.lines.length > 0 && Array.isArray(v.positions) && v.positions.length === v.lines.length
+    && v.positions.every(n => Number.isSafeInteger(n) && n >= 0) && isStringArray(v.above) && isStringArray(v.below);
+const sameSequence = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+function changePlace(hunk, base) {
+    const lines = [], positions = [];
+    let first = -1, last = -1;
+    let old = oldBeforeHunk(hunk);
+    for (const [i, row] of hunk.rows.entries()) {
+        old = row.o ?? old;
+        if (row.t === "ctx")
+            continue;
+        if (old === undefined)
+            return undefined;
+        if (first < 0)
+            first = i;
+        last = i;
+        lines.push(rowLine(row));
+        positions.push(old);
+    }
+    return first < 0 ? undefined : { base, lines, positions, above: placeAbove(hunk.rows, first), below: placeBelow(hunk.rows, last) };
+}
+function findChange(want, hunks, base) {
+    const found = hunks.flatMap((hunk, h) => {
+        const candidate = !hunk.gap && changePlace(hunk, base);
+        if (!candidate || !sameSequence(want.lines, candidate.lines))
+            return [];
+        const matches = want.base && base === want.base ? sameSequence(want.positions, candidate.positions)
+            : (want.above.length || want.below.length) && sameSequence(want.above, candidate.above) && sameSequence(want.below, candidate.below);
+        return matches ? [`h${h}`] : [];
+    });
+    return found.length === 1 ? found[0] : null;
+}
+// Where an element starts on screen while any of it shows in the main pane.
+function visibleTop(main, el) {
+    if (typeof main.getBoundingClientRect !== "function" || typeof el.getBoundingClientRect !== "function")
+        return null;
+    const box = main.getBoundingClientRect();
+    const rect = el.getBoundingClientRect();
+    return rect.height && rect.bottom > box.top && rect.top < box.bottom ? rect.top : null;
+}
 function restoreAnchor(main, anchor) {
     if (!anchor || anchor.view !== renderedView)
         return;
@@ -1518,6 +1802,17 @@ function restoreAnchor(main, anchor) {
         main.scrollTop += match.el.getBoundingClientRect().top - anchor.screenTop;
     if (!match?.exact)
         heldAnchor = { anchor, scrollTop: main.scrollTop };
+}
+// Puts the comment being written back where it was on screen, ahead of the reader's place; false when it is not showing.
+function keepEditorInPlace(main, focusKey, editorTop) {
+    if (!focusKey || editorTop === null)
+        return false;
+    const editor = main.querySelector(`textarea[data-composer="${CSS.escape(focusKey)}"]`);
+    if (!editor)
+        return false;
+    heldAnchor = null;
+    main.scrollTop += editor.getBoundingClientRect().top - editorTop;
+    return true;
 }
 // The text that holds a selection end: a code line's code, or a message after its header, whose relative time changes.
 function selectionText(main, key) {
@@ -1644,6 +1939,9 @@ function render(options = {}) {
         return;
     const scroll = main.scrollTop;
     const anchor = captureAnchor(main);
+    // The comment someone is writing stays at its place on screen when an update changes the view around it.
+    const editorTop = options.background && focusKey && active instanceof HTMLTextAreaElement && main.contains(active)
+        ? visibleTop(main, active) : null;
     const selection = focusKey || imageControl ? null : captureSelection(main);
     const actionFocus = captureActionFocus(main);
     renderTop(options.background);
@@ -1651,7 +1949,8 @@ function render(options = {}) {
     renderBanner();
     renderSide(options.background);
     if (!renderMain(options.background)) {
-        restoreAnchor(main, anchor);
+        if (!keepEditorInPlace(main, focusKey, editorTop))
+            restoreAnchor(main, anchor);
         refreshDestinationPreviews();
         renderRuler();
         syncAgentActivityTimer();
@@ -1668,7 +1967,8 @@ function render(options = {}) {
     if (anchor?.view !== view)
         heldAnchor = null;
     renderedView = view;
-    restoreAnchor(main, anchor);
+    if (!keepEditorInPlace(main, focusKey, editorTop))
+        restoreAnchor(main, anchor);
     restoreSelection(main, selection);
     renderRuler();
     syncAgentActivityTimer();
@@ -3080,18 +3380,28 @@ function renderSide(background = false) {
     renderedSide = markup;
     restoreActionFocus(side, focus);
 }
-// Markup for the main pane's view; a file or folder that is no longer part of the review falls back to the overview.
+function focusedPinnedComposer(view) {
+    const active = document.activeElement;
+    const key = active instanceof HTMLTextAreaElement ? active.dataset.composer : undefined;
+    return !!key && [...pinnedComposers].some(([pinnedKey, options]) => options.path !== undefined
+        && (view.type === "folder" ? inDir(options.path, view.path) : options.path === view.path)
+        && (pinnedKey === key || pinnedKey.endsWith(`:${key}`)));
+}
+// A missing file or folder stays selected only while its pinned composer has focus.
 function mainHtml() {
+    inlinePinnedComposers.clear();
     if (state.view.type === "file") {
         const file = displayFile(state.view.path);
         if (file)
             return fileView(file, {}, threadViewContext("file"));
-        state.view = { type: "overview" };
+        if (!focusedPinnedComposer(state.view))
+            state.view = { type: "overview" };
     }
     if (state.view.type === "folder") {
         if (filesUnder(state.view.path).length)
             return folderView(state.view.path, threadViewContext("folder"));
-        state.view = { type: "overview" };
+        if (!focusedPinnedComposer(state.view))
+            state.view = { type: "overview" };
     }
     if (state.view.type === "history" && !latestCompletion())
         state.view = { type: "overview" };
@@ -3100,7 +3410,14 @@ function mainHtml() {
 }
 // Notes rendered above the view: unposted replies it does not show and comments whose diff location is gone.
 function mainPrefixHtml() {
-    return outsideDraftRepliesHtml() + [...pinnedComposers].map(([key, options]) => `<div class="thread"><div class="muted">Diff changed. This comment keeps its original location in ${esc(options.revisionId)}.</div>${composerHtml(key, options)}</div>`).join("");
+    return outsideDraftRepliesHtml() + [...pinnedComposers]
+        .filter(([key]) => !inlinePinnedComposers.has(key))
+        .map(([key, options]) => pinnedComposerHtml(key, options)).join("");
+}
+function pinnedComposerHtml(key, options, inline = false) {
+    const note = `<div class="muted">Diff changed. This comment keeps its original location in ${esc(options.revisionId)}.</div>`;
+    // Beside its line the note follows the editor, so showing it does not move the editor.
+    return `<div class="thread">${inline ? composerHtml(key, options) + note : note + composerHtml(key, options)}</div>`;
 }
 let renderedMain = null;
 let renderedPrefix = "";
@@ -3143,6 +3460,8 @@ function renderMain(background = false) {
     return true;
 }
 const pinnedComposers = new Map();
+// Pinned comments the current main view shows in their place, so they are not repeated above the view.
+const inlinePinnedComposers = new Set();
 const composerContexts = new Map();
 const pinnedComposersKey = (reviewId) => `sr:${reviewId}:pinned-composers`;
 function persistPinnedComposers() {
@@ -3176,6 +3495,8 @@ function restorePinnedComposers(reviewId) {
                 kind: options.kind, path: options.path, revisionId: options.revisionId, alwaysOpen: true,
                 side: options.side, startLine: options.startLine, endLine: options.endLine,
                 label: options.label, placeholder: options.placeholder,
+                line: isLinePlace(options.line) ? options.line : undefined,
+                change: isChangePlace(options.change) ? options.change : undefined,
             });
         }
     }
@@ -3184,6 +3505,25 @@ function restorePinnedComposers(reviewId) {
     }
 }
 function pinComposers() {
+    // Where a shown line or change comment sits in the diff it was written against.
+    const place = (d) => {
+        const file = d.path ? displayFile(d.path) : null;
+        if (!file)
+            return {};
+        if (d.kind === "change") {
+            const hunk = file.hunks.find((hunk) => {
+                const range = hunk.gap ? null : hunkAnchorRange(hunk);
+                return range && d.key === `change:${file.path}:${range.side}:${range.startLine}-${range.endLine}`;
+            });
+            return hunk ? { change: changePlace(hunk, diffBase()) } : {};
+        }
+        const sel = state.selection;
+        const hunk = sel?.path === file.path ? file.hunks[sel.hunk] : undefined;
+        if (d.kind !== "line" || !sel || !hunk?.rows[sel.to])
+            return {};
+        const range = selectionRange(file, sel);
+        return d.key === `line:${file.path}:${range.side}:${range.startLine}-${range.endLine}` ? { line: linePlace(file.hunks, sel.hunk, sel.to, diffBase()) } : {};
+    };
     const pin = (key, options) => {
         if (pinnedComposers.has(key))
             return null;
@@ -3191,9 +3531,11 @@ function pinComposers() {
         const images = getDraftImages(key);
         const upload = imageUploads.get(key);
         const pending = state.pending.get(key);
+        const active = document.activeElement;
+        const focused = active instanceof HTMLTextAreaElement && active.dataset.composer === key;
         state.open.delete(key);
         composerContexts.delete(key);
-        if (!draft && !images.length && !upload && !pending)
+        if (!draft && !images.length && !upload && !pending && !focused)
             return null;
         const pinnedKey = `pinned:${options.revisionId}:${key}`;
         pinnedComposers.set(pinnedKey, { ...options, alwaysOpen: true });
@@ -3223,6 +3565,7 @@ function pinComposers() {
             kind: d.kind, path: d.path, side: d.side === "old" ? "old" : "new",
             startLine: d.start ? Number(d.start) : undefined, endLine: d.end ? Number(d.end) : undefined, revisionId: d.revision,
             label: box.querySelector(".label")?.textContent ?? "Comment on original selection", alwaysOpen: true,
+            ...place(d),
         });
         if (pinnedKey) {
             d.key = pinnedKey;
@@ -4036,10 +4379,25 @@ function fileView(file, { stacked = false, folded = false, counts } = {}, contex
         html.push(`</section>`);
         return html.join("");
     }
+    // An unsent comment from an earlier diff stays in its place while its file, change or line is still shown.
+    const pinnedHere = new Map();
+    for (const [key, options] of pinnedComposers) {
+        if (options.path !== file.path)
+            continue;
+        const where = options.kind === "file" ? "file"
+            : options.kind === "change" && options.change ? findChange(options.change, file.hunks, diffBase())
+                : options.kind === "line" && options.line ? findLine(options.line, file.hunks, diffBase()) : null;
+        if (!where)
+            continue;
+        pinnedHere.set(where, [...pinnedHere.get(where) ?? [], key]);
+        inlinePinnedComposers.add(key);
+    }
+    const pinnedHtml = (where) => (pinnedHere.get(where) ?? []).map((key) => pinnedComposerHtml(key, pinnedComposers.get(key) ?? {}, true)).join("");
     html.push((placed.get("file") ?? []).map((t) => threadHtml(t, context)).join(""));
     if (file.oldMode !== file.newMode && (file.oldMode || file.newMode)) {
         html.push(`<div class="card muted">File mode: ${esc(file.oldMode ?? "(absent)")} to ${esc(file.newMode ?? "(absent)")}${file.typeChanged ? " (file type changed)" : ""}</div>`);
     }
+    html.push(pinnedHtml("file"));
     if (state.open.has(fileKey) || getDraft(fileKey) || state.pending.has(fileKey)) {
         html.push(`<div class="thread">${composerHtml(fileKey, { kind: "file", path: file.path, label: `Comment on ${file.path}`, alwaysOpen: true })}</div>`);
     }
@@ -4073,9 +4431,10 @@ function fileView(file, { stacked = false, folded = false, counts } = {}, contex
                 : `<div class="hunk-head"><span class="h" title="${esc(hunk.header)}">${esc(hunk.header)}</span>${range ? `<button data-action="open" data-key="${esc(changeKey)}">Discuss this change</button>` : ""}</div>`);
         }
         const hunkThreads = placed.get(`h${h}`) ?? [];
+        const hunkPinned = pinnedHtml(`h${h}`);
         const showChangeComposer = Boolean(range && changeKey && (state.open.has(changeKey) || getDraft(changeKey) || state.pending.has(changeKey)));
-        if (hunkThreads.length || showChangeComposer) {
-            html.push(`<div class="hunk-threads">${hunkThreads.map((t) => threadHtml(t, context)).join("")}`
+        if (hunkThreads.length || hunkPinned || showChangeComposer) {
+            html.push(`<div class="hunk-threads">${hunkThreads.map((t) => threadHtml(t, context)).join("")}${hunkPinned}`
                 + (showChangeComposer && range && changeKey ? `<div class="thread">${composerHtml(changeKey, { kind: "change", path: file.path, side: range.side, startLine: range.startLine, endLine: range.endLine, label: `Discuss this change (${range.side === "old" ? "old " : ""}${lineLabel(range)})`, alwaysOpen: true })}</div>` : "")
                 + `</div>`);
         }
@@ -4092,10 +4451,11 @@ function fileView(file, { stacked = false, folded = false, counts } = {}, contex
                 html.push(`<tr class="eof-note"><td colspan="3"></td><td>\\ No newline at end of file (${side})</td></tr>`);
             }
             const rowThreads = placed.get(`r${h}:${i}`) ?? [];
+            const rowPinned = pinnedHtml(`r${h}:${i}`);
             const composerHere = Boolean(sel && selRange && !state.dragging && sel.hunk === h && sel.to === i);
-            if (rowThreads.length || (composerHere && selRange)) {
+            if (rowThreads.length || rowPinned || (composerHere && selRange)) {
                 const lineKey = composerHere && selRange ? `line:${file.path}:${selRange.side}:${selRange.startLine}-${selRange.endLine}` : "";
-                html.push(`<tr class="inline"><td colspan="4">${rowThreads.map((t) => threadHtml(t, context)).join("")}`
+                html.push(`<tr class="inline"><td colspan="4">${rowThreads.map((t) => threadHtml(t, context)).join("")}${rowPinned}`
                     + (composerHere && selRange ? `<div class="thread">${composerHtml(lineKey, { kind: "line", path: file.path, side: selRange.side, startLine: selRange.startLine, endLine: selRange.endLine, label: `Comment on ${selRange.side === "old" ? "old " : ""}${lineLabel(selRange)}`, alwaysOpen: true })}</div>` : "")
                     + `</td></tr>`);
             }
