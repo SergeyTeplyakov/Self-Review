@@ -1,123 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { chromium, type Browser, type Page } from "playwright-core";
-import { Delivery, ReviewService, Store, runGit, startReviewServer } from "./modules.mjs";
-import { writeWorktreeFile } from "./worktree-write.mjs";
-
-const LINE_COUNT = 400;
-const FILE = "src/long.ts";
-const ANCHOR = "export const line250 = 250;";
-const ANCHOR_OFFSET = 200;
-
-const lines = (edit: (lines: string[]) => void = () => {}) => {
-    const result = Array.from({ length: LINE_COUNT }, (_, i) => `export const line${i + 1} = ${i + 1};`);
-    edit(result);
-    return `${result.join("\n")}\n`;
-};
-
-async function launch(): Promise<Browser | null> {
-    const channels = [...new Set([process.env.MR_BROWSER_CHANNEL, "msedge", "chrome"].filter(Boolean)), undefined];
-    for (const channel of channels) {
-        try {
-            return await chromium.launch(channel ? { channel } : {});
-        } catch {
-            // Try the next installed browser.
-        }
-    }
-    return null;
-}
-
-async function fixture() {
-    const tmp = await mkdtemp(path.join(os.tmpdir(), "refresh-viewport-"));
-    const repo = path.join(tmp, "repo");
-    await mkdir(path.join(repo, "src"), { recursive: true });
-    const git = (...args: string[]) => runGit(repo, ["-c", "user.name=test", "-c", "user.email=test@example.invalid",
-        "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", ...args]);
-    // The panels' watchers capture while the test saves, so a save can meet Git diffing the same file.
-    const put = (file: string, text: string) => writeWorktreeFile(path.join(repo, ...file.split("/")), text);
-    await git("init", "-q", "-b", "main");
-    await put(FILE, lines());
-    await git("add", ".");
-    await git("commit", "-qm", "base");
-    await git("checkout", "-qb", "feature");
-    await put(FILE, lines((l) => {
-        l[19] = "export const line20 = 2000;";
-        l[379] = "export const line380 = 38000;";
-    }));
-    await git("commit", "-qam", "feature");
-    const service = new ReviewService({ store: new Store(path.join(tmp, "data")) });
-    const reviewId = await service.ensureReview({ repoPath: repo, base: "main", scope: "all" });
-    return { tmp, repo, put, service, reviewId };
-}
-
-async function startServer(f: Awaited<ReturnType<typeof fixture>>, instanceId: string) {
-    return startReviewServer({
-        instanceId, getReviewId: () => f.reviewId, service: f.service,
-        delivery: new Delivery({ service: f.service, send: async () => { throw new Error("Unexpected delivery"); } }),
-        webRoot: fileURLToPath(new URL("../dist/web/", import.meta.url)),
-        findPullRequest: async () => null,
-    });
-}
-
-type Sample = { kind: string; offset: number | null; at: number };
-
-// Measure against the pane's initial top, so a changed header cannot hide screen-relative movement.
-async function watchAnchor(page: Page, target?: { selector: string; offset: number }) {
-    await page.evaluate(({ anchor, target }) => {
-        const main = document.querySelector<HTMLElement>("#main");
-        if (!main) throw new Error("Main content pane is missing.");
-        const paneTop = main.getBoundingClientRect().top;
-        const samples: Array<{ kind: string; offset: number | null; at: number }> = [];
-        let renders = 0;
-        const locate = () => target ? main.querySelector(target.selector)
-            : [...main.querySelectorAll("tr.row td.code")].find((td) => td.textContent === anchor);
-        // Position and observe one live DOM; a remote locator can be detached by a queued refresh before evaluation.
-        if (target) {
-            const cell = locate();
-            if (!cell) throw new Error("Discussion anchor is missing.");
-            main.scrollTop += cell.getBoundingClientRect().top - paneTop - target.offset;
-            const actual = cell.getBoundingClientRect().top - paneTop;
-            if (Math.abs(actual - target.offset) > 1) throw new Error(`Discussion anchor starts at ${actual}, expected ${target.offset}.`);
-        }
-        const measure = (kind: string) => {
-            const cell = locate();
-            const offset = cell ? cell.getBoundingClientRect().top - paneTop : null;
-            samples.push({ kind, offset, at: performance.now() });
-        };
-        measure("initial");
-        new MutationObserver(() => measure("mutation")).observe(main, { childList: true, subtree: true, characterData: true });
-        new MutationObserver(() => renders++).observe(main, { childList: true });
-        const frame = () => {
-            measure("frame");
-            requestAnimationFrame(frame);
-        };
-        requestAnimationFrame(frame);
-        Object.assign(window, { anchorSamples: samples, anchorRenders: () => renders });
-    }, { anchor: ANCHOR, target });
-    return {
-        samples: () => page.evaluate(() => (window as unknown as { anchorSamples: Sample[] }).anchorSamples.slice()),
-        renders: () => page.evaluate(() => (window as unknown as { anchorRenders: () => number }).anchorRenders()),
-    };
-}
-
-async function openAnchor(page: Page, url: string) {
-    await page.goto(url);
-    await page.locator(`#side [data-action="nav"][data-view="file"][data-path="${FILE}"]`).first().click();
-    await page.locator(`.file-section[data-file="${FILE}"] .diff.full`).waitFor();
-    return page.evaluate(({ anchor, offset }) => {
-        const main = document.querySelector<HTMLElement>("#main");
-        const cell = main && [...main.querySelectorAll("tr.row td.code")].find((td) => td.textContent === anchor);
-        if (!main || !cell) throw new Error("Anchor line is not rendered.");
-        main.scrollTop += cell.getBoundingClientRect().top - main.getBoundingClientRect().top - offset;
-        return cell.getBoundingClientRect().top - main.getBoundingClientRect().top;
-    }, { anchor: ANCHOR, offset: ANCHOR_OFFSET });
-}
-
-const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+import { rm } from "node:fs/promises";
+import type { Page } from "playwright-core";
+import { ANCHOR, ANCHOR_OFFSET, FILE, delay, fixture, launch, lines, openAnchor, settle, startServer, watchAnchor } from "./refresh-harness.mjs";
 
 // Selects part of the anchor line across the highlighted tokens it is split into, and returns the selected text.
 async function selectInAnchor(page: Page, part: string) {
@@ -137,32 +22,6 @@ async function selectInAnchor(page: Page, part: string) {
         document.getSelection()?.setBaseAndExtent(...point(from + part.length), ...point(from));
         return document.getSelection()?.toString();
     }, { anchor: ANCHOR, part });
-}
-
-async function settle(f: Awaited<ReturnType<typeof fixture>>, page: Page, anchor: Awaited<ReturnType<typeof watchAnchor>>) {
-    const started = Date.now();
-    const deadline = started + 60_000;
-    let idle = false;
-    let quiet = 0;
-    let published = false;
-    while (Date.now() < deadline) {
-        await delay(250);
-        idle = f.service.refreshState(f.reviewId).status === "idle";
-        const revision = (await f.service.getReview(f.reviewId)).currentRevisionId;
-        const browser = await page.evaluate((revision) => {
-            const samples = (window as unknown as { anchorSamples: Sample[] }).anchorSamples;
-            const last = samples.filter((s) => s.kind === "mutation").at(-1);
-            return {
-                quiet: performance.now() - (last?.at ?? 0),
-                published: document.querySelector('#top .pill[title^="Revision captured"]')?.textContent?.startsWith(`${revision} ·`) === true
-                    && document.querySelector<HTMLElement>("#review-status")?.hidden === true,
-            };
-        }, revision);
-        quiet = Math.min(browser.quiet, Date.now() - started);
-        published = browser.published;
-        if (idle && published && quiet > 2000) return;
-    }
-    throw new Error(`The review did not settle: refresh ${idle ? "idle" : "running"}, published ${published}, ${Math.round(quiet)} ms since the last change, ${await anchor.renders()} renders.`);
 }
 
 test("a burst of checkout updates keeps the line being read in place without redundant redraws", { timeout: 300_000 }, async (t) => {
