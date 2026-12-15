@@ -1,6 +1,8 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { AgentReview, commentConcurrencyLimit, Delivery, FindingOutcome, ReviewService, SettingsService, Store, runGit } from "./modules.mjs";
@@ -208,10 +210,44 @@ async function overlappingComments(t: TestContext, scope: "pending" | "all") {
     const [secondJob] = (await second.parallel.take(otherRun)).jobs;
     await f.delivery.parallel.finish(run, firstJob.jobId, proposed);
     await second.parallel.finish(otherRun, secondJob.jobId, proposed);
-    const first = await f.delivery.parallel.take(run);
+    // Pause A after it checked the previous writer, before it publishes "applying".
+    // Let B either contend on the real lock or complete admission if the lock is missing.
+    let pause!: () => void;
+    let release!: () => void;
+    let contend!: () => void;
+    const paused = new Promise<void>(resolve => { pause = resolve; });
+    const released = new Promise<void>(resolve => { release = resolve; });
+    const contention = new Promise<void>(resolve => { contend = resolve; });
+    const update = f.service.store.updateReview.bind(f.service.store);
+    t.mock.method(f.service.store, "updateReview", async (...args: Parameters<typeof update>) => {
+        pause();
+        await released;
+        return update(...args);
+    }, { times: 1 });
+    const open = fs.promises.open;
+    const spy = t.mock.method(fs.promises, "open", async (...args: Parameters<typeof open>) => {
+        try {
+            return await open(...args);
+        } catch (error) {
+            if (args[1] === "wx" && error instanceof Error && "code" in error && error.code === "EEXIST") contend();
+            throw error;
+        }
+    });
+    syncBuiltinESMExports();
+    const firstTake = f.delivery.parallel.take(run);
+    const secondTake = Promise.race([paused, firstTake]).then(() => second.parallel.take(otherRun));
+    try {
+        await Promise.race([contention, secondTake]);
+    } finally {
+        release();
+        spy.mock.restore();
+        syncBuiltinESMExports();
+    }
+    const [first, competing] = await Promise.all([firstTake, secondTake]);
+    assert.equal([first, competing].filter(wave => wave.edit).length, 1);
     assert.equal(first.edit?.jobId, firstJob.jobId);
     const original = await f.read("a.txt");
-    assert.deepEqual(await second.parallel.take(otherRun), { done: true, jobs: [] }, "no competing write or phantom worker");
+    assert.deepEqual(competing, { done: true, jobs: [] }, "no competing write or phantom worker");
     const saved = await f.service.findMessage(reviewId, b.message.messageId);
     assert.equal(saved.message.body, "Append B to a.txt");
     assert.equal(saved.message.delivery?.state, "no-reply");
