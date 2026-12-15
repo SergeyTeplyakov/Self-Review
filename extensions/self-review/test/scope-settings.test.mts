@@ -1092,6 +1092,96 @@ test("SettingsService defaults learned-rule auto-save off and stores the boolean
     assert.equal(Object.keys(saved.repos).length, 2);
 });
 
+test("SettingsService reads a remote-less identity once until its Git metadata changes", async () => {
+    const { store } = fresh();
+    const checkout = path.join(tmp, "identity-reuse");
+    const elsewhere = path.join(tmp, "identity-reuse-main");
+    await runGit(tmp, ["init", "-q", "-b", "main", checkout]);
+    await mkdir(elsewhere);
+    const calls: string[] = [];
+    const settings = new SettingsService({
+        store,
+        git: { runGit: (cwd: string, args: string[], options?: { allowFail?: boolean }) => (calls.push(args.join(" ")), runGit(cwd, args, options)) },
+    });
+    const gitCalls = async (action: () => Promise<unknown>) => {
+        calls.length = 0;
+        await action();
+        return [...calls];
+    };
+    const remote = "config --get remote.origin.url";
+
+    assert.equal((await gitCalls(() => settings.get(checkout))).length, 4, "the first read resolves the local identity");
+    assert.deepEqual(await gitCalls(() => settings.get(checkout)), [remote], "later reads only check the remote");
+    assert.deepEqual(await gitCalls(() => settings.update(checkout, { delivery: "batch" })), [remote], "an update returns settings for the identity it wrote");
+
+    await git(checkout, "config", "core.worktree", elsewhere);
+    assert.equal((await settings.get(checkout)).repoName, "identity-reuse-main", "a config change is read again");
+    assert.deepEqual(await gitCalls(() => settings.get(checkout)), [remote]);
+
+    await git(checkout, "remote", "add", "origin", "https://github.com/owner/renamed.git");
+    assert.equal((await settings.get(checkout)).repoName, "renamed", "a new origin applies at once");
+});
+
+test("SettingsService rereads a remote-less identity whose Git config includes another file", async () => {
+    const { store } = fresh();
+    const settings = new SettingsService({ store });
+    for (const [form, key] of [["include", "include.path"], ["includeIf", "includeIf.onbranch:main.path"]]) {
+        const checkout = path.join(tmp, `identity-${form}`);
+        const included = path.join(tmp, `identity-${form}.gitconfig`);
+        const worktree = (name: string) => `[core]\n\tworktree = ${path.join(tmp, name).replace(/\\/g, "/")}\n`;
+        for (const name of ["first", "second", "third"]) await mkdir(path.join(tmp, `${form}-${name}`));
+        await runGit(tmp, ["init", "-q", "-b", "main", checkout]);
+        await writeFile(included, worktree(`${form}-first`));
+        await git(checkout, "config", key, included.replace(/\\/g, "/"));
+
+        assert.equal((await settings.get(checkout)).repoName, `${form}-first`);
+        await writeFile(included, worktree(`${form}-second`));
+        assert.equal((await settings.get(checkout)).repoName, `${form}-second`, `${form}: a change only in the included file is read`);
+        await writeFile(included, worktree(`${form}-third`));
+        assert.equal((await settings.update(checkout, { delivery: "batch" })).repoName, `${form}-third`, `${form}: an update reports the current name`);
+    }
+});
+
+test("SettingsService retries a remote-less identity after a transient Git lookup failure", async (t) => {
+    for (const lookup of ["core.worktree", "--is-bare-repository"]) {
+        for (const action of ["get", "update"]) {
+            await t.test(`${lookup} recovers on ${action}`, async () => {
+                const { store } = fresh();
+                const checkout = path.join(tmp, `identity-failure-${seq}`);
+                const elsewhere = path.join(tmp, `identity-recovered-${seq}`);
+                await runGit(tmp, ["init", "-q", "-b", "main", checkout]);
+                if (lookup === "core.worktree") {
+                    await mkdir(elsewhere);
+                    await git(checkout, "config", "core.worktree", elsewhere);
+                } else {
+                    await git(checkout, "config", "core.bare", "true");
+                }
+                let fail = true;
+                const settings = new SettingsService({
+                    store,
+                    git: { runGit: async (cwd, args, options) => {
+                        if (fail && args.at(-1) === lookup) {
+                            fail = false;
+                            return { ok: false, stdout: "", stderr: "injected transient identity read failure" };
+                        }
+                        return runGit(cwd, args, options);
+                    } },
+                });
+                assert.equal((await settings.get(checkout)).repoName, path.basename(checkout), "the failed read retains the current-request fallback");
+                assert.equal(fail, false, "the identity lookup must hit the injected failure");
+                const recovered = action === "get"
+                    ? await settings.get(checkout)
+                    : await settings.update(checkout, { delivery: "batch" });
+                const expected = lookup === "core.worktree" ? path.basename(elsewhere) : ".git";
+                assert.equal(recovered.repoName, expected, "the next request must reread the recovered identity");
+                if (action === "update") {
+                    assert.deepEqual(Object.values((await store.readSettings()).repos).map((entry) => entry.name), [expected]);
+                }
+            });
+        }
+    }
+});
+
 test("SettingsService shares a choice between clones of the same remote", async () => {
     const { store } = fresh();
     const settings = new SettingsService({ store });

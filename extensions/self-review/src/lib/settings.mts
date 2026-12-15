@@ -1,7 +1,7 @@
 // @ts-check
 // Per-repository user settings, kept in the extension's user-local data and never written into the repository.
 import path from "node:path";
-import { readdir, realpath } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import * as gitDefault from "./git-process.mjs";
 import { agentReviewDefaults, settingsPatch, isCommentConcurrency, isDeliveryMode, isRecord, ReviewError } from "../web/contracts.mjs";
@@ -123,10 +123,49 @@ function remoteName(url: string): string {
     return cleaned.split(/[/:]/).pop() || cleaned;
 }
 
+type RepoIdentity = { key: string; name: string; localPath?: string };
+type LocalIdentities = Map<string, { fingerprint: string; identity: RepoIdentity }>;
+
+// A .git directory always names itself; a .git file names a linked or separate Git directory.
+async function checkoutFingerprint(repoRoot: string): Promise<string | null> {
+    try {
+        const dotGit = path.join(repoRoot, ".git");
+        const entry = await lstat(dotGit);
+        if (entry.isDirectory()) return "directory";
+        return entry.isFile() ? `file:${await readFile(dotGit, "utf8")}` : null;
+    } catch {
+        return null;
+    }
+}
+
+// Section names are case-insensitive; `[include]` and `[includeIf "..."]` read settings from other files.
+const configInclude = /^\s*\[\s*include(?:if)?\b/im;
+
+// The identity reads core.worktree and core.bare from the shared config files, so their contents
+// fingerprint it. An included file can change while they stay the same, so a config with an include is never cached.
+// Global and system config are not fingerprinted: core.worktree or core.bare there would apply to every repository.
+async function localFingerprint(checkout: string, commonDir: string): Promise<string | null> {
+    const parts: (string | null)[] = [checkout];
+    for (const name of ["config", "config.worktree"]) {
+        try {
+            const text = await readFile(path.join(commonDir, name), "utf8");
+            if (configInclude.test(text)) return null;
+            parts.push(text);
+        } catch (error) {
+            if (!missingPath(error)) return null;
+            parts.push(null);
+        }
+    }
+    return JSON.stringify(parts);
+}
+
 // The origin remote identifies a repository so a setting follows it across branches and worktrees;
 // without a remote the shared git directory stands in.
+// The remote is read every time. A remote-less identity costs three more Git processes, so
+// `localIdentities` keeps it while the .git entry and the shared config it came from are unchanged
+// and that config includes no other file.
 /** @param {string} repoRoot @param {import("../../types/contracts.js").GitRunner} [git] */
-async function resolveRepoIdentity(repoRoot: string, git: GitRunner): Promise<{ key: string; name: string; localPath?: string }> {
+async function resolveRepoIdentity(repoRoot: string, git: GitRunner, localIdentities?: LocalIdentities): Promise<RepoIdentity> {
     const remote = await git.runGit(repoRoot, ["config", "--get", "remote.origin.url"], { allowFail: true });
     const url = remote.ok ? remote.stdout.trim() : "";
     if (url) {
@@ -134,22 +173,34 @@ async function resolveRepoIdentity(repoRoot: string, git: GitRunner): Promise<{ 
         if (local) return { key: `remote:file:${pathKey(local)}`, name: remoteName(url) };
         return { key: `remote:${normalizeRemoteUrl(url)}`, name: remoteName(url) };
     }
+    // Fingerprints are taken before the Git reads they guard, so a change during a read is seen next time.
+    const checkout = localIdentities ? await checkoutFingerprint(repoRoot) : null;
+    const cached = checkout ? localIdentities?.get(repoRoot) : undefined;
+    if (checkout && cached?.identity.localPath && cached.fingerprint === await localFingerprint(checkout, cached.identity.localPath)) {
+        return cached.identity;
+    }
     const common = await git.runGit(repoRoot, ["rev-parse", "--git-common-dir"], { allowFail: true });
     const dir = common.ok ? common.stdout.trim() : "";
     const root = dir ? path.resolve(repoRoot, dir) : path.resolve(repoRoot);
+    let fingerprint = checkout && dir ? await localFingerprint(checkout, root) : null;
     let nameRoot = repoRoot;
     if (dir) {
         const worktree = await git.runGit(repoRoot, ["--git-dir", root, "config", "--path", "--default", "", "--get", "core.worktree"], { allowFail: true });
+        if (!worktree.ok) fingerprint = null;
         const configured = worktree.ok ? worktree.stdout.trim() : "";
         if (configured) nameRoot = path.resolve(root, configured);
         else {
             const bare = await git.runGit(repoRoot, ["--git-dir", root, "rev-parse", "--is-bare-repository"], { allowFail: true });
+            if (!bare.ok) fingerprint = null;
             if (bare.ok && bare.stdout.trim() === "true") nameRoot = root;
             else if (path.basename(root) === ".git" && root === path.resolve(repoRoot, ".git")) nameRoot = path.dirname(root);
         }
     }
     const name = path.basename(nameRoot);
-    return { key: `local:${pathKey(root)}`, name, localPath: root };
+    const identity = { key: `local:${pathKey(root)}`, name, localPath: root };
+    if (fingerprint) localIdentities?.set(repoRoot, { fingerprint, identity });
+    else localIdentities?.delete(repoRoot);
+    return identity;
 }
 
 export async function repoIdentity(repoRoot: string, git: GitRunner = gitDefault): Promise<{ key: string; name: string }> {
@@ -232,6 +283,7 @@ export class SettingsService {
     private readonly store: SettingsStore;
     private readonly git: GitRunner;
     private readonly log: Log;
+    private readonly localIdentities: LocalIdentities = new Map();
 
     constructor({ store, git = gitDefault, log = () => {} }: { store: SettingsStore; git?: GitRunner; log?: Log }) {
         this.store = store;
@@ -264,7 +316,14 @@ export class SettingsService {
     // An unreadable settings file never enables automatic writes.
     /** @param {string} repoRoot @returns {Promise<import("../../types/contracts.js").RepoSettings>} */
     async get(repoRoot: string): Promise<RepoSettings> {
-        const identity = await resolveRepoIdentity(repoRoot, this.git);
+        return this.read(await this.identity(repoRoot));
+    }
+
+    private identity(repoRoot: string): Promise<RepoIdentity> {
+        return resolveRepoIdentity(repoRoot, this.git, this.localIdentities);
+    }
+
+    private async read(identity: RepoIdentity): Promise<RepoSettings> {
         let entry: StoredRepoSettings | null = null;
         let settings: SettingsDocument | null = null;
         try {
@@ -290,7 +349,7 @@ export class SettingsService {
     /** @param {string} repoRoot @param {unknown} [input] */
     async update(repoRoot: string, input: unknown = {}): Promise<RepoSettings> {
         const patch = settingsPatch(input);
-        const identity = await resolveRepoIdentity(repoRoot, this.git);
+        const identity = await this.identity(repoRoot);
         await this.store.updateSettings(async (settings) => {
             const { key, existingKey } = await settingsKey(settings, identity, this.log);
             const entry = { ...settings.repos[existingKey] };
@@ -314,14 +373,14 @@ export class SettingsService {
             settings.repos[key] = { ...entry, name: identity.name, updatedAt: new Date().toISOString() };
             if (existingKey !== key) delete settings.repos[existingKey];
         });
-        return this.get(repoRoot);
+        return this.read(identity);
     }
 
     async updateInstructionMappings(
         repoRoot: string,
         update: (mappings: InstructionMapping[]) => InstructionMapping[] | Promise<InstructionMapping[]>,
     ): Promise<void> {
-        const identity = await resolveRepoIdentity(repoRoot, this.git);
+        const identity = await this.identity(repoRoot);
         await this.store.updateSettings(async (settings) => {
             const { key, existingKey } = await settingsKey(settings, identity, this.log);
             const entry = { ...settings.repos[existingKey] };

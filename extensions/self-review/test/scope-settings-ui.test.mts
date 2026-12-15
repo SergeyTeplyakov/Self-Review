@@ -2920,6 +2920,60 @@ test("a completed send cannot clear text or image drafts after switching reviews
     assert.equal(app.run(`JSON.stringify(getDraftImages("overview:new"))`), '["keep-image"]');
 });
 
+test("deleting a separated duplicate addition keeps only the surviving draft inline", async () => {
+    const block = (lines: string[]) => parseUnifiedDiff(
+        `diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1,${lines.length + 1} @@\n base\n${lines.map(line => `+${line}\n`).join("")}`,
+    )[0].hunks;
+    const app = await loadApp({
+        original: block(["A", "X", "M", "X", "B"]),
+        leftRemoved: block(["A", "M", "X", "B"]),
+        rightRemoved: block(["A", "X", "M", "B"]),
+        neitherIdentifiable: block(["A", "X", "B"]),
+        repeated: block(["X", "M", "X", "M", "X"]),
+        middleRemoved: block(["X", "M", "M", "X"]),
+    });
+    assert.deepEqual(app.read(`(() => {
+        const drafts = [2, 4].map(i => linePlace(original, 0, i, "base"));
+        return [leftRemoved, rightRemoved, neitherIdentifiable].map(hunks =>
+            drafts.map(draft => findLine(draft, hunks, "base")));
+    })()`), [[null, "r0:3"], ["r0:2", null], [null, null]]);
+    assert.deepEqual(app.read(`[1, 3, 5].map(i => findLine(linePlace(repeated, 0, i, "base"), middleRemoved, "base"))`),
+        ["r0:1", null, "r0:4"]);
+});
+
+test("pinned drafts keep their occurrence in mixed context and added copies across a base change", async () => {
+    const hunk = (rows: string) => parseUnifiedDiff(`diff --git a/f b/f\n--- a/f\n+++ b/f\n${rows}\n`)[0].hunks[0];
+    const unchanged = hunk("@@ -1 +1,3 @@\n X\n+X\n+Y");
+    const beforeCommit = hunk("@@ -1 +1,3 @@\n+X\n X\n+Y");
+    const afterCommit = hunk("@@ -1,2 +1,3 @@\n X\n X\n+Y");
+    const replacement = hunk("@@ -1,2 +1,3 @@\n X\n-Z\n+X\n+Y");
+    const oneMoreCopy = hunk("@@ -1 +1,4 @@\n X\n+X\n+X\n+Y");
+    const app = await loadApp({ unchanged, beforeCommit, afterCommit, replacement, oneMoreCopy });
+    assert.deepEqual(app.read(`[
+        findLine(linePlace([unchanged], 0, 1, "before"), [unchanged], "after"),
+        findLine(linePlace([beforeCommit], 0, 0, "before"), [afterCommit], "after"),
+        findLine(linePlace([replacement], 0, 2, "before"), [afterCommit], "after"),
+        findLine(linePlace([unchanged], 0, 1, "before"), [oneMoreCopy], "after")
+    ]`), ["r0:1", "r0:0", "r0:1", null]);
+});
+
+test("a partial commit can split a visible pair across a full-file gap without changing the draft's occurrence", async () => {
+    const file = (hunk: string) => parseUnifiedDiff(`diff --git a/f b/f\n--- a/f\n+++ b/f\n${hunk}\n`)[0];
+    const before = file("@@ -1,3 +1,4 @@\n A\n+X\n X\n B");
+    const after = file("@@ -3,2 +3,3 @@\n X\n B\n+Y");
+    const atStart = file("@@ -1,2 +1,3 @@\n+X\n A\n B");
+    const oneLineGap = file("@@ -2,2 +2,3 @@\n A\n B\n+Y");
+    const app = await loadApp({ before, after, atStart, oneLineGap });
+    assert.deepEqual(app.read(`(() => {
+        const a = buildFullFile(before, ["A", "X", "X", "B"]);
+        const b = buildFullFile(after, ["A", "X", "X", "B", "Y"]);
+        const c = buildFullFile(atStart, ["X", "A", "B"]);
+        const d = buildFullFile(oneLineGap, ["X", "A", "B", "Y"]);
+        const map = (original, h, i, refreshed) => findLine(linePlace(original.hunks, h, i, "before"), refreshed.hunks, "after");
+        return [map(a, 0, 1, b), map(b, 1, 0, a), map(c, 0, 0, d)];
+    })()`), ["r0:1", "r0:2", "r0:0"]);
+});
+
 test("pinned composer text and original revision survive reload and scope switches", async () => {
     let activeReview = reviewFixture();
     const fetch: MockFetch = async (url) => {

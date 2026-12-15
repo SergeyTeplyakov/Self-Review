@@ -2,7 +2,7 @@ import { test } from "node:test";
 import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { readdirSync, writeFileSync } from "node:fs";
+import { readdirSync, writeFileSync, type FSWatcher } from "node:fs";
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -24,7 +24,8 @@ async function until(predicate: () => boolean | Promise<boolean>): Promise<void>
     }
 }
 
-async function fixture(t: TestContext) {
+type WatchChange = (file: string | null, event?: "rename" | "change") => void;
+async function fixture(t: TestContext, captureWatchers = false) {
     const tmp = await realpath(await mkdtemp(path.join(os.tmpdir(), "sr-watch-")));
     const repo = path.join(tmp, "repo");
     const git = (...args: string[]) => runGit(repo, ["-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "core.autocrlf=false", ...args]);
@@ -37,13 +38,18 @@ async function fixture(t: TestContext) {
     const service = new ReviewService({ store });
     const id = await service.ensureReview({ repoPath: repo, scope: "pending", exclude: ["excluded.ts"] });
     let refreshes = 0;
+    const watchers = new Map<string, WatchChange>();
     const logs: string[] = [];
+    const watchDirectory = (root: string, changed: WatchChange, _failed: (error: Error) => void): Pick<FSWatcher, "close"> => {
+        watchers.set(root, changed);
+        return { close() {} };
+    };
     const watcher = new ReviewWatcher({
         getReview: (id) => service.getReview(id),
         refresh: async (id, current) => { refreshes++; return service.refresh(id, current); },
-    }, (text) => logs.push(text), 100);
+    }, (text) => logs.push(text), 100, captureWatchers ? watchDirectory : undefined);
     t.after(async () => { await watcher.close(); await rm(tmp, { recursive: true, force: true }); });
-    return { tmp, repo, git, store, service, id, watcher, logs, count: () => refreshes };
+    return { tmp, repo, git, store, service, id, watcher, logs, watchers, count: () => refreshes };
 }
 
 test("pending and all match Git's inventory and patch without counting CRLF index stat mismatches", async (t) => {
@@ -104,6 +110,89 @@ test("pending and all match Git's inventory and patch without counting CRLF inde
     assert.deepEqual(changed.uncommittedFiles.sort(), [testFile, "file.ts", "generated.txt", "new.ts", "staged.ts"]);
 });
 
+test("capture reads status after the tracked diff", async (t) => {
+    const f = await fixture(t);
+    await writeFile(path.join(f.repo, "file.ts"), "edited\n");
+    let diffFinished = false;
+    const snapshot = await captureSnapshot({ repoRoot: f.repo, base: null, scope: "pending" }, async (root, args, options) => {
+        if (args[0] === "status") assert.equal(diffFinished, true, "status must follow the tracked diff");
+        const result = await runGit(root, args, options);
+        if (args[0] === "diff" && !args.includes("--name-only")) diffFinished = true;
+        return result;
+    });
+    assert.deepEqual(snapshot.uncommittedFiles, ["file.ts"]);
+    assert.ok(snapshot.files.some((file) => file.path === "file.ts"));
+});
+
+test("a failed file-list read does not block the concurrent diff", async (t) => {
+    const f = await fixture(t);
+    let releaseDiff = () => {};
+    const staged = new Promise<void>((resolve) => { releaseDiff = resolve; });
+    const failure = new Error("file-list read failed");
+    const snapshot = captureSnapshot({ repoRoot: f.repo, base: null, scope: "pending" }, async (root, args, options) => {
+        if (args[0] === "diff") await staged;
+        if (args[0] === "ls-files") {
+            try {
+                throw failure;
+            } finally {
+                releaseDiff();
+            }
+        }
+        return runGit(root, args, options);
+    });
+    const snapshotOutcome: Promise<"resolved" | "rejected"> = snapshot.then(
+        (): "resolved" => "resolved",
+        (error: unknown): "rejected" => {
+            assert.equal(error, failure);
+            return "rejected";
+        },
+    );
+    let cancelTimeout = () => {};
+    const outcomePromise = new Promise<"pending">((resolve) => {
+        const timeout = setTimeout(() => resolve("pending"), 5_000);
+        cancelTimeout = () => clearTimeout(timeout);
+    });
+    let outcome: "resolved" | "rejected" | "pending";
+    try {
+        outcome = await Promise.race([snapshotOutcome, outcomePromise]);
+    } finally {
+        cancelTimeout();
+    }
+    assert.equal(outcome, "rejected", "capture should reject instead of waiting forever for the diff");
+});
+
+test("a file staged during capture appears only once", async (t) => {
+    const f = await fixture(t);
+    await writeFile(path.join(f.repo, "new.ts"), "new content\n");
+    let releaseDiff = () => {};
+    const staged = new Promise<void>((resolve) => { releaseDiff = resolve; });
+    const snapshot = await captureSnapshot({ repoRoot: f.repo, base: null, scope: "pending" }, async (root, args, options) => {
+        if (args[0] === "diff") await staged;
+        if (args[0] === "ls-files") {
+            try {
+                const result = await runGit(root, args, options);
+                await f.git("add", "new.ts");
+                return result;
+            } finally {
+                releaseDiff();
+            }
+        }
+        const result = await runGit(root, args, options);
+        return result;
+    });
+    assert.deepEqual(snapshot.files.filter((file) => file.path === "new.ts").map((file) => [file.status, file.untracked]),
+        [["added", false]]);
+});
+
+test("a recreated untracked file is retained alongside its staged deletion", async (t) => {
+    const f = await fixture(t);
+    await f.git("rm", "file.ts");
+    await writeFile(path.join(f.repo, "file.ts"), "replacement\n");
+    const snapshot = await captureSnapshot({ repoRoot: f.repo, base: null, scope: "pending" });
+    assert.deepEqual(snapshot.files.filter((file) => file.path === "file.ts").map((file) => [file.status, file.untracked]),
+        [["deleted", false], ["added", true]]);
+});
+
 test("debounce waits for the last event and releases every watcher and pending timer on close", async (t) => {
     const f = await fixture(t);
     const sources = new Map<string, { change: (file: string | null) => void; fail: (error: Error) => void; closed: boolean }>();
@@ -152,6 +241,86 @@ test("debounce waits for the last event and releases every watcher and pending t
     assert.ok([...sources.values()].every((entry) => entry.closed));
 });
 
+test("a failed startup read waits for the other Git reads so none outlives the watcher", async (t) => {
+    const f = await fixture(t);
+    let releaseInventory = () => {};
+    const inventoryGate = new Promise<void>((resolve) => { releaseInventory = resolve; });
+    let revParseFailed = () => {};
+    const failed = new Promise<void>((resolve) => { revParseFailed = resolve; });
+    let inventoryDone = false;
+    const watcher = new ReviewWatcher({
+        getReview: (id) => f.service.getReview(id),
+        refresh: async () => assert.fail("a watcher that failed to start must not refresh"),
+    }, (text) => f.logs.push(text), 100, () => ({ close() {} }), async (root, args, options) => {
+        if (args[0] === "rev-parse") {
+            revParseFailed();
+            throw new Error("fatal: not a git repository");
+        }
+        if (args[0] === "ls-files") {
+            await inventoryGate;
+            inventoryDone = true;
+        }
+        return runGit(root, args, options);
+    });
+    t.after(() => watcher.close());
+    let settled = false;
+    const started = watcher.setReview(f.id).then(() => { settled = true; });
+    await failed;
+    await realDelay(50);
+    assert.equal(settled, false, "setReview must not return while the inventory read is still running");
+    releaseInventory();
+    await started;
+    assert.equal(inventoryDone, true);
+    assert.match(f.logs.join("\n"), /not a git repository.*Manual Refresh remains available/);
+});
+
+test("close waits for startup reads and ignore checks so no Git process outlives the watcher", async (t) => {
+    const f = await fixture(t);
+    await mkdir(path.join(f.repo, "build"));
+    for (const held of ["ls-files", "check-ignore"]) {
+        let change: (file: string) => void = () => assert.fail("checkout watcher not registered");
+        let release = () => {};
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        let entered = () => {};
+        const running = new Promise<void>((resolve) => { entered = resolve; });
+        let finished = false;
+        const watcher = new ReviewWatcher({
+            getReview: (id) => f.service.getReview(id),
+            refresh: (id, current) => f.service.refresh(id, current),
+        }, (text) => f.logs.push(text), 100, (root, callback) => {
+            if (root === f.repo) change = callback;
+            return { close() {} };
+        }, async (root, args, options) => {
+            if (args[0] !== held) return runGit(root, args, options);
+            entered();
+            await gate;
+            const result = await runGit(root, args, options);
+            finished = true;
+            return result;
+        });
+        try {
+            const opened = watcher.setReview(f.id);
+            if (held === "check-ignore") {
+                await opened;
+                change("build/noise.log");
+            }
+            await running;
+            let closed = false;
+            const closing = watcher.close().then(() => { closed = true; });
+            await realDelay(50);
+            assert.equal(closed, false, `close must not return while ${held} is running`);
+            release();
+            await closing;
+            assert.equal(finished, true);
+            await opened;
+        } finally {
+            release();
+            await watcher.close();
+        }
+    }
+    assert.deepEqual(f.logs, []);
+});
+
 test("ignored writes do not delay publication of a settled tracked edit", async (t) => {
     const f = await fixture(t);
     await mkdir(path.join(f.repo, "build"));
@@ -170,7 +339,7 @@ test("ignored writes do not delay publication of a settled tracked edit", async 
         if (root === f.repo) change = callback;
         return { close() {} };
     }, (root, args, options) => {
-        checks.push(options?.input ?? "");
+        if (args[0] === "check-ignore") checks.push(options?.input ?? "");
         return runGit(root, args, options);
     });
     t.after(() => watcher.close());
@@ -679,17 +848,21 @@ test("HEAD/index changes in linked worktrees and shared base refs refresh; close
 });
 
 test("switching reviews releases the former checkout and failed setup leaves manual refresh usable", async (t) => {
-    const f = await fixture(t);
+    const f = await fixture(t, true);
     await f.watcher.setReview(f.id);
+    const formerCheckoutChanged = f.watchers.get(f.repo);
+    assert.ok(formerCheckoutChanged);
     const other = path.join(f.tmp, "other");
     await f.git("worktree", "add", "-qb", "other", other);
     const otherId = await f.service.ensureReview({ repoPath: other, scope: "pending" });
     await f.watcher.setReview(otherId);
     const count = f.count();
-    await writeFile(path.join(f.repo, "file.ts"), "no longer watched\n");
-    await delay(400);
-    assert.equal(f.count(), count);
-    await writeFile(path.join(other, "file.ts"), "watched\n");
+    formerCheckoutChanged("file.ts", "change");
+    await delay(150);
+    assert.equal(f.count(), count, "a queued event from the former checkout is ignored after switching reviews");
+    const currentCheckoutChanged = f.watchers.get(other);
+    assert.ok(currentCheckoutChanged);
+    currentCheckoutChanged("file.ts", "change");
     await until(() => f.count() > count);
     await f.watcher.setReview("missing-review");
     assert.match(f.logs[0] ?? "", /automatic refresh unavailable.*Manual Refresh remains available/);
