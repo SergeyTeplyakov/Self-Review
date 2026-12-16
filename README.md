@@ -65,7 +65,7 @@ Use **Filter** beside **All changes** to find files by name, path, discussion, c
   <img alt="Filter files by a path pattern, discussion status, change type or folder in the sidebar." src="docs/images/file-filter-light.png">
 </picture>
 
-The dropdown also lets you narrow the tree to files touched by a **branch commit** or changed **Since last review**. Commit filters follow Git-detected renames and show the current file name. A review revision can include uncommitted work: if an agent reviewed `retry.ts` at `r2` and you then edited `config.ts`, **Since last review** at `r3` shows just `config.ts`, even if neither file is committed. **Clear filters** keeps your history selection. Choose the current scope again to reset it. These filters leave the current diff, discussions and agent input alone.
+The dropdown also lets you narrow the tree to files touched by a **branch commit** or changed **Since last review**. Commit filters follow Git-detected renames and show the current file name, or the name in the comparison base if the file was deleted. A review revision can include uncommitted work: if an agent reviewed `retry.ts` at `r2` and you then edited `config.ts`, **Since last review** at `r3` shows just `config.ts`, even if neither file is committed. **Clear filters** keeps your history selection. Choose the current scope again to reset it. These filters leave the current diff, discussions and agent input alone.
 
 Switching from **All changes** to **Uncommitted changes** is different: each scope is its own review with its own threads.
 

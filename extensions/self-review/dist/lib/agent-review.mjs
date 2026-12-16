@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("8ee057ef3af99f45a4435a1c6268141d6c9a03edc097128731ab1199ff422252");
+__selfReviewAssertBuild("9361a7426e545b625f7d27c8f9c1c38ab35d29bef5a76117ee230d41f158467f");
 // Coordinates opt-in reviews: by default through review sub-sessions (a root that runs one reviewer per
 // model and a consensus session), or through the owning conversation's background agents.
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";

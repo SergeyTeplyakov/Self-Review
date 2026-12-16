@@ -324,9 +324,8 @@ const FULL_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 type FileDestinations = Map<string, ReadonlySet<string>>;
 
-// Translate one --name-status -z diff backwards. Read every destination before
-// moving any names: two renames in the same commit can swap paths.
-function traceFileChanges(fields: string[], start: number, current: FileDestinations) {
+// Read every name before moving any: two renames in the same commit can swap paths.
+function traceFileChanges(fields: string[], start: number, current: FileDestinations, direction: "forward" | "backward") {
     const paths = new Set<string>();
     const removed: string[] = [];
     const moved: FileDestinations = new Map();
@@ -335,20 +334,21 @@ function traceFileChanges(fields: string[], start: number, current: FileDestinat
         const status = fields[next++].trim();
         const source = fields[next++];
         const renamed = status.startsWith("R");
-        const name = renamed ? fields[next++] : source;
-        if (!source || !name) throw new Error("Missing path in Git file history.");
+        const target = renamed ? fields[next++] : source;
+        if (!source || !target) throw new Error("Missing path in Git file history.");
+        const name = direction === "forward" ? source : target;
         const destinations = current.get(name);
         if (!destinations) continue;
         for (const path of destinations) paths.add(path);
-        if (status === "A" || renamed) removed.push(name);
-        if (renamed) moved.set(source, destinations);
+        if (renamed || status === (direction === "forward" ? "D" : "A")) removed.push(name);
+        if (renamed) moved.set(direction === "forward" ? target : source, destinations);
     }
     for (const name of removed) current.delete(name);
     for (const [source, destinations] of moved) current.set(source, destinations);
-    return { next, paths: [...paths] };
+    return { next, paths };
 }
 
-// Walk children before parents so each rename translates earlier touches to the current path.
+// Surviving files have a working-tree name. Deletions only have a base name, so follow them in the other direction.
 export async function branchFileHistory(repoRoot: string, base: string, head: string, files: DiffFile[]) {
     if (base === head || !files.length) return [];
     if (!FULL_OID.test(base) || !FULL_OID.test(head)) throw new Error("Expected full Git object IDs for file history.");
@@ -362,19 +362,33 @@ export async function branchFileHistory(repoRoot: string, base: string, head: st
         ], { env: OBJECT_ONLY }),
     ]);
     const tracked: FileDestinations = new Map();
-    for (const file of files) if (!file.untracked) tracked.set(file.path, new Set([file.path]));
-    traceFileChanges(local, 0, tracked);
+    const deleted: FileDestinations = new Map();
+    for (const file of files) {
+        if (file.untracked) continue;
+        const names = file.status === "deleted" ? deleted : tracked;
+        names.set(file.path, new Set([file.path]));
+    }
+    traceFileChanges(local, 0, tracked, "backward");
     const pending = new Map([[head, tracked]]);
-    const remember = (parent: string, paths: FileDestinations) => {
-        const existing = pending.get(parent);
+    const remember = (oid: string, paths: FileDestinations) => {
+        const existing = pending.get(oid);
         if (!existing) {
-            pending.set(parent, paths);
+            pending.set(oid, paths);
             return;
         }
         for (const [name, destinations] of paths) {
             const previous = existing.get(name);
             if (previous !== destinations) existing.set(name, previous ? new Set([...previous, ...destinations]) : destinations);
         }
+    };
+    // Reuse the same diffs for the forward walk. Only the first-parent diff describes the merge's own changes.
+    type Child = { oid: string; fields: string[]; start: number; paths?: Set<string> };
+    const children = new Map<string, Child[]>();
+    const link = (parent: string, child: Child) => {
+        if (!deleted.size) return;
+        const edges = children.get(parent) ?? [];
+        edges.push(child);
+        children.set(parent, edges);
     };
     const commits = [];
     // An extra NUL starts a commit. Git prefixes the first status, not the path, with a newline.
@@ -392,15 +406,36 @@ export async function branchFileHistory(repoRoot: string, base: string, head: st
         // the other. Keep ancestry separate until the two walks meet again.
         for (const parent of parents.slice(1)) {
             const other = new Map(current);
-            traceFileChanges(await diff(parent, oid), 0, other);
+            const delta = await diff(parent, oid);
+            traceFileChanges(delta, 0, other, "backward");
+            link(parent, { oid, fields: delta, start: 0 });
             remember(parent, other);
         }
-        const { next, paths } = traceFileChanges(fields, i, current);
+        const { next, paths } = traceFileChanges(fields, i, current, "backward");
+        if (parents.length) {
+            link(parents[0], { oid, fields, start: i, paths });
+            remember(parents[0], current);
+        }
         i = next;
-        if (paths.length) commits.push({ oid, subject, paths });
-        if (parents.length) remember(parents[0], current);
+        commits.push({ oid, subject, paths });
     }
-    return commits;
+    if (deleted.size) {
+        pending.clear();
+        pending.set(base, deleted);
+        for (const oid of [base, ...commits.map(commit => commit.oid).reverse()]) {
+            const current = pending.get(oid);
+            if (!current) continue;
+            pending.delete(oid);
+            const edges = children.get(oid) ?? [];
+            for (const [index, child] of edges.entries()) {
+                const names = index === edges.length - 1 ? current : new Map(current);
+                const { paths } = traceFileChanges(child.fields, child.start, names, "forward");
+                for (const path of paths) child.paths?.add(path);
+                if (names.size) remember(child.oid, names);
+            }
+        }
+    }
+    return commits.filter(commit => commit.paths.size).map(commit => ({ ...commit, paths: [...commit.paths] }));
 }
 
 async function readUpstream(repoRoot: string): Promise<Snapshot["upstream"]> {

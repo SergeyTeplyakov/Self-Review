@@ -97,6 +97,32 @@ test("commit filters stop at additions and do not follow a reused source or dest
     assert.deepEqual(await history(), [["move replacement", ["b.txt"]], ["replacement", ["b.txt"]]]);
 });
 
+test("a deleted file keeps its base name across renames and stops at deletion even when the name is reused", async t => {
+    const { run, put, commit, history } = await branch(t);
+    await run("checkout", "-q", "main");
+    await put("base.txt", "original\n");
+    await commit("base file");
+    await run("checkout", "-qb", "rename-and-delete");
+    await run("mv", "base.txt", "middle.txt");
+    await commit("rename");
+    await put("middle.txt", "edited\n");
+    await commit("edit");
+    await run("mv", "middle.txt", "last.txt");
+    await commit("rename again");
+    await run("rm", "last.txt");
+    const expected = [["rename again", ["base.txt"]], ["edit", ["base.txt"]], ["rename", ["base.txt"]]];
+    assert.deepEqual(await history(), expected);
+    await commit("delete");
+    await put("last.txt", "replacement\n");
+    await commit("reuse");
+    assert.deepEqual(await history(), [["reuse", ["last.txt"]], ["delete", ["base.txt"]], ...expected]);
+    await run("checkout", "-qb", "integration", "main");
+    await run("merge", "--no-ff", "-qm", "merge", "rename-and-delete");
+    assert.deepEqual(await history(), [
+        ["merge", ["base.txt", "last.txt"]], ["reuse", ["last.txt"]], ["delete", ["base.txt"]], ...expected,
+    ]);
+});
+
 test("simultaneous renames preserve both paths and earlier file identities", async t => {
     const { run, put, commit, history } = await branch(t);
     await put("left.ts", "left file\n".repeat(120));
