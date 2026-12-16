@@ -1,4 +1,4 @@
-import { test, after } from "node:test";
+import { test, after, mock } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -14,7 +14,10 @@ process.env.USERPROFILE = tmp;
 
 registerTestHost();
 
-const { runGit, Store, defaultDataRoot, ReviewService, computeReviewId, loadExtension } = await import("./modules.mjs");
+const { runGit, Store, defaultDataRoot, ReviewService, AgentReview, computeReviewId, loadExtension } = await import("./modules.mjs");
+// Panel close stops the server, but both background recoveries can still create store locks.
+const comments = mock.method(ReviewService.prototype, "recoverAbandonedClaims");
+const reviews = mock.method(AgentReview.prototype, "recover");
 const git = (cwd: string, ...args: string[]) => runGit(cwd, ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false", ...args]);
 
 function required<T>(value: T | null | undefined): T {
@@ -23,7 +26,11 @@ function required<T>(value: T | null | undefined): T {
 }
 
 after(async () => {
+    const results = await Promise.allSettled([...comments.mock.calls, ...reviews.mock.calls].map(call => call.result));
+    comments.mock.restore();
+    reviews.mock.restore();
     await rm(tmp, { recursive: true, force: true });
+    for (const result of results) if (result.status === "rejected") throw result.reason;
 });
 
 test("reply action schema accepts a suggested general instruction destination", async () => {
