@@ -5,7 +5,8 @@ export function lineDraftRows(path, selectedKey, contexts, hasDraft) {
     for (const [key, context] of contexts) {
         if (key === selectedKey || context.kind !== "line" || context.path !== path || !context.side || !context.endLine || !hasDraft(key))
             continue;
-        const row = `${context.side}:${context.endLine}`;
+        // A mixed selection can end on a deletion beyond its submitted new-side range.
+        const row = context.line?.line.startsWith("del ") ? `old:${context.line.o}` : `${context.side}:${context.endLine}`;
         rows.set(row, [...rows.get(row) ?? [], key]);
     }
     return rows;

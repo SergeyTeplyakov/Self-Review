@@ -1108,12 +1108,17 @@ function connect() {
     es.addEventListener("refresh", (event) => onRefreshProgress(event));
     es.addEventListener("hello", (event) => {
         // A reconnect can restore access to the same revision without a snapshot change.
+        const retry = new Set();
         for (const [key, entry] of state.images) {
             if ((entry.status === "failed" && entry.interrupted) || (entry.status === "loading" && state.connection === "lost")) {
                 state.images.delete(key);
+                retry.add(key);
             }
         }
         state.connection = "open";
+        // The observer already released these blocks, and unchanged markup can skip rendering.
+        if (retry.size)
+            repaintImageDiffs(file => IMAGE_SIDES.some(side => retry.has(imageKey(file.path, side, file.imageSides?.[side] ?? ""))));
         const payload = JSON.parse(event.data);
         state.busy = isRecord(payload) && typeof payload.busy === "boolean" ? payload.busy : null;
         scheduleReload();
@@ -3755,6 +3760,7 @@ function composerHtml(key, { label, placeholder, kind, path, side, startLine, en
     const draft = composerView?.draft ?? getDraft(key);
     const images = composerView?.imageIds ?? getDraftImages(key);
     const uploading = composerView?.uploading ?? imageUploads.has(key);
+    const showDraft = resumed || (kind === "line" && pinnedComposers.has(key) && (draft || images.length || uploading));
     // The HTML parser strips the first newline immediately after a textarea's opening tag.
     const draftHtml = (draft.startsWith("\n") ? "\n" : "") + esc(draft);
     const p = composerView
@@ -3782,14 +3788,14 @@ function composerHtml(key, { label, placeholder, kind, path, side, startLine, en
             + `<button class="primary" data-action="submit" data-key="${k}" data-draft="1" title="Hold this comment as a draft until you submit the review"${disabled ? " disabled" : ""}>${p?.sending ? "Saving…" : "Add to review"}</button>`
         : `<button class="primary" data-action="submit" data-key="${k}"${disabled ? " disabled" : ""}>${p?.sending ? "Sending…" : "Comment"}</button>`;
     return `<div class="composer${open ? " open" : ""}" ${data}>`
-        + (label ? `<div class="label">${resumed ? `<span class="delivery draft">Draft</span> ` : ""}${esc(label)}</div>` : "")
+        + (label ? `<div class="label">${showDraft ? `<span class="delivery draft">Draft</span> ` : ""}${esc(label)}</div>` : "")
         + `<textarea data-composer="${k}" rows="1" placeholder="${esc(placeholder ?? "Write a comment…")}" ${p?.sending ? "disabled" : ""}>${draftHtml}</textarea>`
         + `<div class="review-commands" role="group" aria-label="Review commands" hidden></div>`
         + imagesHtml(images, key, Boolean(p?.sending))
         + (uploading ? `<div class="muted" role="status">Attaching image…</div>` : "")
         + (p?.error ? `<div class="err">${esc(p.error)}</div>` : "")
         + `<div class="bar"><span class="hint">/ for commands · Ctrl+Enter to ${batching ? "add to review" : "send"} · Esc to cancel${/^win/i.test(globalThis.navigator?.platform ?? "") ? " · Win+H for dictation" : ""}</span>`
-        + `<button data-action="cancel" data-key="${k}">${resumed ? "Discard" : "Cancel"}</button>`
+        + `<button data-action="cancel" data-key="${k}">${showDraft ? "Discard" : "Cancel"}</button>`
         + `${buttons}</div>`
         + `</div>`;
 }
@@ -4647,7 +4653,7 @@ function fileView(file, { stacked = false, folded = false, counts } = {}, contex
             if (rowThreads.length || rowPinned || rowDrafts || (composerHere && selRange)) {
                 html.push(`<tr class="inline"><td colspan="4">${rowThreads.map((t) => threadHtml(t, context)).join("")}${rowPinned}`
                     + (rowDrafts ?? []).map(key => `<div class="thread">${composerHtml(key, { ...composerContexts.get(key), resumed: true })}</div>`).join("")
-                    + (composerHere && selRange ? `<div class="thread">${composerHtml(lineKey, { kind: "line", path: file.path, ...selRange, line: composerContexts.get(lineKey)?.line ?? linePlace(file.hunks, h, i, diffBase()), label: `Comment on ${selRange.side === "old" ? "old " : ""}${lineLabel(selRange)}`, alwaysOpen: true })}</div>` : "")
+                    + (composerHere && selRange ? `<div class="thread">${composerHtml(lineKey, { kind: "line", path: file.path, ...selRange, line: linePlace(file.hunks, h, i, diffBase()), label: `Comment on ${selRange.side === "old" ? "old " : ""}${lineLabel(selRange)}`, alwaysOpen: true })}</div>` : "")
                     + `</td></tr>`);
             }
         });
@@ -5799,9 +5805,14 @@ function onMouseUp() {
     const file = displayFile(selection.path);
     if (!file)
         return;
-    const r = selectionRange(file, selection);
+    const key = lineComposerKey(file.path, selectionRange(file, selection));
+    // Gutter mousedown kept the previous editor focused. This render transfers focus.
+    const active = document.activeElement;
+    if (active instanceof HTMLTextAreaElement && active.dataset.composer?.startsWith("line:") && active.dataset.composer !== key) {
+        active.blur();
+    }
     render();
-    focusComposer(lineComposerKey(file.path, r));
+    focusComposer(key);
 }
 // ---------- Boot ----------
 document.addEventListener("click", onClick);

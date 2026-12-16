@@ -39,7 +39,7 @@
     "agent-reviews-view.mjs": "102661e24d7e533458ed79ce5eb783d21600331f064def96bbcf629a16984026",
     "agent-run-models.mjs": "89e26c25769dcda6126d1dbfee7852a4fc82a98b7280fcf4e5d2b2e7f84f385b",
     "agent-run-view.mjs": "5a7649b0898a3f59889e3fcee90378aec245fb03f3aa5d7bc4390fb66236ff0d",
-    "app.js": "d986503d1427e19b795469a6faaa5fdd99214ade53c6bdf451ba083f6b980647",
+    "app.js": "089c3ed435df74298fedc1f8311ca54887e54e51e54300d2770422009276e6a5",
     "contracts.mjs": "33256f73729f0473c281ccf7e3ef8438ded47fdb075b6b1bab77f23fd6f97460",
     "file-stats-view.mjs": "8674df16185f1ddb0ff15a3bbefb251df75b4737fcf683c999462ca2af9c92ab",
     "file-tree-view.mjs": "ee981e816cd18222f272adce0a0a2be9269bb9d32ae360160583bc623322a2ce",
@@ -50,6 +50,6 @@
     "review-commands.mjs": "f20d219c72b7cea48da3abe0ea11097e803c19df9033d84dd29c391588565df5",
     "settings-api.mjs": "584dd02cee01494ec2a5aa70acb236a1c666622027c8344799c33291c2bf2ac8",
     "styles.css": "5a0a6444f39959a0586ea48c9d2bdc1329b9ad36ecb94335d8c96ef2452f975d",
-    "thread-view.mjs": "4dce9555d2a309bacf7f71db15680276d99f6aa92c3c001d58e083378a730790"
+    "thread-view.mjs": "99a05d654280f3e2cd570ad73596e3d5b0d35923310d0f1141f1f8e1db792450"
   }
 }

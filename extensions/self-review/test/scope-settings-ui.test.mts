@@ -4648,25 +4648,61 @@ const imageEntry = (app: LoadedApp, path: string, side: "old" | "new", oid: stri
 const imageHtml = (app: LoadedApp, file: ImageFile) => app.run(`imageDiffHtml(${JSON.stringify(file)})`);
 const readyImage = (width: number, height: number, size: number, url = "blob:image") => ({ status: "ready", url, width, height, size });
 
-test("reconnecting retries interrupted previews in the same revision but not permanent failures", async () => {
+async function reconnectingImageApp(globals: Record<string, unknown>) {
     let hello!: (event: { data: string }) => void;
     class Events {
         addEventListener(name: string, listener: typeof hello) {
             if (name === "hello") hello = listener;
         }
     }
-    const { app, file } = await imageReviewApp({ EventSource: Events, fetch: async (url: string) => {
+    const { app, file } = await imageReviewApp({ EventSource: Events, ...globals });
+    app.run('scheduleReload = () => {}; connect(); state.connection = "lost"');
+    return { app, file, reconnect: () => hello({ data: "{}" }) };
+}
+
+test("reconnecting replaces an outstanding single-sided preview before the first request settles", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let requests = 0;
+    const { app, file, reconnect } = await reconnectingImageApp({
+        fetch: async () => {
+            if (++requests === 1) {
+                await gate;
+                throw new Error("old connection");
+            }
+            return { ok: true, blob: async () => new Blob(["png"], { type: "image/png" }) };
+        },
+        Image: class { naturalWidth = 24; naturalHeight = 12; async decode() {} },
+    });
+    file.imageSides = { new: NEW_IMAGE };
+    app.state.files = [file];
+    app.run(`state.view = { type: "file", path: "${IMAGE_PATH}" }; renderRuler = () => {}; renderMain();`);
+    const block = Object.assign(new MockElement(), { dataset: { imagePath: IMAGE_PATH }, outerHTML: app.node("#main").innerHTML });
+    app.document.querySelectorAll = selector => selector === ".image-diff[data-image-path]"
+        || (selector === ".image-diff[data-image-pending]" && block.outerHTML.includes("data-image-pending")) ? [block] : [];
+    const first = app.run<LoadImage>("loadImage")(IMAGE_PATH, "new", NEW_IMAGE);
+    reconnect();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(requests, 2);
+    assert.match(block.outerHTML, /24 × 12 px/);
+    release();
+    await first;
+    assert.match(block.outerHTML, /24 × 12 px/);
+    app.run("pruneImages(null)");
+});
+
+test("reconnecting retries interrupted previews in the same revision but not permanent failures", async () => {
+    const { app, file, reconnect } = await reconnectingImageApp({ fetch: async (url: string) => {
         if (url.includes("side=old")) throw new TypeError("Failed to fetch");
         return jsonResponse({ error: { message: "The image exceeds 2 MB." } }, 404);
     } });
-    app.run('scheduleReload = () => {}; connect(); state.connection = "lost"');
     const load = app.run<LoadImage>("loadImage");
     await load(IMAGE_PATH, "old", OLD_IMAGE);
     await load(IMAGE_PATH, "new", NEW_IMAGE);
     const html = imageHtml(app, file);
     assert.match(html, /Before: .*provider/);
     assert.match(html, /After: .*exceeds 2 MB/);
-    hello({ data: "{}" });
+    reconnect();
     assert.match(imageHtml(app, file), /data-image-pending/);
     assert.match(imageHtml(app, file), /exceeds 2 MB/);
     assert.doesNotMatch(imageHtml(app, file), /Before: .*provider/);
