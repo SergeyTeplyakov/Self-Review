@@ -1,5 +1,6 @@
 // Read-only Git process boundary shared by repository capture and settings identity.
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 
 const FULL_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -34,16 +35,25 @@ export async function readGitBlob(cwd: string, oid: string, maxBytes: number): P
 // however many are listed. The blobs stream through and only their prefixes are kept, so memory stays bounded by
 // prefixBytes per blob however large the blobs are. Failures leave blobs out, as if missing.
 export async function readGitBlobPrefixes(cwd: string, oids: string[], maxBytes: number, prefixBytes: number): Promise<Map<string, Buffer>> {
-    const prefixes = new Map<string, Buffer>();
+    return readBlobBatch(cwd, oids, maxBytes, prefixBytes, bytes => bytes);
+}
+
+export async function readGitBlobHashes(cwd: string, oids: string[], maxBytes: number): Promise<Map<string, string>> {
+    // Keep only one full image at a time, not the sum of all the images in the review.
+    return readBlobBatch(cwd, oids, maxBytes, maxBytes, bytes => createHash("sha256").update(bytes).digest("hex"));
+}
+
+async function readBlobBatch<T>(cwd: string, oids: string[], maxBytes: number, prefixBytes: number, project: (bytes: Buffer) => T) {
+    const results = new Map<string, T>();
     const listed = [...new Set(oids)];
     if (listed.some((oid) => !FULL_OID.test(oid))) throw new Error("Expected full Git object IDs.");
-    if (!listed.length) return prefixes;
+    if (!listed.length) return results;
     // Sizes come first so that --batch never has to stream a blob too large to use.
     const check = await runGit(cwd, ["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
         { allowFail: true, env: OBJECT_ENV, input: listed.map((oid) => `${oid}\n`).join("") });
     const wanted = check.stdout.split("\n").map((line) => line.split(" "))
         .filter(([, type, size]) => type === "blob" && Number(size) <= maxBytes).map(([oid]) => oid);
-    if (!wanted.length) return prefixes;
+    if (!wanted.length) return results;
     await new Promise<void>((resolve) => {
         const child = spawn("git", ["cat-file", "--batch"], {
             cwd, windowsHide: true, env: { ...process.env, ...OBJECT_ENV }, stdio: ["pipe", "pipe", "ignore"],
@@ -61,7 +71,7 @@ export async function readGitBlobPrefixes(cwd: string, oids: string[], maxBytes:
                     object.read += take;
                     pos += take;
                     if (object.read === object.size + 1) {
-                        if (object.blob) prefixes.set(object.oid, Buffer.concat(object.kept));
+                        if (object.blob) results.set(object.oid, project(Buffer.concat(object.kept)));
                         object = null;
                     }
                     continue;
@@ -82,7 +92,7 @@ export async function readGitBlobPrefixes(cwd: string, oids: string[], maxBytes:
         child.stdin.on("error", () => {});
         child.stdin.end(wanted.map((oid) => `${oid}\n`).join(""));
     });
-    return prefixes;
+    return results;
 }
 
 /**

@@ -1,6 +1,6 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { git, ReviewService, SettingsService, Store } from "./modules.mjs";
@@ -79,6 +79,31 @@ test("Since last review ignores staging but keeps edits and binary deletions aga
     await service.refresh(reviewId);
     const advanced = await service.fileHistory(reviewId);
     assert.deepEqual([staged.changed, advanced.changed], [["edited.txt"], ["edited.txt", "image.png", "removed.bin"]]);
+});
+
+test("Since last review batches image comparisons instead of starting Git for each staged image", async t => {
+    const { repoRoot, run, put } = await branch(t);
+    const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0]);
+    for (let i = 0; i < 24; i++) await put(`${i}.png`, Buffer.concat([png, Buffer.from([i])]));
+    const { service, reviewId } = await reviewedPending(repoRoot);
+    await put("3.png", Buffer.concat([png, Buffer.from([42])]));
+    await run("add", ".");
+    await service.refresh(reviewId);
+
+    const trace = path.join(repoRoot, ".git", "history-trace.json");
+    const previous = process.env.GIT_TRACE2_EVENT;
+    process.env.GIT_TRACE2_EVENT = trace;
+    try {
+        assert.deepEqual((await service.fileHistory(reviewId)).changed, ["3.png"]);
+        const reads = (await readFile(trace, "utf8")).trim().split("\n").filter(line => {
+            const event: { event: string; argv?: string[] } = JSON.parse(line);
+            return event.event === "start" && event.argv?.includes("cat-file");
+        }).length;
+        assert.ok(reads > 0 && reads <= 2, `expected a batch lookup, got ${reads} Git processes`);
+    } finally {
+        if (previous === undefined) delete process.env.GIT_TRACE2_EVENT;
+        else process.env.GIT_TRACE2_EVENT = previous;
+    }
 });
 
 test("a lazy history lookup follows the captured rename until the next refresh", async t => {

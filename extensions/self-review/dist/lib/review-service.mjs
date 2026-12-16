@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("186c7ab2e5bf2390eca9a4871d5c4c7500734feb527d6681c33a1daae9d0cd47");
+__selfReviewAssertBuild("a7441145b3f0220ac2f3f60045e0b7019b512c6f53f967323a0d90fba3794661");
 // Review lifecycle: snapshots/revisions, threads, messages, delivery state, lessons.
 // Pure persistence + domain logic; agent delivery and HTTP live elsewhere.
 import { EventEmitter } from "node:events";
@@ -16,7 +16,7 @@ import { parseReviewCommand } from "../web/review-commands.mjs";
 import { checkBatchImageBudget, commentImageIds } from "./comment-images.mjs";
 import { inferRuleDestination, previewRepositoryRuleDestination, saveRepositoryRule } from "./learned-rules.mjs";
 import { pathKey, selectInstructionMapping, validateMappingPrefixes } from "./settings.mjs";
-import { readGitBlob } from "./git-process.mjs";
+import { readGitBlob, readGitBlobHashes } from "./git-process.mjs";
 import { DIFF_IMAGE_TYPES, diffImageType, MAX_IMAGE_BYTES } from "./image-format.mjs";
 export { ReviewError } from "../web/contracts.mjs";
 const errorMessage = (error) => String(error && typeof error === "object" && "message" in error ? error.message ?? error : error);
@@ -63,7 +63,7 @@ function diffsByPath(files) {
     }
     return groups;
 }
-async function sameFileDiff(repoRoot, previous, file, sameBase) {
+function compareFileDiff(previous, file, sameBase) {
     if (!previous)
         return false;
     if (previous.untracked !== file.untracked && previous.status === "added" && file.status === "added") {
@@ -77,8 +77,7 @@ async function sameFileDiff(repoRoot, previous, file, sameBase) {
         const oid = tracked.imageSides?.new;
         if (!oid || !untracked.contentHash)
             return false;
-        const bytes = await readGitBlob(repoRoot, oid, MAX_IMAGE_BYTES);
-        return bytes !== null && createHash("sha256").update(bytes).digest("hex") === untracked.contentHash;
+        return { oid, hash: untracked.contentHash };
     }
     if (file.binary) {
         // The base identifies the deleted bytes only while it stays the same.
@@ -88,6 +87,24 @@ async function sameFileDiff(repoRoot, previous, file, sameBase) {
             return false;
     }
     return isDeepStrictEqual(previous, file);
+}
+async function changedPaths(repoRoot, before, current) {
+    if (before === current)
+        return [];
+    const previous = diffsByPath(before.files);
+    const sameBase = before.baseCommit === current.baseCommit;
+    const images = [];
+    const comparisons = [...diffsByPath(current.files)].map(([path, files]) => {
+        const prior = previous.get(path);
+        const checks = prior?.length === files.length
+            ? files.map((file, i) => compareFileDiff(prior[i], file, sameBase)) : [false];
+        for (const check of checks)
+            if (typeof check !== "boolean")
+                images.push(check.oid);
+        return { path, checks };
+    });
+    const hashes = await readGitBlobHashes(repoRoot, images, MAX_IMAGE_BYTES);
+    return comparisons.filter(({ checks }) => checks.some(check => typeof check === "boolean" ? !check : hashes.get(check.oid) !== check.hash)).map(({ path }) => path);
 }
 function slug(value) {
     return value.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/-+/g, "-").replace(/^[-.]+|[-.]+$/g, "");
@@ -878,23 +895,7 @@ export class ReviewService extends EventEmitter {
         const before = last && last.revisionId !== revisionId ? await this.store.readSnapshot(reviewId, last.revisionId) : current;
         if (!before)
             throw notFound(`Cannot read the last reviewed revision ${last?.revisionId}.`);
-        const changed = [];
-        if (before !== current) {
-            const previous = diffsByPath(before.files);
-            for (const [path, files] of diffsByPath(current.files)) {
-                const prior = previous.get(path);
-                if (prior?.length !== files.length) {
-                    changed.push(path);
-                    continue;
-                }
-                for (const [index, file] of files.entries()) {
-                    if (!await sameFileDiff(review.repoRoot, prior[index], file, before.baseCommit === current.baseCommit)) {
-                        changed.push(path);
-                        break;
-                    }
-                }
-            }
-        }
+        const changed = await changedPaths(review.repoRoot, before, current);
         const commits = await this.git.branchFileHistory(review.repoRoot, baseCommit, headCommit, current.files, review.git.headPaths);
         return { reviewId, revisionId, headCommit, since: last?.revisionId ?? null, changed, commits };
     }
