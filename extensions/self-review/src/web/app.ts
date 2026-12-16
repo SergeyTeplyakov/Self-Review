@@ -7,7 +7,7 @@ import { agentReviewsView, FINDING_SEVERITIES, findingApproval, isActiveAgentRun
 import { agentRunView, CRITICALITY_LABELS, FIX_POLICY_LABELS, isAgentRunFilter } from "./agent-run-view.mjs";
 import { agentRunModelsHtml, setAgentRunModel } from "./agent-run-models.mjs";
 import { fileStatView, type FileStats } from "./file-stats-view.mjs";
-import { comparisonView, emptyFilters, fileTreeView, isFileHistory, lastCompletedReview } from "./file-tree-view.mjs";
+import { comparisonView, emptyFilters, fileTreeView, isFileHistory, isHeadPaths, lastCompletedReview } from "./file-tree-view.mjs";
 import {
     categoryLabel, discussionCountView, lessonStatus, lessonStatusTitle, lineLabel, locationLabel as locLabel,
     sidebarCounts, sumDiscussionCounts, threadView,
@@ -407,7 +407,7 @@ function isAgentReviewRun(value: unknown): value is AgentReviewRun {
 }
 
 function isGitStatus(value: unknown): value is ReviewGit {
-    if (!isRecord(value) || !isOptionalString(value.headCommit) || !isOptionalString(value.baseCommit)
+    if (!isRecord(value) || !isOptionalString(value.headCommit) || !isOptionalString(value.baseCommit) || !isHeadPaths(value.headPaths)
         || !isOptionalString(value.branch) || (value.uncommittedFiles !== undefined && typeof value.uncommittedFiles !== "number")) return false;
     if (value.delivered !== undefined && value.delivered !== null && (!isRecord(value.delivered)
         || typeof value.delivered.pullRequestNumber !== "number"
@@ -3475,8 +3475,11 @@ let fileHistory: FileHistory | null = null;
 let historyRequest: string | null = null;
 let historyError = "";
 
-function historyKey(r: Review) {
-    return JSON.stringify([r.reviewId, r.currentRevisionId, r.git?.headCommit, lastCompletedReview(r)?.revisionId ?? null]);
+function historyKey(r: Review | FileHistory) {
+    // Restoring a hidden rename source can change attribution without changing the scoped diff or HEAD.
+    return JSON.stringify("currentRevisionId" in r
+        ? [r.reviewId, r.currentRevisionId, r.git?.headCommit, r.git?.headPaths, lastCompletedReview(r)?.revisionId ?? null]
+        : [r.reviewId, r.revisionId, r.headCommit, r.headPaths, r.since]);
 }
 
 async function loadFileHistory(key: string) {
@@ -3486,7 +3489,7 @@ async function loadFileHistory(key: string) {
         const data = await api("GET", "file-history");
         if (historyRequest !== key) return;
         if (!isFileHistory(data)) throw new Error("Invalid file history response.");
-        if (JSON.stringify([data.reviewId, data.revisionId, data.headCommit, data.since]) !== key) {
+        if (historyKey(data) !== key) {
             scheduleReload();
             throw new Error("Review changed. Reopen the menu to retry.");
         }

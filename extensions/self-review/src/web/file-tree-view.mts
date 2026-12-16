@@ -12,10 +12,15 @@ export interface FileFilters {
 
 export const emptyFilters: FileFilters = { query: "", discussion: "", status: "", folder: "" };
 
+export function isHeadPaths(value: unknown): value is FileHistory["headPaths"] {
+    return value === undefined || (Array.isArray(value) && value.every(pair => Array.isArray(pair)
+        && pair.length === 2 && typeof pair[0] === "string" && (pair[1] === null || typeof pair[1] === "string")));
+}
+
 export function isFileHistory(value: unknown): value is FileHistory {
     const paths = (v: unknown) => Array.isArray(v) && v.every(p => typeof p === "string");
     return isRecord(value) && typeof value.reviewId === "string" && typeof value.revisionId === "string"
-        && typeof value.headCommit === "string" && (value.since === null || typeof value.since === "string")
+        && typeof value.headCommit === "string" && isHeadPaths(value.headPaths) && (value.since === null || typeof value.since === "string")
         && paths(value.changed) && Array.isArray(value.commits) && value.commits.every(c =>
             isRecord(c) && typeof c.oid === "string" && typeof c.subject === "string" && paths(c.paths));
 }

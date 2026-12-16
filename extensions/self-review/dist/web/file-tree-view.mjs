@@ -1,9 +1,13 @@
 import { isRecord } from "./contracts.mjs";
 export const emptyFilters = { query: "", discussion: "", status: "", folder: "" };
+export function isHeadPaths(value) {
+    return value === undefined || (Array.isArray(value) && value.every(pair => Array.isArray(pair)
+        && pair.length === 2 && typeof pair[0] === "string" && (pair[1] === null || typeof pair[1] === "string")));
+}
 export function isFileHistory(value) {
     const paths = (v) => Array.isArray(v) && v.every(p => typeof p === "string");
     return isRecord(value) && typeof value.reviewId === "string" && typeof value.revisionId === "string"
-        && typeof value.headCommit === "string" && (value.since === null || typeof value.since === "string")
+        && typeof value.headCommit === "string" && isHeadPaths(value.headPaths) && (value.since === null || typeof value.since === "string")
         && paths(value.changed) && Array.isArray(value.commits) && value.commits.every(c => isRecord(c) && typeof c.oid === "string" && typeof c.subject === "string" && paths(c.paths));
 }
 export function lastCompletedReview(review) {
