@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("8f6c9d17743c48770bd110261b12e9e3dd299f9dc045a8e169a9219090fa5551");
+__selfReviewAssertBuild("c7872058ef8f81eae75bb689dd8be58780cdd21d348c91fd3227325f762f6f45");
 // Durable review storage under ~/.copilot/extension-data/self-review.
 // Writes are atomic (temp file + rename) and serialized per key so concurrent
 // UI posts and agent replies cannot lose each other's updates.
@@ -196,6 +196,18 @@ export class Store {
     }
     async readReview(reviewId) {
         return await readJson(this.reviewFile(reviewId));
+    }
+    // A guideline write shares admission's lock but must never displace the indexed editor.
+    async withCheckoutLock(checkout, reviewId, operation, action) {
+        const key = `comment-edit:${checkout}`;
+        return this.lock(key, async () => {
+            const index = path.join(this.root, "comment-writers", `${createHash("sha256").update(key).digest("hex")}.json`);
+            const previousId = await readJson(index);
+            const result = await action(await this.readReview(previousId === null ? reviewId : assertReviewId(previousId)));
+            if (operation === "claim" && previousId !== reviewId)
+                await writeJsonAtomic(index, reviewId);
+            return result;
+        });
     }
     // Read-modify-write under the review lock.
     // mutate(current | null) => { review?, value?, write? = true }

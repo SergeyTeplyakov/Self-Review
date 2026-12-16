@@ -951,6 +951,34 @@ test("saving parallelism with parallel mode enabled restores focus to the badge"
     assert.equal(app.focused.at(-1), '[data-action="configure-parallelism"]');
 });
 
+test("without a saved choice the canvas shows four concurrent comments and keeps that default until the user picks another limit", async () => {
+    const calls: CapturedPost[] = [];
+    const app = await loadApp({ fetch: async (url, init) => {
+        calls.push([init?.method ?? "GET", url, requestBody(init)]);
+        return jsonResponse(settingsFixture(calls.length > 1 ? { commentConcurrency: 1 } : {}));
+    } });
+    app.state.review = reviewFixture();
+    app.state.settings = settingsFixture();
+    app.run("renderTop()");
+    assert.match(app.node("#top").innerHTML, />Parallelism: 4<\/button>/);
+
+    const click = clicker(app);
+    await click("configure-parallelism");
+    const dialog = app.node("#dialog").innerHTML;
+    assert.match(dialog, /<option value="4" selected>4 \(default\)<\/option>/);
+    assert.match(dialog, /<option value="1">1 \(serial\)<\/option>/);
+    await click("dialog-save");
+    assert.deepEqual(calls, [["POST", "/api/settings", { autoSaveLearnedRules: false, delivery: "immediate" }]],
+        "saving without changing the limit leaves the repository on the default");
+    assert.match(app.node("#top").innerHTML, />Parallelism: 4<\/button>/);
+
+    await click("configure-parallelism");
+    await app.run("onChange")({ target: { name: "commentConcurrency", value: "1" } });
+    await click("dialog-save");
+    assert.deepEqual(calls.at(-1), ["POST", "/api/settings", { autoSaveLearnedRules: false, delivery: "immediate", commentConcurrency: 1 }]);
+    assert.doesNotMatch(app.node("#top").innerHTML, /Parallelism/);
+});
+
 const bundledCatalog = (selected = NAMES) => ({ bundled: true, selected, defaults: { selected, saved: selected !== NAMES }, skills: NAMES.map((name, i) => ({
     name, role: i === 2 ? "ponytail" : "review", title: name, summary: `Summary of ${name}`, modified: false, sha256: "0".repeat(64),
     upstream: { repository: i === 2 ? "https://github.com/DietrichGebert/ponytail" : "https://github.com/addyosmani/agent-skills", release: i === 2 ? "v5.3.3" : "0.6.15", releaseCommit: "1".repeat(40), path: `skills/${name}/SKILL.md`, fileCommit: "abcdef1234567890" },

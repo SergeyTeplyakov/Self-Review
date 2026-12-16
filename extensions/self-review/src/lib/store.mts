@@ -11,7 +11,7 @@ import type { SettingsDocument } from "../../types/contracts.js";
 import type { Review, Lesson } from "./review-service.mjs";
 import type { Snapshot } from "./git.mjs";
 
-interface ReviewUpdate<T> {
+export interface ReviewUpdate<T> {
     review?: Review | null;
     value?: T;
     write?: boolean;
@@ -204,6 +204,19 @@ export class Store {
 
     async readReview(reviewId: string): Promise<Review | null> {
         return await readJson(this.reviewFile(reviewId)) as Review | null;
+    }
+
+    // A guideline write shares admission's lock but must never displace the indexed editor.
+    async withCheckoutLock<T>(checkout: string, reviewId: string, operation: "claim" | "guidelines",
+        action: (previous: Review | null) => Promise<T>) {
+        const key = `comment-edit:${checkout}`;
+        return this.lock(key, async () => {
+            const index = path.join(this.root, "comment-writers", `${createHash("sha256").update(key).digest("hex")}.json`);
+            const previousId = await readJson(index);
+            const result = await action(await this.readReview(previousId === null ? reviewId : assertReviewId(previousId)));
+            if (operation === "claim" && previousId !== reviewId) await writeJsonAtomic(index, reviewId);
+            return result;
+        });
     }
 
     // Read-modify-write under the review lock.

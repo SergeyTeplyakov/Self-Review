@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("8f6c9d17743c48770bd110261b12e9e3dd299f9dc045a8e169a9219090fa5551");
+__selfReviewAssertBuild("c7872058ef8f81eae75bb689dd8be58780cdd21d348c91fd3227325f762f6f45");
 // @ts-check
 // Per-repository user settings, kept in the extension's user-local data and never written into the repository.
 import path from "node:path";
@@ -373,9 +373,8 @@ export class SettingsService {
             }
             if (patch.delivery !== undefined)
                 entry.delivery = patch.delivery;
-            if (patch.commentConcurrency === 1)
-                delete entry.commentConcurrency;
-            else if (patch.commentConcurrency !== undefined)
+            // Store every explicit choice, including serial (1), so it survives the parallel default.
+            if (patch.commentConcurrency !== undefined)
                 entry.commentConcurrency = patch.commentConcurrency;
             if (patch.dismissed !== undefined)
                 entry.promptDismissed = patch.dismissed;

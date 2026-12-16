@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("8f6c9d17743c48770bd110261b12e9e3dd299f9dc045a8e169a9219090fa5551");
+__selfReviewAssertBuild("c7872058ef8f81eae75bb689dd8be58780cdd21d348c91fd3227325f762f6f45");
 // Unified diff parsing into a compact, render-friendly structure.
 // Row shape: { t: "ctx" | "add" | "del", o: oldLine | null, n: newLine | null, s: text }
 import { imagePath } from "./image-format.mjs";

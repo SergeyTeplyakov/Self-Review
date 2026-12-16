@@ -1,9 +1,11 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import fs from "node:fs";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { AgentReview, Delivery, FindingOutcome, ReviewService, SettingsService, Store, runGit } from "./modules.mjs";
+import { AgentReview, commentConcurrencyLimit, Delivery, FindingOutcome, ReviewService, SettingsService, Store, runGit } from "./modules.mjs";
 import type { SendOptions } from "../src/lib/delivery.mjs";
 import { scriptedHost } from "./host-session-fake.mjs";
 
@@ -20,13 +22,13 @@ async function fixture(t: TestContext, limit: number | null = 2) {
     await write("a.txt", "user uncommitted");
     await write("untracked.txt", "user untracked");
     const store = new Store(path.join(tmp, "store"));
-    const service = new ReviewService({ store });
     const settings = new SettingsService({ store });
+    const service = new ReviewService({ store, settings, autoSaveLearnedRules: async root => (await settings.get(root)).autoSaveLearnedRules });
     if (limit !== null) await settings.update(root, { commentConcurrency: limit });
     const reviewId = await service.ensureReview({ repoPath: root, scope: "pending" });
     const sent: SendOptions[] = [];
     const delivery = new Delivery({
-        service, commentConcurrency: async repoRoot => (await settings.get(repoRoot)).commentConcurrency ?? 1,
+        service, commentConcurrency: async repoRoot => commentConcurrencyLimit(await settings.get(repoRoot)),
         autoSaveLearnedRules: async repoRoot => (await settings.get(repoRoot)).autoSaveLearnedRules,
         send: async options => {
             sent.push(options);
@@ -40,19 +42,21 @@ async function fixture(t: TestContext, limit: number | null = 2) {
     const newThread = (body: string, hold = false) => service.createThread(reviewId, { kind: "overview", body, hold });
     const send = async ({ thread, message }: Awaited<ReturnType<typeof newThread>>) =>
         delivery.deliver(reviewId, thread.threadId, message.messageId, "parallel-test");
-    const runId = () => {
-        const marker = /^\[self-review parallel:([^\]]+)\]/.exec(sent.at(-1)?.prompt ?? "");
-        assert.ok(marker);
-        return marker[1];
-    };
+    const runId = () => dispatchId(sent.at(-1)?.prompt ?? "");
     return { delivery, sent, service, settings, reviewId, root, read, write, newThread, send, runId };
+}
+
+function dispatchId(prompt: string) {
+    const marker = /^\[self-review parallel:([^\]]+)\]/.exec(prompt);
+    assert.ok(marker);
+    return marker[1];
 }
 
 const changed = { body: "Implemented and checked.", outcome: "changed", verification: "fixture check passed" };
 const answered = { body: "Here is the explanation.", outcome: "answered" };
 const proposed = { body: "Re-read a.txt, update its value, then read it back.", outcome: "proposed" };
 
-test("parallel processing is opt-in per repository and switching back restores serial delivery", async t => {
+test("parallel processing is the default per repository and an explicit serial choice persists", async t => {
     const f = await fixture(t, null);
     const other = path.join(path.dirname(f.root), "other");
     await runGit(path.dirname(other), ["clone", "--quiet", f.root, other]);
@@ -63,19 +67,37 @@ test("parallel processing is opt-in per repository and switching back restores s
         assert.equal(result.delivered, true);
         return f.sent.at(-1)?.prompt ?? "";
     };
+    const answerParallel = async () => {
+        const run = f.runId();
+        const { jobs } = await f.delivery.parallel.take(run);
+        assert.equal(jobs.length, 1);
+        await f.delivery.parallel.finish(run, jobs[0].jobId, answered);
+        assert.equal((await f.delivery.parallel.take(run)).done, true);
+    };
 
-    assert.match(await dispatch(f.reviewId), /^\[self-review sr:/);
-    await f.settings.update(f.root, { commentConcurrency: 2 });
+    assert.equal((await f.settings.get(f.root)).commentConcurrency, undefined, "a new repository has no saved limit");
     assert.match(await dispatch(f.reviewId), /^\[self-review parallel:/);
-    const run = f.runId();
-    assert.match(await dispatch(otherReview), /^\[self-review sr:/);
-    const { jobs } = await f.delivery.parallel.take(run);
-    assert.equal(jobs.length, 1);
-    await f.delivery.parallel.finish(run, jobs[0].jobId, answered);
-    assert.equal((await f.delivery.parallel.take(run)).done, true);
+    await answerParallel();
 
     await f.settings.update(f.root, { commentConcurrency: 1 });
+    assert.equal((await f.settings.get(f.root)).commentConcurrency, 1, "serial is saved, not treated as unset");
     assert.match(await dispatch(f.reviewId), /^\[self-review sr:/);
+    assert.match(await dispatch(otherReview), /^\[self-review parallel:/, "a serial choice applies only to its repository");
+    await answerParallel();
+});
+
+test("without a saved limit, up to four independent comments are analyzed together", async t => {
+    const f = await fixture(t, null);
+    for (let i = 0; i < 5; i++) await f.newThread(`Explain item ${i}.`, true);
+    assert.equal((await f.delivery.submit(f.reviewId, "parallel-test")).submitted, 5);
+    const run = f.runId();
+    const first = await f.delivery.parallel.take(run);
+    assert.equal(first.jobs.length, 4);
+    await f.delivery.parallel.finish(run, first.jobs[0].jobId, answered);
+    const next = await f.delivery.parallel.take(run);
+    assert.equal(next.jobs.length, 1, "the fifth comment waits for a free slot");
+    for (const job of [...first.jobs.slice(1), ...next.jobs]) await f.delivery.parallel.finish(run, job.jobId, answered);
+    assert.equal((await f.delivery.parallel.take(run)).done, true);
 });
 
 test("parallel processing starts newly eligible work while earlier workers are still running", async t => {
@@ -161,6 +183,151 @@ test("a newly submitted independent comment immediately wakes the active run and
     await f.delivery.parallel.finish(run, first.jobs[0].jobId, answered);
     await f.delivery.parallel.finish(run, second.jobs[0].jobId, answered);
     assert.deepEqual(await f.delivery.parallel.take(run), { done: true, jobs: [] });
+});
+
+for (const scope of ["pending", "all"] as const) {
+    test(`two providers cannot both apply overlapping comments in one checkout (pending and ${scope})`, async t => {
+        await overlappingComments(t, scope);
+    });
+}
+
+async function overlappingComments(t: TestContext, scope: "pending" | "all") {
+    const f = await fixture(t, null);
+    const other = new ReviewService({ store: new Store(f.service.store.root) });
+    const reviewId = scope === "pending" ? f.reviewId : await other.ensureReview({ repoPath: f.root, base: "main", scope });
+    let dispatch = "";
+    const second = new Delivery({
+        service: other, commentConcurrency: async () => commentConcurrencyLimit(await f.settings.get(f.root)),
+        send: async options => { dispatch = options.prompt; return "second"; },
+    });
+    const a = await f.newThread("Append A to a.txt");
+    const b = await other.createThread(reviewId, { kind: "overview", body: "Append B to a.txt" });
+    await f.send(a);
+    await second.deliver(reviewId, b.thread.threadId, b.message.messageId, "second");
+    const run = f.runId();
+    const otherRun = dispatchId(dispatch);
+    const [firstJob] = (await f.delivery.parallel.take(run)).jobs;
+    const [secondJob] = (await second.parallel.take(otherRun)).jobs;
+    await f.delivery.parallel.finish(run, firstJob.jobId, proposed);
+    await second.parallel.finish(otherRun, secondJob.jobId, proposed);
+    // Pause A after it checked the previous writer, before it publishes "applying".
+    // Let B either contend on the real lock or complete admission if the lock is missing.
+    let pause!: () => void;
+    let release!: () => void;
+    let contend!: () => void;
+    const paused = new Promise<void>(resolve => { pause = resolve; });
+    const released = new Promise<void>(resolve => { release = resolve; });
+    const contention = new Promise<void>(resolve => { contend = resolve; });
+    const update = f.service.store.updateReview.bind(f.service.store);
+    t.mock.method(f.service.store, "updateReview", async (...args: Parameters<typeof update>) => {
+        pause();
+        await released;
+        return update(...args);
+    }, { times: 1 });
+    const open = fs.promises.open;
+    const spy = t.mock.method(fs.promises, "open", async (...args: Parameters<typeof open>) => {
+        try {
+            return await open(...args);
+        } catch (error) {
+            if (args[1] === "wx" && error instanceof Error && "code" in error && error.code === "EEXIST") contend();
+            throw error;
+        }
+    });
+    syncBuiltinESMExports();
+    const firstTake = f.delivery.parallel.take(run);
+    const secondTake = Promise.race([paused, firstTake]).then(() => second.parallel.take(otherRun));
+    try {
+        await Promise.race([contention, secondTake]);
+    } finally {
+        release();
+        spy.mock.restore();
+        syncBuiltinESMExports();
+    }
+    const [first, competing] = await Promise.all([firstTake, secondTake]);
+    assert.equal([first, competing].filter(wave => wave.edit).length, 1);
+    assert.equal(first.edit?.jobId, firstJob.jobId);
+    const original = await f.read("a.txt");
+    assert.deepEqual(competing, { done: true, jobs: [] }, "no competing write or phantom worker");
+    const saved = await f.service.findMessage(reviewId, b.message.messageId);
+    assert.equal(saved.message.body, "Append B to a.txt");
+    assert.equal(saved.message.delivery?.state, "no-reply");
+    assert.match(saved.message.delivery.error ?? "", /resend/i);
+    await f.write("a.txt", original + " A");
+    assert.equal((await f.delivery.parallel.finish(run, firstJob.jobId, changed)).outcome, "changed");
+    assert.equal((await f.delivery.parallel.take(run)).done, true);
+
+    await second.deliver(reviewId, b.thread.threadId, b.message.messageId, "second", { retry: true });
+    const retry = dispatchId(dispatch);
+    const [job] = (await second.parallel.take(retry)).jobs;
+    await second.parallel.finish(retry, job.jobId, proposed);
+    assert.equal((await second.parallel.take(retry)).edit?.jobId, job.jobId);
+    await f.write("a.txt", (await f.read("a.txt")) + " B");
+    assert.equal(await f.read("a.txt"), original + " A B");
+    assert.equal((await second.parallel.finish(retry, job.jobId, changed)).outcome, "changed");
+    assert.equal((await second.parallel.take(retry)).done, true);
+    assert.equal((await other.findMessage(reviewId, b.message.messageId)).thread.messages.length, 2);
+}
+
+test("a repository guideline stays proposed while another provider edits the checkout", async t => {
+    const f = await fixture(t, null);
+    const file = ".github/copilot-instructions.md";
+    await mkdir(path.join(f.root, ".github"));
+    await f.write(file, "Original instructions\n");
+    const store = new Store(f.service.store.root);
+    const settings = new SettingsService({ store });
+    await settings.update(f.root, {
+        autoSaveLearnedRules: true,
+        instructionMappings: [{ pathPrefix: "", instructionRoot: "", splitLanguageSpecific: false }],
+    });
+    const other = new ReviewService({ store, settings, autoSaveLearnedRules: async root => (await settings.get(root)).autoSaveLearnedRules });
+    const reviewId = await other.ensureReview({ repoPath: f.root, base: "main", scope: "all" });
+    let dispatch = "";
+    const learner = new Delivery({
+        service: other, commentConcurrency: async root => commentConcurrencyLimit(await settings.get(root)),
+        send: async options => { dispatch = options.prompt; return "learn"; },
+    });
+    await f.send(await f.newThread("Update the repository instructions."));
+    const run = f.runId();
+    const [editor] = (await f.delivery.parallel.take(run)).jobs;
+    await f.delivery.parallel.finish(run, editor.jobId, { ...proposed, body: `Update ${file}.` });
+    assert.equal((await f.delivery.parallel.take(run)).edit?.jobId, editor.jobId);
+    const original = await f.read(file);
+
+    const rule = "Preserve existing instructions.";
+    const { thread, message } = await other.createThread(reviewId, { kind: "overview", body: `/learn ${rule}` });
+    await learner.deliver(reviewId, thread.threadId, message.messageId, "learner");
+    const learnRun = dispatchId(dispatch);
+    const [job] = (await learner.parallel.take(learnRun)).jobs;
+    await learner.parallel.finish(learnRun, job.jobId, { ...answered, lessons: [{ rule, scope: "repo" }] });
+    assert.equal((await learner.parallel.take(learnRun)).done, true);
+    const [lesson] = (await other.getReview(reviewId)).lessons;
+    assert.equal(lesson.status, "proposed");
+    assert.match(lesson.saveError ?? "", /applying|being applied/i);
+    assert.equal(await f.read(file), original);
+    const save = () => other.saveLesson(reviewId, lesson.lessonId, { scope: "repo", rule });
+    await assert.rejects(save(), /applying|being applied/i);
+
+    await f.write(file, original + "Coordinator edit\n");
+    const ownRule = "Keep instructions concise.";
+    assert.equal((await f.delivery.parallel.finish(run, editor.jobId, { ...changed, lessons: [{ rule: ownRule }] })).outcome, "changed");
+    assert.equal((await f.delivery.parallel.take(run)).done, true);
+    assert.equal((await f.service.getReview(f.reviewId)).lessons[0].status, "saved");
+    assert.equal((await save()).status, "saved");
+    assert.equal(await f.read(file), `${original}Coordinator edit\n\n- ${ownRule}\n\n- ${rule}\n`);
+});
+
+test("a missing checkout does not lose the reply or auto-save its guideline", async t => {
+    const f = await fixture(t);
+    const service = new ReviewService({ store: f.service.store, autoSaveLearnedRules: async () => true });
+    const { thread, message } = await f.newThread("/learn Preserve replies.");
+    await rename(f.root, `${f.root}-moved`);
+    await service.addMessage(f.reviewId, thread.threadId, {
+        author: "agent", inReplyTo: message.messageId, body: "Proposed.", lessons: [{ rule: "Preserve replies." }],
+    });
+    const review = await service.getReview(f.reviewId);
+    assert.equal(review.threads[0].messages[0].delivery?.state, "replied");
+    assert.equal(review.lessons[0].status, "proposed");
+    assert.match(review.lessons[0].saveError ?? "", /checkout unavailable/i);
 });
 
 test("re-analyze a stale proposal after an earlier edit and after a user's concurrent edit", async t => {

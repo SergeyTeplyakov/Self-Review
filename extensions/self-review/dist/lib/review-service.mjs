@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("8f6c9d17743c48770bd110261b12e9e3dd299f9dc045a8e169a9219090fa5551");
+__selfReviewAssertBuild("c7872058ef8f81eae75bb689dd8be58780cdd21d348c91fd3227325f762f6f45");
 // Review lifecycle: snapshots/revisions, threads, messages, delivery state, lessons.
 // Pure persistence + domain logic; agent delivery and HTTP live elsewhere.
 import { EventEmitter } from "node:events";
@@ -1089,7 +1089,8 @@ export class ReviewService extends EventEmitter {
         }
         const lessonsInput = Array.isArray(input.lessons) ? input.lessons.map((value) => lessonInput(value)) : [];
         const touchedLessons = new Map();
-        const result = await this.store.updateReview(reviewId, async (review) => {
+        const maySave = author === "agent" && lessonsInput.some(l => l.scope !== "personal" && l.status !== "declined");
+        const result = await this.updateWithCheckout(reviewId, maySave ? "guidelines" : null, async (review, blocked) => {
             if (!review)
                 throw notFound(`Review ${reviewId} not found.`);
             if (isRetiredCommitReview(review))
@@ -1201,6 +1202,10 @@ export class ReviewService extends EventEmitter {
                     for (const lesson of touchedLessons.values()) {
                         if (lesson.status !== "proposed")
                             continue;
+                        if (lesson.scope === "repo" && blocked) {
+                            lesson.saveError = blocked;
+                            continue;
+                        }
                         try {
                             await saveRule(this.store, review.repoRoot, lesson, this.settings);
                         }
@@ -1213,14 +1218,14 @@ export class ReviewService extends EventEmitter {
             }
             thread.messages.push(message);
             return { review, value: { thread, message, duplicate: false }, journalLessons: touchedLessons.values() };
-        });
+        }, input.parallelAttemptId);
         this.changed(reviewId, "message");
         return result;
     }
     async saveLesson(reviewId, lessonId, { rule, scope, mapping, destination, expectedSavedTo, expectedInstructionMappings }) {
         if (typeof rule !== "string" || (scope !== "repo" && scope !== "personal"))
             throw invalid("Provide the displayed rule and scope.");
-        const { lesson, saved } = await this.store.updateReview(reviewId, async (review) => {
+        const { lesson, saved } = await this.updateWithCheckout(reviewId, scope === "repo" ? "guidelines" : null, async (review, blocked) => {
             if (!review)
                 throw notFound(`Review ${reviewId} not found.`);
             if (isRetiredCommitReview(review))
@@ -1234,6 +1239,8 @@ export class ReviewService extends EventEmitter {
             if (proposal.status === "saved") {
                 return { write: false, value: { lesson: proposal, saved: false }, journalLessons: [proposal] };
             }
+            if (blocked)
+                throw new ReviewError("conflict", blocked);
             if (expectedSavedTo !== undefined && typeof expectedSavedTo !== "string") {
                 throw invalid("expectedSavedTo must be a string.");
             }
@@ -1431,6 +1438,48 @@ export class ReviewService extends EventEmitter {
         if (applied)
             this.changed(reviewId, "delivery");
         return applied;
+    }
+    // Always lock checkout before review. Guideline saves finish under both locks; an agent
+    // edit runs outside them, with its persisted applying delivery holding the reservation.
+    async updateWithCheckout(reviewId, operation, mutate, finishingAttempt) {
+        if (!operation)
+            return this.store.updateReview(reviewId, mutate);
+        const { repoRoot } = await this.getReview(reviewId);
+        let checkout;
+        try {
+            const root = await stat(repoRoot, { bigint: true });
+            checkout = root.ino ? `${root.dev}:${root.ino}` : pathKey(await realpath(repoRoot));
+        }
+        catch (error) {
+            if (operation === "claim")
+                throw error;
+            this.log(`self-review: checkout unavailable for guideline save: ${errorMessage(error)}`, "warning");
+            return this.store.updateReview(reviewId, review => mutate(review, "Checkout unavailable. Reopen it before saving the guideline."));
+        }
+        return this.store.withCheckoutLock(checkout, reviewId, operation, async (previous) => {
+            const busy = previous && allMessages(previous).some(({ message }) => {
+                const d = message.delivery;
+                return d?.state === "processing" && d.parallelPhase === "applying"
+                    && (!finishingAttempt || d.attemptId !== finishingAttempt)
+                    && (!d.claimPid || d.claimPid === this.pid || this.isProcessAlive(d.claimPid));
+            });
+            if (busy && operation === "claim")
+                throw new ReviewError("conflict", "Another comment is being applied in this checkout. Recheck the changes and resend.");
+            const blocked = busy ? "Another comment is being applied in this checkout. Save the guideline after the edit finishes." : undefined;
+            return this.store.updateReview(reviewId, review => mutate(review, blocked));
+        });
+    }
+    async claimCommentEdit(reviewId, messageId, attemptId) {
+        await this.updateWithCheckout(reviewId, "claim", async (review) => {
+            const current = review && allMessages(review).find(e => e.message.messageId === messageId)?.message.delivery;
+            if (!review || current?.attemptId !== attemptId || current.state !== "processing" || current.parallelPhase !== "ready") {
+                throw new ReviewError("conflict", "This comment attempt is no longer ready to apply.");
+            }
+            current.parallelPhase = "applying";
+            current.updatedAt = nowIso();
+            return { review };
+        });
+        this.changed(reviewId, "delivery");
     }
     // Applies a delivery transition; later states win within the claimed attempt.
     // Non-state fields (e.g. sessionMessageId) are merged even when the state change is ignored.

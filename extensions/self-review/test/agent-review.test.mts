@@ -1,5 +1,6 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { on } from "node:events";
 import { appendFile, cp, mkdir, mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -344,9 +345,15 @@ for (const nextPhase of ["initial review", "voting"] as const) {
         try {
             await stopPersisted;
             await assert.rejects(f.agent.start("review", input, "canvas"), /active agent review/);
+            // Subscribe before unblocking admission. Stop must remain paused until the runner drains independently.
+            const updates = on(f.service, "changed", { signal: t.signal });
             releasePhase();
-            await waitForAssertion(async () => assert.ok(["stopped", "failed", "partial"].includes(
-                (await f.service.getReview("review")).agentReviews?.[0]?.state ?? "")));
+            for await (const _ of updates) {
+                const current = required((await f.service.getReview("review")).agentReviews?.[0]);
+                if (current.state === "stopping") continue;
+                assert.equal(current.state, "stopped");
+                break;
+            }
             assert.deepEqual(starts, nextPhase === "initial review" ? [] : models);
             assert.deepEqual(followups, nextPhase === "initial review" ? [] : models.map(() => "discussion"));
         } finally {

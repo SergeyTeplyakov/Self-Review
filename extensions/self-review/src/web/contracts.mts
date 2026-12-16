@@ -29,6 +29,11 @@ export const COMMENT_CONCURRENCIES = [1, 2, 3, 4] as const;
 export function isCommentConcurrency(value: unknown): value is number {
     return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= COMMENT_CONCURRENCIES.length;
 }
+export const DEFAULT_COMMENT_CONCURRENCY = 4;
+// RepoSettings carries only the saved limit; the provider and canvas both resolve the default here.
+export function commentConcurrencyLimit(settings: Pick<RepoSettings, "commentConcurrency">): number {
+    return settings.commentConcurrency ?? DEFAULT_COMMENT_CONCURRENCY;
+}
 export const REVIEW_FOCUSES: import("../../types/contracts.js").ReviewFocus[] = ["review", "simplify", "both"];
 export const TRIAGE_MODES: readonly TriageMode[] = ["auto", "required", "ask", "off"];
 export const isTriageMode = (value: unknown): value is TriageMode => TRIAGE_MODES.some(mode => mode === value);

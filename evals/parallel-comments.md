@@ -6,7 +6,7 @@ is a manual smoke test, not a quality score or a performance comparison.
 
 **Mechanics.** From this checkout, run `npm run eval:parallel-comments` after
 installing the locked dependencies. It runs locally or in CI without credentials.
-It checks per-repository opt-in, read-only analysis in a shared checkout,
+It checks the per-repository parallel default, an explicit serial choice, read-only analysis in a shared checkout,
 same-thread ordering, one coordinator edit at a time, and stale proposals. These
 are fixture workers, not an assessment of Copilot's answers.
 
@@ -37,5 +37,6 @@ comments together, each on its own file:
 Pass only if both results are correct, each original thread gets exactly one
 reply, and nothing else is changed or staged. If workers cannot analyze the
 comments or the coordinator cannot edit the reviewed checkout, record **blocked**, not passed. This checks basic
-usefulness, not a speedup or an improvement over serial. Set concurrency back
-to **1 (serial)** to turn parallel processing off for that repo.
+usefulness, not a speedup or an improvement over serial. Choose **1 (serial)**
+to turn parallel processing off for that repo; with no saved choice it uses
+the default of 4.
