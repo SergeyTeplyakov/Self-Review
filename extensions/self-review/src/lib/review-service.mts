@@ -131,6 +131,27 @@ function findingFilesUnchanged(thread: ReviewThread, before: Snapshot, after: Sn
     });
 }
 
+async function sameFileDiff(repoRoot: string, previous: DiffFile | undefined, file: DiffFile, sameBase: boolean) {
+    if (!previous) return false;
+    if (previous.untracked !== file.untracked && previous.status === "added" && file.status === "added") {
+        const [untracked, tracked] = file.untracked ? [file, previous] : [previous, file];
+        if (tracked.newMode !== "100644" || tracked.binary !== untracked.binary) return false;
+        // Synthetic additions have no Git mode and use different hunk headers, but the rows include final-newline changes.
+        if (!tracked.binary) return isDeepStrictEqual(tracked.hunks.flatMap(h => h.rows), untracked.hunks.flatMap(h => h.rows));
+        // Untracked images use a raw SHA-256, not the Git blob ID captured after staging.
+        const oid = tracked.imageSides?.new;
+        if (!oid || !untracked.contentHash) return false;
+        const bytes = await readGitBlob(repoRoot, oid, MAX_IMAGE_BYTES);
+        return bytes !== null && createHash("sha256").update(bytes).digest("hex") === untracked.contentHash;
+    }
+    if (file.binary) {
+        // The base identifies the deleted bytes only while it stays the same.
+        if (file.status !== "added" && !sameBase && !file.imageSides?.old) return false;
+        if (file.status !== "deleted" && !file.contentHash && !file.imageSides?.new) return false;
+    }
+    return isDeepStrictEqual(previous, file);
+}
+
 function slug(value: string) {
     return value.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/-+/g, "-").replace(/^[-.]+|[-.]+$/g, "");
 }
@@ -918,9 +939,9 @@ export class ReviewService extends EventEmitter {
         if (before !== current) {
             const previous = new Map(before.files.map(file => [file.path, file]));
             for (const file of current.files) {
-                // Binary patches without blob IDs cannot establish equality.
-                const unknownBinary = file.binary && !file.contentHash && !file.imageSides?.new && file.status !== "deleted";
-                if (unknownBinary || !isDeepStrictEqual(previous.get(file.path), file)) changed.push(file.path);
+                if (!await sameFileDiff(review.repoRoot, previous.get(file.path), file, before.baseCommit === current.baseCommit)) {
+                    changed.push(file.path);
+                }
             }
         }
         const commits = await this.git.branchFileHistory(review.repoRoot, baseCommit, headCommit, current.files);

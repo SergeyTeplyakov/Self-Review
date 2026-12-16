@@ -3,14 +3,14 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { git } from "./modules.mjs";
+import { git, ReviewService, SettingsService, Store } from "./modules.mjs";
 
 async function branch(t: TestContext) {
     const repoRoot = await mkdtemp(path.join(os.tmpdir(), "file-history-"));
     t.after(() => rm(repoRoot, { recursive: true, force: true, maxRetries: 5 }));
     const run = (...args: string[]) => git.runGit(repoRoot, ["-c", "user.name=test", "-c", "user.email=test@example.invalid",
         "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", ...args]);
-    const put = (name: string, contents: string) => writeFile(path.join(repoRoot, name), contents);
+    const put = (name: string, contents: string | Buffer) => writeFile(path.join(repoRoot, name), contents);
     const commit = async (subject: string) => {
         await run("add", ".");
         await run("commit", "-qm", subject);
@@ -23,8 +23,39 @@ async function branch(t: TestContext) {
     await run("init", "-qb", "main");
     await run("commit", "--allow-empty", "-qm", "base");
     await run("checkout", "-qb", "feature");
-    return { run, put, commit, history };
+    return { repoRoot, run, put, commit, history };
 }
+
+test("Since last review ignores staging but keeps edits and binary deletions against a changed base", async t => {
+    const { repoRoot, run, put, commit } = await branch(t);
+    const store = new Store(path.join(repoRoot, ".git", "reviews"));
+    const service = new ReviewService({ store, settings: new SettingsService({ store }) });
+    await put("removed.bin", "\0first");
+    await commit("first binary");
+    await rm(path.join(repoRoot, "removed.bin"));
+    await put("staged.txt", "one line");
+    await put("edited.txt", "one line\n");
+    const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 1]);
+    await put("image.png", png);
+    const reviewId = await service.ensureReview({ repoPath: repoRoot, scope: "pending" });
+    await store.updateReview(reviewId, review => {
+        assert.ok(review);
+        review.agentReviews = [{ runId: "one", owner: "test", revisionId: "r1", createdAt: new Date().toISOString(),
+            results: [], models: ["test"], intent: "", focus: "review", claimPid: process.pid, state: "completed" }];
+        return { review };
+    });
+    await put("edited.txt", "one line");
+    await run("add", "staged.txt", "edited.txt", "image.png");
+    await service.refresh(reviewId);
+    const staged = await service.fileHistory(reviewId);
+    await put("removed.bin", "\0second");
+    await run("commit", "-qm", "replace binary", "--", "removed.bin");
+    await rm(path.join(repoRoot, "removed.bin"));
+    await put("image.png", Buffer.concat([png, Buffer.from([2])]));
+    await service.refresh(reviewId);
+    const advanced = await service.fileHistory(reviewId);
+    assert.deepEqual([staged.changed, advanced.changed], [["edited.txt"], ["edited.txt", "image.png", "removed.bin"]]);
+});
 
 test("commit filters follow staged and chained renames through a merge and path reuse", async t => {
     const { run, put, commit, history } = await branch(t);

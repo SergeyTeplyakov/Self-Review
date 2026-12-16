@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("80554cdf18315cb65db52fd9e3e66110eb35ecfd6d9f1e387e47a738456cf513");
+__selfReviewAssertBuild("8ee057ef3af99f45a4435a1c6268141d6c9a03edc097128731ab1199ff422252");
 import { randomUUID } from "node:crypto";
 import { parseReviewCommand } from "../web/review-commands.mjs";
 import { commentImagePath } from "./comment-images.mjs";

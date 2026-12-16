@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("80554cdf18315cb65db52fd9e3e66110eb35ecfd6d9f1e387e47a738456cf513");
+__selfReviewAssertBuild("8ee057ef3af99f45a4435a1c6268141d6c9a03edc097128731ab1199ff422252");
 // Review lifecycle: snapshots/revisions, threads, messages, delivery state, lessons.
 // Pure persistence + domain logic; agent delivery and HTTP live elsewhere.
 import { EventEmitter } from "node:events";
@@ -50,6 +50,32 @@ function findingFilesUnchanged(thread, before, after) {
         return oldFile !== undefined && newFile !== undefined && !oldFile.binary && !newFile.binary
             && isDeepStrictEqual(oldFile, newFile);
     });
+}
+async function sameFileDiff(repoRoot, previous, file, sameBase) {
+    if (!previous)
+        return false;
+    if (previous.untracked !== file.untracked && previous.status === "added" && file.status === "added") {
+        const [untracked, tracked] = file.untracked ? [file, previous] : [previous, file];
+        if (tracked.newMode !== "100644" || tracked.binary !== untracked.binary)
+            return false;
+        // Synthetic additions have no Git mode and use different hunk headers, but the rows include final-newline changes.
+        if (!tracked.binary)
+            return isDeepStrictEqual(tracked.hunks.flatMap(h => h.rows), untracked.hunks.flatMap(h => h.rows));
+        // Untracked images use a raw SHA-256, not the Git blob ID captured after staging.
+        const oid = tracked.imageSides?.new;
+        if (!oid || !untracked.contentHash)
+            return false;
+        const bytes = await readGitBlob(repoRoot, oid, MAX_IMAGE_BYTES);
+        return bytes !== null && createHash("sha256").update(bytes).digest("hex") === untracked.contentHash;
+    }
+    if (file.binary) {
+        // The base identifies the deleted bytes only while it stays the same.
+        if (file.status !== "added" && !sameBase && !file.imageSides?.old)
+            return false;
+        if (file.status !== "deleted" && !file.contentHash && !file.imageSides?.new)
+            return false;
+    }
+    return isDeepStrictEqual(previous, file);
 }
 function slug(value) {
     return value.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/-+/g, "-").replace(/^[-.]+|[-.]+$/g, "");
@@ -843,10 +869,9 @@ export class ReviewService extends EventEmitter {
         if (before !== current) {
             const previous = new Map(before.files.map(file => [file.path, file]));
             for (const file of current.files) {
-                // Binary patches without blob IDs cannot establish equality.
-                const unknownBinary = file.binary && !file.contentHash && !file.imageSides?.new && file.status !== "deleted";
-                if (unknownBinary || !isDeepStrictEqual(previous.get(file.path), file))
+                if (!await sameFileDiff(review.repoRoot, previous.get(file.path), file, before.baseCommit === current.baseCommit)) {
                     changed.push(file.path);
+                }
             }
         }
         const commits = await this.git.branchFileHistory(review.repoRoot, baseCommit, headCommit, current.files);
