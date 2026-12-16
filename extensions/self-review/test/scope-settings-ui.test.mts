@@ -1248,7 +1248,7 @@ test("the prominent review action and agent-comment counts include findings, not
     const agentNav = required(side.match(/data-view="agent-comments"[^>]*>(.*?)<\/div>/)?.[1]);
     assert.match(agentNav, /<span class="name">Agent reviews<\/span>.*class="discussion-total"[^>]*>0\/2 discussions<\/span>/, "the total includes closed findings, not human threads or replies");
     assert.doesNotMatch(agentNav, /class="count"/, "unverified findings and discussion alone carry no work badge");
-    assert.match(side, /Files \(\d+\)<\/div><div class="tree-scope"><span class="seg" role="group" aria-label="Review scope">.*data-scope="all".*data-scope="pending"/s);
+    assert.match(side, /Files \(\d+\)<\/div><div class="tree-scope">.*data-menu="comparison".*All changes.*data-menu="filter"/s);
     assert.doesNotMatch(app.run("overviewView()"), /agent-review-run|Review runs|<h2>Revisions/, "Overview omits agent review runs and the revisions list");
     assert.match(app.run("agentCommentsView()"), /<h3>Other agent comments<\/h3>.*data-thread-id="one".*<details class="agent-review-closed"[^>]*><summary>1 resolved or closed comment<\/summary>.*data-thread-id="two"/s,
         "findings whose run is no longer recorded still show, closed ones folded");
@@ -3019,19 +3019,20 @@ test("the sidebar shows review scope near the file tree, and learning controls o
         app.run("renderSide()");
         return app.node("#side").innerHTML;
     };
-    const toggle = (html: string) => required(html.match(/<span class="seg"[^>]*>.*?<\/span>/))[0];
+    const choices = () => app.run<string>("comparisonHtml(state.review)");
     app.state.settings = settingsFixture({ configured: true });
 
     app.state.review = reviewFixture();
     let html = top();
     assert.doesNotMatch(html, /data-scope=/);
-    assert.match(toggle(side()), /data-scope="all" aria-pressed="true"/);
-    assert.match(toggle(side()), /data-scope="pending" aria-pressed="false"/);
+    assert.match(side(), /data-menu="comparison".*<span>All changes<\/span>/);
+    assert.match(choices(), /data-scope="all" aria-pressed="true"/);
+    assert.match(choices(), /data-scope="pending" aria-pressed="false"/);
     assert.match(html, /change-context-heading.*Revision captured 2026.*r1 · 2 files.*<\/div><div class="change-context-details">/s);
     assert.match(html, /<span class="muted">vs<\/span><span class="pill mono" title="merge-base def">main<\/span>/);
     assert.match(html, /↑1 ↓2/);
     assert.match(html, />3 uncommitted</);
-    assert.doesNotMatch(toggle(side()), /disabled/);
+    assert.doesNotMatch(choices(), /disabled/);
 
     const pr = (overrides: Record<string, unknown> = {}) => ({
         number: 7, url: "https://github.com/SergeyTeplyakov/Self-Review/pull/7", state: "open",
@@ -3077,13 +3078,14 @@ test("the sidebar shows review scope near the file tree, and learning controls o
     app.state.review = reviewFixture({ scope: "pending", title: "feature (pending changes)", branch: 'x"><img src=1>' });
     html = top();
     assert.doesNotMatch(html, /data-scope=/);
-    assert.match(toggle(side()), /data-scope="all" aria-pressed="false"/);
-    assert.match(toggle(side()), /data-scope="pending" aria-pressed="true"/);
+    assert.match(side(), /data-menu="comparison".*<span>Uncommitted changes<\/span>/);
+    assert.match(choices(), /data-scope="all" aria-pressed="false"/);
+    assert.match(choices(), /data-scope="pending" aria-pressed="true"/);
     assert.match(html, /<span class="muted">uncommitted changes only<\/span>/);
     assert.doesNotMatch(html, />vs<|merge-base|↑|no upstream|\d+ uncommitted|<img/, "pending changes have no base, upstream or uncommitted count to show");
 
     app.state.switching = true;
-    assert.equal(required(toggle(side()).match(/ disabled/g)).length, 2, "both scope buttons are disabled while a switch is in flight");
+    assert.equal(required(choices().match(/ disabled/g)).length, 2, "both scope buttons are disabled while a switch is in flight");
     app.state.switching = false;
 
     for (const autoSaveLearnedRules of [false, true]) {
@@ -4294,7 +4296,7 @@ test("switching scope loads the other review, remembers each review's own view, 
     };
     const app = await loadApp({ fetch });
     const click = clicker(app);
-    app.run("render = () => {}; var switchingSeen = []; var switchingSideHtml = []; renderTop = () => { switchingSeen.push(state.switching); }; renderSide = () => { switchingSideHtml.push(scopeToggleHtml(scopeOf(state.review))); };");
+    app.run("render = () => {}; var switchingSeen = []; var switchingSideHtml = []; renderTop = () => { switchingSeen.push(state.switching); }; renderSide = () => { switchingSideHtml.push(comparisonHtml(state.review)); };");
 
     await app.run("loadState()");
     assert.equal(app.state.review.reviewId, "a");

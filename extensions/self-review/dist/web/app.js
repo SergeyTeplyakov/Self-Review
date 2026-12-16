@@ -7,6 +7,7 @@ import { agentReviewsView, FINDING_SEVERITIES, findingApproval, isActiveAgentRun
 import { agentRunView, CRITICALITY_LABELS, FIX_POLICY_LABELS, isAgentRunFilter } from "./agent-run-view.mjs";
 import { agentRunModelsHtml, setAgentRunModel } from "./agent-run-models.mjs";
 import { fileStatView } from "./file-stats-view.mjs";
+import { comparisonView, emptyFilters, fileTreeView, isFileHistory, lastCompletedReview } from "./file-tree-view.mjs";
 import { categoryLabel, discussionCountView, lessonStatus, lessonStatusTitle, lineLabel, locationLabel as locLabel, sidebarCounts, sumDiscussionCounts, threadView, } from "./thread-view.mjs";
 import { closingCodeRun, closingInlineDelimiter, MD_RENDER_DESTINATION, MD_RENDER_TOKENS } from "./markdown-inline.mjs";
 function isRecord(value) {
@@ -428,7 +429,7 @@ const DELIVERY = {
     ask: { label: "Ask for each review", pill: "Ask", hint: "The first time you comment on a review, choose whether to send each comment now or batch them." },
 };
 const scopeOf = (review) => (review?.scope === "pending" ? "pending" : "all");
-const scopeLabel = (scope) => (scope === "pending" ? "pending changes" : "all changes");
+const scopeLabel = (scope) => (scope === "pending" ? "uncommitted changes" : "all changes");
 const autoSaveLearnedRules = () => state.settings?.autoSaveLearnedRules === true;
 const autoSaveLabel = () => `Auto-save learned rules: ${autoSaveLearnedRules() ? "On" : "Off"}`;
 const deliveryRepoMode = () => {
@@ -875,6 +876,12 @@ async function api(method, path, body) {
 }
 // A scope switch points this page at a different review; nothing derived from the previous one may carry over.
 function resetForReview() {
+    closeFileMenu(false);
+    fileChoice = "";
+    fileHistory = null;
+    historyRequest = null;
+    historyError = "";
+    fileFilters = { ...emptyFilters };
     persistPinnedComposers();
     imageUploads.clear();
     pinnedComposers.clear();
@@ -1984,13 +1991,6 @@ function render(options = {}) {
         }
     }
 }
-function scopeToggleHtml(scope) {
-    const button = (value, label, title) => `<button type="button" data-action="scope" data-scope="${value}" aria-pressed="${scope === value}" title="${esc(title)}"${state.switching ? " disabled" : ""}>${label}</button>`;
-    return `<span class="seg" role="group" aria-label="Review scope">`
-        + button("all", "All changes", "Everything on this branch since it diverged from the base, plus uncommitted work")
-        + button("pending", "Pending changes", "Only uncommitted work: staged, unstaged and untracked files compared with HEAD")
-        + `</span>`;
-}
 function reviewSettingsMenuHtml() {
     const settings = [];
     if (state.settings)
@@ -2088,7 +2088,7 @@ function renderTop(background = false) {
     const separated = scope === "all" && git.delivered?.separation === "separated";
     const parts = [
         `<section class="change-context" role="group" aria-label="Change context">`,
-        `<div class="change-context-heading"><span class="title">${esc(r.title)}</span>${branch}`,
+        `<div class="change-context-heading"><span class="title">${esc(scope === "pending" ? r.title.replace(/ \(pending changes\)$/, "") : r.title)}</span>${branch}`,
         separated ? `<span class="muted">vs</span><span class="pill mono" title="Showing work after pull request #${git.delivered.pullRequestNumber}'s head ${esc(git.baseCommit ?? "")}. Its delivered changes are in Review history.">PR #${git.delivered.pullRequestNumber} head</span>`
             : scope === "all" ? `<span class="muted">vs</span><span class="pill mono" title="merge-base ${esc(git.baseCommit ?? "")}">${esc(r.base)}</span>`
                 : `<span class="muted">uncommitted changes only</span>`,
@@ -3289,13 +3289,16 @@ function fileStatHtml(file) {
     const parts = [esc(label), hasLines ? lineStatHtml(file.additions, file.deletions) : ""];
     return `<span class="stat">${parts.filter(Boolean).join(" ")}</span>`;
 }
+function treeFiles(node) {
+    return node.files.concat(node.children.flatMap(treeFiles));
+}
 function treeHtml(node, depth, out, counts) {
     const review = state.review;
     if (!review)
         return;
     const v = state.view;
     const collapsed = collapsedDirs().has(node.path);
-    const files = filesUnder(node.path);
+    const files = treeFiles(node);
     const total = sumDiscussionCounts(files.map(f => counts.get(f.path)));
     const title = node.path === "" ? `${review.repoRoot} — ${scopeLabel(scopeOf(review))}` : node.path;
     out.push(`<div class="nav-item tree dir${v.type === "folder" && v.path === node.path ? " active" : ""}" data-action="nav" data-view="folder" data-path="${esc(node.path)}" style="--depth:${depth}" title="${esc(title)}" role="treeitem" aria-expanded="${!collapsed}">`
@@ -3346,27 +3349,151 @@ function descriptionHtml() {
         + `</div>${d ? md(d.body) : `<div class="empty">No saved description. Descriptions are not generated automatically. Ask Copilot below to describe the purpose, behavior, scope, verification, and risks.</div>`}</div>`;
 }
 let renderedSide = "";
+let fileFilters = { ...emptyFilters };
+let fileChoice = "";
+let fileMenu = null;
+let fileHistory = null;
+let historyRequest = null;
+let historyError = "";
+function historyKey(r) {
+    return JSON.stringify([r.reviewId, r.currentRevisionId, r.git?.headCommit, lastCompletedReview(r)?.revisionId ?? null]);
+}
+async function loadFileHistory(key) {
+    historyRequest = key;
+    historyError = "";
+    try {
+        const data = await api("GET", "file-history");
+        if (historyRequest !== key)
+            return;
+        if (!isFileHistory(data))
+            throw new Error("Invalid file history response.");
+        if (JSON.stringify([data.reviewId, data.revisionId, data.headCommit, data.since]) !== key) {
+            scheduleReload();
+            throw new Error("Review changed. Reopen the menu to retry.");
+        }
+        fileHistory = data;
+        if (fileChoice && !(fileChoice === "since" ? data.since : data.commits.some(c => c.oid === fileChoice))) {
+            fileChoice = "";
+            toast("The selected history entry is no longer in this review.");
+        }
+    }
+    catch (err) {
+        if (historyRequest !== key)
+            return;
+        historyError = errorMessage(err);
+    }
+    renderSide();
+}
+function fileControlsHtml(scope, tree) {
+    const trigger = (name) => `data-action="file-menu" data-menu="${name}" aria-controls="file-menu" aria-expanded="${fileMenu === name}"${state.switching ? " disabled" : ""}`;
+    const label = tree.label || (scope === "pending" ? "Uncommitted changes" : "All changes");
+    return `<div class="tree-scope"><button ${trigger("comparison")} title="${esc(label)}"><span>${esc(label)}</span>${CHEVRON}</button>`
+        + `<button ${trigger("filter")} class="${tree.count ? "filtered" : ""}"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 3h14M4 8h8M6 13h4" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>Filter${tree.count ? ` · ${tree.count}` : ""}</button></div>`;
+}
+function comparisonHtml(r) {
+    const view = comparisonView(r, state.snapshot?.files.length, fileChoice, fileHistory, ago);
+    const option = ({ key, label, detail, count, range, selected }) => {
+        const live = key === "all" || key === "pending";
+        const commit = !live && key !== "since";
+        const action = live ? `data-action="scope" data-scope="${key}"` : `data-action="file-choice" data-choice="${esc(key)}"`;
+        const title = live ? detail : `${detail} · Filter the tree only; diffs and agent review stay current.`;
+        return `<button ${action} aria-pressed="${selected}" class="file-option${commit ? " commit" : ""}" title="${esc(title)}"${state.switching ? " disabled" : ""}>`
+            + `<span class="check">${selected ? "✓" : ""}</span>`
+            + (commit ? `<span class="muted mono">${esc(label)}</span><span>${esc(detail)}</span>`
+                : `<span><strong>${esc(label)}</strong> <small class="mono muted">${esc(range)}</small><small class="muted detail">${esc(detail)}</small></span>`)
+            + `<small class="muted">${count}</small></button>`;
+    };
+    return view.choices.map(option).join("")
+        + (historyError ? `<div class="side-empty del">${esc(historyError)}</div>` : !fileHistory ? `<div class="side-empty">Loading file history…</div>` : "")
+        + (view.commits.length ? `<div class="history-title muted">Branch commits · newest first</div>` + view.commits.map(option).join("") : "");
+}
+function filterHtml(folders) {
+    const select = (key, label, options) => `<label>${label}<select data-filter="${key}">${options.map(([value, name]) => `<option value="${esc(value)}"${fileFilters[key] === value ? " selected" : ""}>${esc(name)}</option>`).join("")}</select></label>`;
+    return `<div><strong>Filter files</strong><button class="link" data-action="file-close">Close</button></div>`
+        + `<input type="search" aria-label="Filter files by path" placeholder="File name, path or glob (e.g. *.ts)" title="Try CCT, src/**/*.ts or *.ts, !*.test.ts" value="${esc(fileFilters.query)}" data-filter="query">`
+        + select("discussion", "Discussions", [["", "All files"], ["open", "To address"], ["any", "With discussions"], ["none", "No discussions"]])
+        + select("status", "Change type", [["", "Any change"], ["added", "Added"], ["modified", "Modified"], ["deleted", "Deleted"], ["renamed", "Renamed"]])
+        + select("folder", "Folder", [["", "All folders"], ...folders.map(folder => [folder, folder])])
+        + `<div><button class="link" data-action="file-clear">Clear filters</button><button class="primary" data-action="file-close"></button></div>`;
+}
+function closeFileMenu(restoreFocus) {
+    if (!fileMenu)
+        return;
+    const trigger = $(`#side [data-menu="${fileMenu}"]`);
+    fileMenu = null;
+    requiredElement("#file-menu").hidden = true;
+    trigger?.setAttribute("aria-expanded", "false");
+    if (restoreFocus)
+        trigger?.focus({ preventScroll: true });
+}
+function renderFileMenu(r, tree) {
+    if (!fileMenu)
+        return;
+    const menu = requiredElement("#file-menu");
+    const trigger = requiredElement(`#side [data-menu="${fileMenu}"]`);
+    const opening = menu.hidden || menu.className !== fileMenu;
+    menu.hidden = false;
+    menu.className = fileMenu;
+    if (fileMenu === "comparison") {
+        const focus = captureActionFocus(menu);
+        const html = comparisonHtml(r);
+        if (menu.innerHTML !== html) {
+            menu.innerHTML = html;
+            restoreActionFocus(menu, focus);
+        }
+    }
+    else {
+        // Keep the live input (including its caret and IME composition) while updating the tree.
+        if (opening)
+            menu.innerHTML = filterHtml(tree.folders);
+        const n = tree.visible.length;
+        requiredElement("#file-menu .primary").textContent = `Show ${n} ${n === 1 ? "file" : "files"}`;
+    }
+    const rect = trigger.getBoundingClientRect();
+    menu.style.left = `${Math.max(4, Math.min(rect.left, innerWidth - menu.offsetWidth - 8))}px`;
+    menu.style.top = `${Math.max(4, Math.min(rect.bottom + 4, innerHeight - menu.offsetHeight - 8))}px`;
+    if (opening)
+        (menu.querySelector('input, [aria-pressed="true"]') ?? menu.querySelector("button"))?.focus();
+}
 function renderSide(background = false) {
     const r = state.review;
     if (!r)
         return;
-    const files = state.snapshot?.files ?? [];
+    const all = state.snapshot?.files ?? [];
     const v = state.view;
     const completion = latestCompletion();
     const agentReviews = agentReviewsView(r, hasDraftReply);
     const counts = sidebarCounts(r.threads, agentReviews.outstanding, agentReviews.reportThreadIds, isPlaced);
+    if (fileMenu === "comparison" || fileChoice) {
+        const key = historyKey(r);
+        if (historyRequest !== key) {
+            fileHistory = null;
+            if (r.git && r.currentRevisionId)
+                void loadFileHistory(key);
+            else
+                historyError = "No current revision for file history.";
+        }
+    }
+    const tree = fileTreeView(all, counts.files, fileFilters, fileChoice, fileHistory);
+    const files = tree.visible;
     const html = [
         `<div class="nav-item${v.type === "overview" ? " active" : ""}" title="Review-wide and unplaced discussions; unplaced discussions may also count under their files." data-action="nav" data-view="overview">${navLabelHtml("Overview", counts.overview)}</div>`,
         ...(state.agentReviewAvailable || agentReviews.total || agentReviews.runs.length ? [`<div class="nav-item${v.type === "agent-comments" ? " active" : ""}" data-action="nav" data-view="agent-comments">${navLabelHtml("Agent reviews", { total: agentReviews.total, toAddress: agentReviews.outstanding.size })}</div>`] : []),
         `<div class="nav-item${v.type === "lessons" ? " active" : ""}" data-action="nav" data-view="lessons"><span class="name">Lessons learned</span>${workBadge(r.lessons.filter(l => lessonStatus(l) === "proposed").length, "Proposed lessons awaiting a decision")}</div>`,
         ...(completion ? [`<div class="nav-item history-nav${v.type === "history" ? " active" : ""}" data-action="nav" data-view="history" title="Review history: the diff and comments pull request #${completion.pullRequest.number} delivered"><span class="name">Delivered in PR #${completion.pullRequest.number}</span></div>`] : []),
-        `<div class="section">Files (${files.length})</div>`,
-        `<div class="tree-scope">${scopeToggleHtml(scopeOf(r))}</div>`,
+        `<div class="section">${tree.heading}</div>`,
+        fileControlsHtml(scopeOf(r), tree),
     ];
     if (files.length) {
         html.push(`<div class="tree-controls"><button class="link" data-action="fold-tree" data-fold="1">Collapse all</button><button class="link" data-action="fold-tree" data-fold="0">Expand all</button></div>`, `<div role="tree">`);
         treeHtml(buildTree(files), 0, html, counts.files);
         html.push(`</div>`);
+    }
+    else if (fileChoice && !fileHistory) {
+        html.push(`<div class="side-empty">${historyError ? esc(historyError) : "Loading file history…"}</div>`);
+    }
+    else if (tree.count || fileChoice) {
+        html.push(`<div class="side-empty">No matching files. <button class="link" data-action="file-clear">Clear filters</button></div>`);
     }
     else if (state.snapshot) {
         const after = scopeOf(r) === "all" && r.git?.delivered?.separation === "separated" ? r.git.delivered.pullRequestNumber : null;
@@ -3374,12 +3501,13 @@ function renderSide(background = false) {
     }
     const markup = html.join("");
     if (background && markup === renderedSide)
-        return;
+        return renderFileMenu(r, tree);
     const side = requiredElement("#side");
     const focus = captureActionFocus(side);
     side.innerHTML = markup;
     renderedSide = markup;
     restoreActionFocus(side, focus);
+    renderFileMenu(r, tree);
 }
 function focusedPinnedComposer(view) {
     const active = document.activeElement;
@@ -4689,6 +4817,8 @@ function dataValue(element, name) {
 async function onClick(e) {
     if (!(e.target instanceof Element))
         return;
+    if (fileMenu && !e.target.closest('#file-menu, [data-action="file-menu"]'))
+        closeFileMenu(false);
     if (e.type !== "auxclick" && state.agentActivityOpen && !e.target.closest('[data-action="agent-activity-toggle"], #agent-activity-layer'))
         closeAgentActivity(false);
     const externalLink = e.target.closest("a[data-external-link][href]");
@@ -5034,10 +5164,43 @@ async function onClick(e) {
             case "start-follow-up":
                 await startFollowUp();
                 break;
+            case "file-menu": {
+                const next = value("menu") === "filter" ? "filter" : "comparison";
+                if (fileMenu === next)
+                    closeFileMenu(true);
+                else {
+                    fileMenu = next;
+                    if (historyError)
+                        historyRequest = null;
+                    renderSide();
+                }
+                break;
+            }
+            case "file-close":
+                closeFileMenu(true);
+                break;
+            case "file-clear":
+                fileFilters = { ...emptyFilters };
+                if (!fileMenu)
+                    fileChoice = "";
+                else
+                    requiredElement("#file-menu").hidden = true;
+                renderSide();
+                break;
+            case "file-choice":
+                fileChoice = value("choice");
+                closeFileMenu(true);
+                renderSide();
+                break;
             case "scope":
                 {
                     const scope = value("scope");
-                    if (scope === "all" || scope === "pending")
+                    closeFileMenu(true);
+                    if (scope === scopeOf(state.review) && fileChoice) {
+                        fileChoice = "";
+                        renderSide();
+                    }
+                    else if (scope === "all" || scope === "pending")
                         await switchScope(scope);
                 }
                 break;
@@ -5162,6 +5325,12 @@ async function onChange(e) {
     const el = e.target;
     if (!(el instanceof HTMLInputElement || el instanceof HTMLSelectElement))
         return;
+    const filter = el.dataset?.filter;
+    if (filter === "discussion" || filter === "status" || filter === "folder") {
+        fileFilters[filter] = el.value;
+        renderSide();
+        return;
+    }
     if (el instanceof HTMLSelectElement && el.dataset?.agentRun !== undefined) {
         updateAgentRun("run", el.value);
         return;
@@ -5255,6 +5424,11 @@ function onInput(e) {
     const el = e.target;
     if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement))
         return;
+    if (el.dataset?.filter === "query") {
+        fileFilters.query = el.value;
+        renderSide();
+        return;
+    }
     if (state.dialog?.type === "configure" && el.dataset?.index !== undefined) {
         const index = Number(el.dataset.index);
         const mapping = state.dialog.instructionMappings[index];
@@ -5343,6 +5517,20 @@ async function onPaste(event) {
     }
 }
 function onKeyDown(e) {
+    if (fileMenu && (e.key === "Escape" || (e.key === "Enter" && e.target instanceof HTMLInputElement && e.target.dataset.filter === "query"))) {
+        e.preventDefault();
+        closeFileMenu(true);
+        return;
+    }
+    if (fileMenu === "comparison" && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+        const buttons = Array.from(document.querySelectorAll("#file-menu .file-option"));
+        const index = buttons.findIndex(button => button === document.activeElement);
+        if (index >= 0) {
+            e.preventDefault();
+            buttons[(index + (e.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length].focus();
+            return;
+        }
+    }
     if (state.dialog) {
         if (e.key === "Escape") {
             e.preventDefault();
@@ -5402,6 +5590,8 @@ function onKeyDown(e) {
 }
 function onFocusIn(e) {
     const el = e.target;
+    if (fileMenu && el instanceof Element && !el.closest('#file-menu, [data-action="file-menu"]'))
+        closeFileMenu(false);
     if (el instanceof HTMLTextAreaElement && el.dataset.composer) {
         el.closest(".composer")?.classList.add("open");
         updateReviewCommands(el);
@@ -5577,6 +5767,8 @@ document.addEventListener("click", (e) => {
 document.addEventListener("scroll", (e) => { if (e.target instanceof HTMLElement && e.target.id === "main")
     paintRulerViewport(); }, true);
 globalThis.addEventListener?.("resize", () => {
+    if (fileMenu)
+        renderSide(true);
     positionAgentActivity();
     requestAnimationFrame(renderRuler);
 });
