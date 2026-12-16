@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("7e9e9b787dddc88010a7a057a5715e0781fecc426485a53347e8dd36adecb6f1");
+__selfReviewAssertBuild("186c7ab2e5bf2390eca9a4871d5c4c7500734feb527d6681c33a1daae9d0cd47");
 // Read-only git access for capturing review snapshots. Never mutates the repository:
 // GIT_OPTIONAL_LOCKS=0 keeps diff/status from rewriting the index.
 import { allFinished, readGitBlobPrefixes, runGit } from "./git-process.mjs";
@@ -259,7 +259,7 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
     // even when Git's content-aware diff is empty. Do not refresh the user's index.
     const uncommittedFiles = [];
     const checkContent = [];
-    let stagedPathChange = false;
+    let pathChange = false;
     let modified = 0;
     for (let i = 0; i < pending.length; i++) {
         const entry = pending[i];
@@ -267,8 +267,9 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
             continue;
         const [index, worktree] = entry;
         const file = entry.slice(3);
-        if (/[ADRC]/.test(index))
-            stagedPathChange = true;
+        // Intent-to-add reports an addition or rename in the worktree column.
+        if (/[ADRC]/.test(entry.slice(0, 2)))
+            pathChange = true;
         if (index === "M" || worktree === "M")
             modified++;
         if (index === " " && worktree === "M")
@@ -298,7 +299,7 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
     }
     // A swap appears as two modifications, but a scoped status can hide one side.
     const possibleSwap = modified > 1 || (modified === 1 && (paths?.length || exclude?.length));
-    const headPaths = baseCommit !== head && files.length && (stagedPathChange || possibleSwap)
+    const headPaths = baseCommit !== head && files.length && (pathChange || possibleSwap)
         ? await captureHeadPaths(repoRoot, head, files) : [];
     return {
         base,

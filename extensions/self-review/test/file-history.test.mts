@@ -26,17 +26,9 @@ async function branch(t: TestContext) {
     return { repoRoot, run, put, commit, history };
 }
 
-test("Since last review ignores staging but keeps edits and binary deletions against a changed base", async t => {
-    const { repoRoot, run, put, commit } = await branch(t);
+async function reviewedPending(repoRoot: string) {
     const store = new Store(path.join(repoRoot, ".git", "reviews"));
     const service = new ReviewService({ store, settings: new SettingsService({ store }) });
-    await put("removed.bin", "\0first");
-    await commit("first binary");
-    await rm(path.join(repoRoot, "removed.bin"));
-    await put("staged.txt", "one line");
-    await put("edited.txt", "one line\n");
-    const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 1]);
-    await put("image.png", png);
     const reviewId = await service.ensureReview({ repoPath: repoRoot, scope: "pending" });
     await store.updateReview(reviewId, review => {
         assert.ok(review);
@@ -44,6 +36,38 @@ test("Since last review ignores staging but keeps edits and binary deletions aga
             results: [], models: ["test"], intent: "", focus: "review", claimPid: process.pid, state: "completed" }];
         return { review };
     });
+    return { service, reviewId };
+}
+
+test("Since last review compares a staged deletion and its untracked replacement as one path", async t => {
+    const { repoRoot, run, put, commit } = await branch(t);
+    await put("a.txt", "original\n");
+    await commit("original");
+    await run("rm", "a.txt");
+    await put("a.txt", "replacement\n");
+    const { service, reviewId } = await reviewedPending(repoRoot);
+    const changed = async () => {
+        await service.refresh(reviewId);
+        return (await service.fileHistory(reviewId)).changed;
+    };
+    await put("b.txt", "other\n");
+    assert.deepEqual(await changed(), ["b.txt"]);
+    await put("a.txt", "edited\n");
+    assert.deepEqual(await changed(), ["a.txt", "b.txt"]);
+    await rm(path.join(repoRoot, "a.txt"));
+    assert.deepEqual(await changed(), ["a.txt", "b.txt"]);
+});
+
+test("Since last review ignores staging but keeps edits and binary deletions against a changed base", async t => {
+    const { repoRoot, run, put, commit } = await branch(t);
+    await put("removed.bin", "\0first");
+    await commit("first binary");
+    await rm(path.join(repoRoot, "removed.bin"));
+    await put("staged.txt", "one line");
+    await put("edited.txt", "one line\n");
+    const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 1]);
+    await put("image.png", png);
+    const { service, reviewId } = await reviewedPending(repoRoot);
     await put("edited.txt", "one line");
     await run("add", "staged.txt", "edited.txt", "image.png");
     await service.refresh(reviewId);
@@ -106,6 +130,9 @@ test("commit filters stop at additions and do not follow a reused source or dest
     await commit("remove original");
     await put("b.txt", "untracked reuse\n");
     assert.deepEqual(await history(), []);
+    await run("add", "-N", "b.txt");
+    assert.deepEqual(await history(), []);
+    await run("rm", "--cached", "b.txt");
     await rm(path.join(repoRoot, "b.txt"));
     await put("a.txt", "replacement\n");
     await commit("replacement");

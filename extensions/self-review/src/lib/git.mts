@@ -280,14 +280,15 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
     // even when Git's content-aware diff is empty. Do not refresh the user's index.
     const uncommittedFiles: string[] = [];
     const checkContent: string[] = [];
-    let stagedPathChange = false;
+    let pathChange = false;
     let modified = 0;
     for (let i = 0; i < pending.length; i++) {
         const entry = pending[i];
         if (!entry) continue;
         const [index, worktree] = entry;
         const file = entry.slice(3);
-        if (/[ADRC]/.test(index)) stagedPathChange = true;
+        // Intent-to-add reports an addition or rename in the worktree column.
+        if (/[ADRC]/.test(entry.slice(0, 2))) pathChange = true;
         if (index === "M" || worktree === "M") modified++;
         if (index === " " && worktree === "M") checkContent.push(file);
         else uncommittedFiles.push(file);
@@ -313,7 +314,7 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
 
     // A swap appears as two modifications, but a scoped status can hide one side.
     const possibleSwap = modified > 1 || (modified === 1 && (paths?.length || exclude?.length));
-    const headPaths = baseCommit !== head && files.length && (stagedPathChange || possibleSwap)
+    const headPaths = baseCommit !== head && files.length && (pathChange || possibleSwap)
         ? await captureHeadPaths(repoRoot, head, files) : [];
     return {
         base,

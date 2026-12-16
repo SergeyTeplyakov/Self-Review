@@ -131,6 +131,17 @@ function findingFilesUnchanged(thread: ReviewThread, before: Snapshot, after: Sn
     });
 }
 
+// Capture keeps a staged deletion and an untracked replacement in that order under the same path.
+function diffsByPath(files: DiffFile[]) {
+    const groups = new Map<string, DiffFile[]>();
+    for (const file of files) {
+        const group = groups.get(file.path);
+        if (group) group.push(file);
+        else groups.set(file.path, [file]);
+    }
+    return groups;
+}
+
 async function sameFileDiff(repoRoot: string, previous: DiffFile | undefined, file: DiffFile, sameBase: boolean) {
     if (!previous) return false;
     if (previous.untracked !== file.untracked && previous.status === "added" && file.status === "added") {
@@ -938,10 +949,18 @@ export class ReviewService extends EventEmitter {
         if (!before) throw notFound(`Cannot read the last reviewed revision ${last?.revisionId}.`);
         const changed: string[] = [];
         if (before !== current) {
-            const previous = new Map(before.files.map(file => [file.path, file]));
-            for (const file of current.files) {
-                if (!await sameFileDiff(review.repoRoot, previous.get(file.path), file, before.baseCommit === current.baseCommit)) {
-                    changed.push(file.path);
+            const previous = diffsByPath(before.files);
+            for (const [path, files] of diffsByPath(current.files)) {
+                const prior = previous.get(path);
+                if (prior?.length !== files.length) {
+                    changed.push(path);
+                    continue;
+                }
+                for (const [index, file] of files.entries()) {
+                    if (!await sameFileDiff(review.repoRoot, prior[index], file, before.baseCommit === current.baseCommit)) {
+                        changed.push(path);
+                        break;
+                    }
                 }
             }
         }

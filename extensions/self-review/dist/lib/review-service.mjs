@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("7e9e9b787dddc88010a7a057a5715e0781fecc426485a53347e8dd36adecb6f1");
+__selfReviewAssertBuild("186c7ab2e5bf2390eca9a4871d5c4c7500734feb527d6681c33a1daae9d0cd47");
 // Review lifecycle: snapshots/revisions, threads, messages, delivery state, lessons.
 // Pure persistence + domain logic; agent delivery and HTTP live elsewhere.
 import { EventEmitter } from "node:events";
@@ -50,6 +50,18 @@ function findingFilesUnchanged(thread, before, after) {
         return oldFile !== undefined && newFile !== undefined && !oldFile.binary && !newFile.binary
             && isDeepStrictEqual(oldFile, newFile);
     });
+}
+// Capture keeps a staged deletion and an untracked replacement in that order under the same path.
+function diffsByPath(files) {
+    const groups = new Map();
+    for (const file of files) {
+        const group = groups.get(file.path);
+        if (group)
+            group.push(file);
+        else
+            groups.set(file.path, [file]);
+    }
+    return groups;
 }
 async function sameFileDiff(repoRoot, previous, file, sameBase) {
     if (!previous)
@@ -868,10 +880,18 @@ export class ReviewService extends EventEmitter {
             throw notFound(`Cannot read the last reviewed revision ${last?.revisionId}.`);
         const changed = [];
         if (before !== current) {
-            const previous = new Map(before.files.map(file => [file.path, file]));
-            for (const file of current.files) {
-                if (!await sameFileDiff(review.repoRoot, previous.get(file.path), file, before.baseCommit === current.baseCommit)) {
-                    changed.push(file.path);
+            const previous = diffsByPath(before.files);
+            for (const [path, files] of diffsByPath(current.files)) {
+                const prior = previous.get(path);
+                if (prior?.length !== files.length) {
+                    changed.push(path);
+                    continue;
+                }
+                for (const [index, file] of files.entries()) {
+                    if (!await sameFileDiff(review.repoRoot, prior[index], file, before.baseCommit === current.baseCommit)) {
+                        changed.push(path);
+                        break;
+                    }
                 }
             }
         }
