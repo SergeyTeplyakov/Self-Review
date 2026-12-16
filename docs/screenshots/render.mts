@@ -1064,13 +1064,31 @@ async function capture(
     await shot("lessons");
 
     // The pending scope is its own review of what is not committed yet. Switch back so the next theme starts on the full review.
-    await page.locator('#side [data-action="scope"][data-scope="pending"]').click();
-    await page.locator('#side [data-scope="pending"][aria-pressed="true"]:not([disabled])').waitFor();
+    const comparison = page.locator('#side [data-menu="comparison"]');
+    await comparison.click();
+    await page.locator('#file-menu .commit').first().click();
+    assert.match(await comparison.innerText(), /^[0-9a-f]{7}$/);
+    await comparison.click();
+    await page.locator('#file-menu [data-scope="all"]').click();
+    await nav(page, "file", "src/http/retry.ts");
+    await page.locator('#side [data-menu="filter"]').click();
+    const query = page.getByRole("searchbox", { name: "Filter files by path" });
+    await query.fill("src/**/*.ts, !client.ts");
+    assert.equal(await clientNav.count(), 0);
+    assert.equal(await retryNav.count(), 1);
+    await shot("file-filter");
+    await page.locator('#file-menu [data-action="file-clear"]').click();
+    await page.keyboard.press("Escape");
+    assert.equal(await clientNav.count(), 1);
+    await comparison.click();
+    await page.locator('#file-menu [data-scope="pending"]').click();
+    await page.locator('#side [data-menu="comparison"][title="Uncommitted changes"]:not([disabled])').waitFor();
     await nav(page, "file", "src/http/retry.ts");
     await fitHeight(page, 600);
     await shot("pending");
-    await page.locator('#side [data-action="scope"][data-scope="all"]').click();
-    await page.locator('#side [data-scope="all"][aria-pressed="true"]:not([disabled])').waitFor();
+    await comparison.click();
+    await page.locator('#file-menu [data-scope="all"]').click();
+    await page.locator('#side [data-menu="comparison"][title="All changes"]:not([disabled])').waitFor();
 
     const fitDialog = async () => {
         await page.setViewportSize({ width: WIDTH, height: 1700 });

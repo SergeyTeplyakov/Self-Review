@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("c7872058ef8f81eae75bb689dd8be58780cdd21d348c91fd3227325f762f6f45");
+__selfReviewAssertBuild("57e5edf01fbb38228a422803fa8c1dbb41c38af66b23fc21a740e9432e5ab8e2");
 // Review lifecycle: snapshots/revisions, threads, messages, delivery state, lessons.
 // Pure persistence + domain logic; agent delivery and HTTP live elsewhere.
 import { EventEmitter } from "node:events";
@@ -16,7 +16,7 @@ import { parseReviewCommand } from "../web/review-commands.mjs";
 import { checkBatchImageBudget, commentImageIds } from "./comment-images.mjs";
 import { inferRuleDestination, previewRepositoryRuleDestination, saveRepositoryRule } from "./learned-rules.mjs";
 import { pathKey, selectInstructionMapping, validateMappingPrefixes } from "./settings.mjs";
-import { readGitBlob } from "./git-process.mjs";
+import { readGitBlob, readGitBlobHashes } from "./git-process.mjs";
 import { DIFF_IMAGE_TYPES, diffImageType, MAX_IMAGE_BYTES } from "./image-format.mjs";
 export { ReviewError } from "../web/contracts.mjs";
 const errorMessage = (error) => String(error && typeof error === "object" && "message" in error ? error.message ?? error : error);
@@ -50,6 +50,61 @@ function findingFilesUnchanged(thread, before, after) {
         return oldFile !== undefined && newFile !== undefined && !oldFile.binary && !newFile.binary
             && isDeepStrictEqual(oldFile, newFile);
     });
+}
+// Capture keeps a staged deletion and an untracked replacement in that order under the same path.
+function diffsByPath(files) {
+    const groups = new Map();
+    for (const file of files) {
+        const group = groups.get(file.path);
+        if (group)
+            group.push(file);
+        else
+            groups.set(file.path, [file]);
+    }
+    return groups;
+}
+function compareFileDiff(previous, file, sameBase) {
+    if (!previous)
+        return false;
+    if (previous.untracked !== file.untracked && previous.status === "added" && file.status === "added") {
+        const [untracked, tracked] = file.untracked ? [file, previous] : [previous, file];
+        if (tracked.newMode !== "100644" || tracked.binary !== untracked.binary)
+            return false;
+        // Synthetic additions have no Git mode and use different hunk headers, but the rows include final-newline changes.
+        if (!tracked.binary)
+            return isDeepStrictEqual(tracked.hunks.flatMap(h => h.rows), untracked.hunks.flatMap(h => h.rows));
+        // Untracked images use a raw SHA-256, not the Git blob ID captured after staging.
+        const oid = tracked.imageSides?.new;
+        if (!oid || !untracked.contentHash)
+            return false;
+        return { oid, hash: untracked.contentHash };
+    }
+    if (file.binary) {
+        // The base identifies the deleted bytes only while it stays the same.
+        if (file.status !== "added" && !sameBase && !file.imageSides?.old)
+            return false;
+        if (file.status !== "deleted" && !file.contentHash && !file.imageSides?.new)
+            return false;
+    }
+    return isDeepStrictEqual(previous, file);
+}
+async function changedPaths(repoRoot, before, current) {
+    if (before === current)
+        return [];
+    const previous = diffsByPath(before.files);
+    const sameBase = before.baseCommit === current.baseCommit;
+    const images = [];
+    const comparisons = [...diffsByPath(current.files)].map(([path, files]) => {
+        const prior = previous.get(path);
+        const checks = prior?.length === files.length
+            ? files.map((file, i) => compareFileDiff(prior[i], file, sameBase)) : [false];
+        for (const check of checks)
+            if (typeof check !== "boolean")
+                images.push(check.oid);
+        return { path, checks };
+    });
+    const hashes = await readGitBlobHashes(repoRoot, images, MAX_IMAGE_BYTES);
+    return comparisons.filter(({ checks }) => checks.some(check => typeof check === "boolean" ? !check : hashes.get(check.oid) !== check.hash)).map(({ path }) => path);
 }
 function slug(value) {
     return value.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/-+/g, "-").replace(/^[-.]+|[-.]+$/g, "");
@@ -717,6 +772,7 @@ export class ReviewService extends EventEmitter {
                 baseCommit: snapshot.baseCommit,
                 upstream: snapshot.upstream,
                 uncommittedFiles: snapshot.uncommittedFiles.length,
+                ...(snapshot.headPaths && { headPaths: snapshot.headPaths }),
                 capturedAt: nowIso(),
                 ...(completion && snapshot.delivered
                     ? { delivered: { pullRequestNumber: completion.pullRequest.number, separation: snapshot.delivered } }
@@ -823,6 +879,25 @@ export class ReviewService extends EventEmitter {
         if (!snapshot)
             throw notFound(`Revision ${rev} not found for review ${reviewId}.`);
         return snapshot;
+    }
+    // Read lazily: neither the commit list nor the previous snapshot belongs on the refresh path.
+    async fileHistory(reviewId) {
+        const review = await this.getReview(reviewId);
+        const revisionId = review.currentRevisionId;
+        if (!revisionId)
+            throw notFound("No current revision for file history.");
+        const current = await this.store.readSnapshot(reviewId, revisionId);
+        if (!current || !review.git)
+            throw notFound("No current revision for file history.");
+        // Committing a local edit can advance HEAD without changing the all-scope diff.
+        const { baseCommit, headCommit, headPaths } = review.git;
+        const last = [...(review.agentReviews ?? [])].reverse().find(run => run.state === "completed");
+        const before = last && last.revisionId !== revisionId ? await this.store.readSnapshot(reviewId, last.revisionId) : current;
+        if (!before)
+            throw notFound(`Cannot read the last reviewed revision ${last?.revisionId}.`);
+        const changed = await changedPaths(review.repoRoot, before, current);
+        const commits = await this.git.branchFileHistory(review.repoRoot, baseCommit, headCommit, current.files, headPaths);
+        return { reviewId, revisionId, headCommit, headPaths, since: last?.revisionId ?? null, changed, commits };
     }
     async getDiffImage(reviewId, revisionId, filePath, side) {
         if (side !== "old" && side !== "new")

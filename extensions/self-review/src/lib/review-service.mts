@@ -15,10 +15,10 @@ import { parseReviewCommand } from "../web/review-commands.mjs";
 import { checkBatchImageBudget, commentImageIds } from "./comment-images.mjs";
 import { inferRuleDestination, previewRepositoryRuleDestination, saveRepositoryRule, type RuleDestination } from "./learned-rules.mjs";
 import { pathKey, selectInstructionMapping, validateMappingPrefixes, type SettingsService } from "./settings.mjs";
-import { readGitBlob } from "./git-process.mjs";
+import { readGitBlob, readGitBlobHashes } from "./git-process.mjs";
 import { DIFF_IMAGE_TYPES, diffImageType, MAX_IMAGE_BYTES } from "./image-format.mjs";
 export { ReviewError } from "../web/contracts.mjs";
-import type { InstructionMapping, Log, PullRequestInfo, ReviewScope, DeliveryChoice } from "../../types/contracts.js";
+import type { FileHistory, InstructionMapping, Log, PullRequestInfo, ReviewScope, DeliveryChoice } from "../../types/contracts.js";
 import type { ReviewUpdate, Store } from "./store.mjs";
 import type { DiffFile, DiffSide } from "./diff.mjs";
 
@@ -129,6 +129,54 @@ function findingFilesUnchanged(thread: ReviewThread, before: Snapshot, after: Sn
         return oldFile !== undefined && newFile !== undefined && !oldFile.binary && !newFile.binary
             && isDeepStrictEqual(oldFile, newFile);
     });
+}
+
+// Capture keeps a staged deletion and an untracked replacement in that order under the same path.
+function diffsByPath(files: DiffFile[]) {
+    const groups = new Map<string, DiffFile[]>();
+    for (const file of files) {
+        const group = groups.get(file.path);
+        if (group) group.push(file);
+        else groups.set(file.path, [file]);
+    }
+    return groups;
+}
+
+function compareFileDiff(previous: DiffFile | undefined, file: DiffFile, sameBase: boolean): boolean | { oid: string; hash: string } {
+    if (!previous) return false;
+    if (previous.untracked !== file.untracked && previous.status === "added" && file.status === "added") {
+        const [untracked, tracked] = file.untracked ? [file, previous] : [previous, file];
+        if (tracked.newMode !== "100644" || tracked.binary !== untracked.binary) return false;
+        // Synthetic additions have no Git mode and use different hunk headers, but the rows include final-newline changes.
+        if (!tracked.binary) return isDeepStrictEqual(tracked.hunks.flatMap(h => h.rows), untracked.hunks.flatMap(h => h.rows));
+        // Untracked images use a raw SHA-256, not the Git blob ID captured after staging.
+        const oid = tracked.imageSides?.new;
+        if (!oid || !untracked.contentHash) return false;
+        return { oid, hash: untracked.contentHash };
+    }
+    if (file.binary) {
+        // The base identifies the deleted bytes only while it stays the same.
+        if (file.status !== "added" && !sameBase && !file.imageSides?.old) return false;
+        if (file.status !== "deleted" && !file.contentHash && !file.imageSides?.new) return false;
+    }
+    return isDeepStrictEqual(previous, file);
+}
+
+async function changedPaths(repoRoot: string, before: Snapshot, current: Snapshot) {
+    if (before === current) return [];
+    const previous = diffsByPath(before.files);
+    const sameBase = before.baseCommit === current.baseCommit;
+    const images: string[] = [];
+    const comparisons = [...diffsByPath(current.files)].map(([path, files]) => {
+        const prior = previous.get(path);
+        const checks = prior?.length === files.length
+            ? files.map((file, i) => compareFileDiff(prior[i], file, sameBase)) : [false];
+        for (const check of checks) if (typeof check !== "boolean") images.push(check.oid);
+        return { path, checks };
+    });
+    const hashes = await readGitBlobHashes(repoRoot, images, MAX_IMAGE_BYTES);
+    return comparisons.filter(({ checks }) => checks.some(check =>
+        typeof check === "boolean" ? !check : hashes.get(check.oid) !== check.hash)).map(({ path }) => path);
 }
 
 function slug(value: string) {
@@ -803,6 +851,7 @@ export class ReviewService extends EventEmitter {
                 baseCommit: snapshot.baseCommit,
                 upstream: snapshot.upstream,
                 uncommittedFiles: snapshot.uncommittedFiles.length,
+                ...(snapshot.headPaths && { headPaths: snapshot.headPaths }),
                 capturedAt: nowIso(),
                 ...(completion && snapshot.delivered
                     ? { delivered: { pullRequestNumber: completion.pullRequest.number, separation: snapshot.delivered } }
@@ -900,6 +949,23 @@ export class ReviewService extends EventEmitter {
         const snapshot = await this.store.readSnapshot(reviewId, rev);
         if (!snapshot) throw notFound(`Revision ${rev} not found for review ${reviewId}.`);
         return snapshot;
+    }
+
+    // Read lazily: neither the commit list nor the previous snapshot belongs on the refresh path.
+    async fileHistory(reviewId: string): Promise<FileHistory> {
+        const review = await this.getReview(reviewId);
+        const revisionId = review.currentRevisionId;
+        if (!revisionId) throw notFound("No current revision for file history.");
+        const current = await this.store.readSnapshot(reviewId, revisionId);
+        if (!current || !review.git) throw notFound("No current revision for file history.");
+        // Committing a local edit can advance HEAD without changing the all-scope diff.
+        const { baseCommit, headCommit, headPaths } = review.git;
+        const last = [...(review.agentReviews ?? [])].reverse().find(run => run.state === "completed");
+        const before = last && last.revisionId !== revisionId ? await this.store.readSnapshot(reviewId, last.revisionId) : current;
+        if (!before) throw notFound(`Cannot read the last reviewed revision ${last?.revisionId}.`);
+        const changed = await changedPaths(review.repoRoot, before, current);
+        const commits = await this.git.branchFileHistory(review.repoRoot, baseCommit, headCommit, current.files, headPaths);
+        return { reviewId, revisionId, headCommit, headPaths, since: last?.revisionId ?? null, changed, commits };
     }
 
     async getDiffImage(reviewId: string, revisionId: string, filePath: string | null, side: string | null) {

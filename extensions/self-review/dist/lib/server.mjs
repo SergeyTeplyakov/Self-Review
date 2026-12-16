@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("c7872058ef8f81eae75bb689dd8be58780cdd21d348c91fd3227325f762f6f45");
+__selfReviewAssertBuild("57e5edf01fbb38228a422803fa8c1dbb41c38af66b23fc21a740e9432e5ab8e2");
 // Per-canvas-instance loopback HTTP server: static UI + JSON API + SSE change feed.
 // Bound to 127.0.0.1 on an ephemeral port; every /api call needs the per-instance token,
 // and POSTs need it as a header (cross-origin pages cannot set it without a preflight we never answer).
@@ -36,6 +36,7 @@ const STATIC = {
     "/markdown-inline.mjs": ["markdown-inline.mjs", "text/javascript; charset=utf-8"],
     "/thread-view.mjs": ["thread-view.mjs", "text/javascript; charset=utf-8"],
     "/file-stats-view.mjs": ["file-stats-view.mjs", "text/javascript; charset=utf-8"],
+    "/file-tree-view.mjs": ["file-tree-view.mjs", "text/javascript; charset=utf-8"],
 };
 const ASSET_FILES = [...new Set(Object.values(STATIC).map(([file]) => file))];
 const ASSET_DEBOUNCE_MS = 250;
@@ -379,6 +380,9 @@ export async function startReviewServer({ instanceId, getReviewId, service, deli
             }
             if (parts[0] === "snapshot" && parts.length === 2) {
                 return send(res, 200, await service.getSnapshot(reviewId, parts[1]));
+            }
+            if (parts[0] === "file-history" && parts.length === 1) {
+                return send(res, 200, await service.fileHistory(reviewId));
             }
             if (parts[0] === "content" && parts.length === 2) {
                 return send(res, 200, await service.getRevisionContent(reviewId, parts[1], url.searchParams.get("path")));

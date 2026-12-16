@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("c7872058ef8f81eae75bb689dd8be58780cdd21d348c91fd3227325f762f6f45");
+__selfReviewAssertBuild("57e5edf01fbb38228a422803fa8c1dbb41c38af66b23fc21a740e9432e5ab8e2");
 // Read-only git access for capturing review snapshots. Never mutates the repository:
 // GIT_OPTIONAL_LOCKS=0 keeps diff/status from rewriting the index.
 import { allFinished, readGitBlobPrefixes, runGit } from "./git-process.mjs";
@@ -259,12 +259,19 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
     // even when Git's content-aware diff is empty. Do not refresh the user's index.
     const uncommittedFiles = [];
     const checkContent = [];
+    let pathChange = false;
+    let modified = 0;
     for (let i = 0; i < pending.length; i++) {
         const entry = pending[i];
         if (!entry)
             continue;
         const [index, worktree] = entry;
         const file = entry.slice(3);
+        // Intent-to-add reports an addition or rename in the worktree column.
+        if (/[ADRC]/.test(entry.slice(0, 2)))
+            pathChange = true;
+        if (index === "M" || worktree === "M")
+            modified++;
         if (index === " " && worktree === "M")
             checkContent.push(file);
         else
@@ -290,10 +297,15 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
         }
         uncommittedFiles.push(...checkContent.filter((file) => diffPaths.has(file) || gitlinks.has(file)));
     }
+    // A swap appears as two modifications, but a scoped status can hide one side.
+    const possibleSwap = modified > 1 || (modified === 1 && (paths?.length || exclude?.length));
+    const headPaths = baseCommit !== head && files.length && (pathChange || possibleSwap)
+        ? await captureHeadPaths(repoRoot, head, files) : [];
     return {
         base,
         baseCommit,
         headCommit: head,
+        ...(headPaths.length ? { headPaths } : {}),
         branch,
         upstream,
         uncommittedFiles,
@@ -304,6 +316,173 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
 }
 const OBJECT_ONLY = { GIT_NO_LAZY_FETCH: "1" };
 const FULL_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const HISTORY_FLAGS = ["--no-color", "--no-ext-diff", "--no-textconv", "--break-rewrites", "--find-renames", "--name-status", "-z"];
+async function captureHeadPaths(repoRoot, head, files) {
+    const { stdout } = await runGit(repoRoot, ["diff", ...HISTORY_FLAGS, head, "--"], { env: OBJECT_ONLY });
+    const fields = stdout.split("\0");
+    const visible = new Set(files.map(file => file.path));
+    const untracked = new Set(files.filter(file => file.untracked).map(file => file.path));
+    const paths = [];
+    for (let i = 0; fields[i];) {
+        const status = fields[i++];
+        const source = fields[i++];
+        if (status.startsWith("R")) {
+            const target = fields[i++];
+            if (visible.has(target))
+                paths.push([target, source]);
+        }
+        else if (status === "A" && visible.has(source))
+            paths.push([source, null]);
+        // git rm --cached leaves a visible untracked file and a deletion relative to HEAD.
+        else if (status === "D" && untracked.has(source))
+            paths.push([source, source]);
+    }
+    return paths;
+}
+// Read every name before moving any: two renames in the same commit can swap paths.
+function traceFileChanges(fields, start, current, direction) {
+    const paths = new Set();
+    const removed = [];
+    const moved = new Map();
+    let next = start;
+    while (fields[next]) {
+        const status = fields[next++].trim();
+        const source = fields[next++];
+        const renamed = status.startsWith("R");
+        const target = renamed ? fields[next++] : source;
+        if (!source || !target)
+            throw new Error("Missing path in Git file history.");
+        const name = direction === "forward" ? source : target;
+        const destinations = current.get(name);
+        if (!destinations)
+            continue;
+        for (const path of destinations)
+            paths.add(path);
+        if (renamed || status === (direction === "forward" ? "D" : "A"))
+            removed.push(name);
+        if (renamed)
+            moved.set(direction === "forward" ? target : source, destinations);
+    }
+    for (const name of removed)
+        current.delete(name);
+    for (const [source, destinations] of moved)
+        current.set(source, destinations);
+    return { next, paths };
+}
+function remember(pending, oid, paths) {
+    const existing = pending.get(oid);
+    if (!existing) {
+        pending.set(oid, paths);
+        return;
+    }
+    for (const [name, destinations] of paths) {
+        const previous = existing.get(name);
+        if (previous !== destinations)
+            existing.set(name, previous ? new Set([...previous, ...destinations]) : destinations);
+    }
+}
+async function traceHistory(head, tracked, fields, diff, children) {
+    const pending = new Map([[head, tracked]]);
+    // Reuse the same diffs for the forward walk. Only the first-parent diff describes the merge's own changes.
+    const link = (parent, child) => {
+        if (!children)
+            return;
+        const edges = children.get(parent) ?? [];
+        edges.push(child);
+        children.set(parent, edges);
+    };
+    const commits = [];
+    // An extra NUL starts a commit. Git prefixes the first status, not the path, with a newline.
+    for (let i = 0; i < fields.length - 1;) {
+        if (fields[i++] !== "" || !FULL_OID.test(fields[i]))
+            throw new Error("Invalid Git file history.");
+        const oid = fields[i++];
+        const parents = fields[i++].split(" ").filter(Boolean);
+        if (!parents.every(parent => FULL_OID.test(parent)))
+            throw new Error("Invalid Git file history parents.");
+        const subject = fields[i++];
+        const current = pending.get(oid);
+        if (!current)
+            throw new Error("Missing child mapping in Git file history.");
+        pending.delete(oid);
+        // A merge may add a file relative to one parent that already exists on
+        // the other. Keep ancestry separate until the two walks meet again.
+        for (const parent of parents.slice(1)) {
+            const other = new Map(current);
+            const delta = await diff(parent, oid);
+            traceFileChanges(delta, 0, other, "backward");
+            link(parent, { oid, fields: delta, start: 0 });
+            remember(pending, parent, other);
+        }
+        const { next, paths } = traceFileChanges(fields, i, current, "backward");
+        if (parents.length) {
+            link(parents[0], { oid, fields, start: i, paths });
+            remember(pending, parents[0], current);
+        }
+        i = next;
+        commits.push({ oid, subject, paths });
+    }
+    return { commits, boundaries: pending };
+}
+// Surviving files have a working-tree name. Deletions only have a base name, so follow them in the other direction.
+export async function branchFileHistory(repoRoot, base, head, files, headPaths) {
+    if (base === head || !files.length)
+        return [];
+    if (!FULL_OID.test(base) || !FULL_OID.test(head))
+        throw new Error("Expected full Git object IDs for file history.");
+    const diff = async (parent, oid) => (await runGit(repoRoot, ["diff", ...HISTORY_FLAGS, parent, oid, "--"], { env: OBJECT_ONLY })).stdout.split("\0");
+    const log = async (...range) => (await runGit(repoRoot, [
+        "log", ...HISTORY_FLAGS, "--no-show-signature", "--no-notes", "--date-order", "--diff-merges=first-parent",
+        "--format=%x00%H%x00%P%x00%s", ...range, "--",
+    ], { env: OBJECT_ONLY })).stdout.split("\0");
+    const fields = await log(`${base}..${head}`);
+    const tracked = new Map();
+    const deleted = new Map();
+    const capturedNames = new Map(headPaths);
+    for (const file of files) {
+        if (file.status === "deleted") {
+            deleted.set(file.path, new Set([file.path]));
+        }
+        else {
+            const name = capturedNames.get(file.path);
+            if (name === null || (file.untracked && name === undefined))
+                continue;
+            tracked.set(name ?? file.path, new Set([file.path]));
+        }
+    }
+    const children = deleted.size ? new Map() : undefined;
+    const { commits, boundaries } = await traceHistory(head, tracked, fields, diff, children);
+    if (children) {
+        const pending = new Map([[base, deleted]]);
+        // Parents outside base..head are entry points for older side branches. Walk the intervening
+        // commits, not a net diff: a path may have been deleted and independently re-added on base.
+        for (const fork of boundaries.keys()) {
+            if (fork === base)
+                continue;
+            const ancestry = await log("--ancestry-path", `${fork}..${base}`);
+            const older = await traceHistory(base, new Map(deleted), ancestry, diff);
+            const names = older.boundaries.get(fork);
+            if (names?.size)
+                pending.set(fork, names);
+        }
+        for (const oid of [...pending.keys(), ...commits.map(commit => commit.oid).reverse()]) {
+            const current = pending.get(oid);
+            if (!current)
+                continue;
+            pending.delete(oid);
+            const edges = children.get(oid) ?? [];
+            for (const [index, child] of edges.entries()) {
+                const names = index === edges.length - 1 ? current : new Map(current);
+                const { paths } = traceFileChanges(child.fields, child.start, names, "forward");
+                for (const path of paths)
+                    child.paths?.add(path);
+                if (names.size)
+                    remember(pending, child.oid, names);
+            }
+        }
+    }
+    return commits.filter(commit => commit.paths.size).map(commit => ({ ...commit, paths: [...commit.paths] }));
+}
 async function readUpstream(repoRoot) {
     const up = await runGit(repoRoot, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], { allowFail: true });
     if (!up.ok || !up.stdout.trim())
