@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("b2216857bc762b1c54eaeb6ce638e8d2ae98c788d626b0eb2d3bfd8db7130a81");
+__selfReviewAssertBuild("068171cab93a6b0b53456150cc3ad9c7e6daef50c3fc7b504150c1d58ef847fe");
 // Reads what the host records in a session's own event log (AI-credit usage, working time, and whether its
 // process has shut down), so review sub-sessions can be costed, timed and verified whether or not they load this extension.
 import { createReadStream } from "node:fs";

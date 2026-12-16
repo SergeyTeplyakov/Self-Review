@@ -1,6 +1,22 @@
 import type {
-    FindingMetadata, Lesson, ReviewAnchor, ReviewMessage, ReviewThread, ThreadKind, ThreadStatus,
+    DiffSide, FindingMetadata, Lesson, ReviewAnchor, ReviewMessage, ReviewThread, ThreadKind, ThreadStatus,
 } from "../../types/review.js";
+
+// Row indices change between the compact and full diff. The side and final line
+// identify the same draft in both views, including ranges ending on the same row.
+export function lineDraftRows(
+    path: string, selectedKey: string,
+    contexts: ReadonlyMap<string, { kind?: ThreadKind; path?: string; side?: DiffSide; endLine?: number }>,
+    hasDraft: (key: string) => boolean,
+) {
+    const rows = new Map<string, string[]>();
+    for (const [key, context] of contexts) {
+        if (key === selectedKey || context.kind !== "line" || context.path !== path || !context.side || !context.endLine || !hasDraft(key)) continue;
+        const row = `${context.side}:${context.endLine}`;
+        rows.set(row, [...rows.get(row) ?? [], key]);
+    }
+    return rows;
+}
 
 export interface DiscussionCounts {
     total: number;

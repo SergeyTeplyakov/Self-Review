@@ -1,3 +1,15 @@
+// Row indices change between the compact and full diff. The side and final line
+// identify the same draft in both views, including ranges ending on the same row.
+export function lineDraftRows(path, selectedKey, contexts, hasDraft) {
+    const rows = new Map();
+    for (const [key, context] of contexts) {
+        if (key === selectedKey || context.kind !== "line" || context.path !== path || !context.side || !context.endLine || !hasDraft(key))
+            continue;
+        const row = `${context.side}:${context.endLine}`;
+        rows.set(row, [...rows.get(row) ?? [], key]);
+    }
+    return rows;
+}
 const LESSON_STATUS_TITLES = {
     proposed: "Proposed by Copilot and not saved yet.",
     saved: "Saved as a guideline for future work.",

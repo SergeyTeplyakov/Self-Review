@@ -7,8 +7,9 @@ import { agentReviewsView, FINDING_SEVERITIES, findingApproval, isActiveAgentRun
 import { agentRunView, CRITICALITY_LABELS, FIX_POLICY_LABELS, isAgentRunFilter } from "./agent-run-view.mjs";
 import { agentRunModelsHtml, setAgentRunModel } from "./agent-run-models.mjs";
 import { fileStatView } from "./file-stats-view.mjs";
+import { IMAGE_SIDE_LABELS, imageFailureView } from "./image-diff-view.mjs";
 import { comparisonView, emptyFilters, fileTreeView, isFileHistory, isHeadPaths, lastCompletedReview } from "./file-tree-view.mjs";
-import { categoryLabel, discussionCountView, lessonStatus, lessonStatusTitle, lineLabel, locationLabel as locLabel, sidebarCounts, sumDiscussionCounts, threadView, } from "./thread-view.mjs";
+import { categoryLabel, discussionCountView, lessonStatus, lessonStatusTitle, lineDraftRows, lineLabel, locationLabel as locLabel, sidebarCounts, sumDiscussionCounts, threadView, } from "./thread-view.mjs";
 import { closingCodeRun, closingInlineDelimiter, MD_RENDER_DESTINATION, MD_RENDER_TOKENS } from "./markdown-inline.mjs";
 function isRecord(value) {
     return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -1106,6 +1107,12 @@ function connect() {
     const es = new EventSource(`/api/events?t=${encodeURIComponent(TOKEN)}`);
     es.addEventListener("refresh", (event) => onRefreshProgress(event));
     es.addEventListener("hello", (event) => {
+        // A reconnect can restore access to the same revision without a snapshot change.
+        for (const [key, entry] of state.images) {
+            if ((entry.status === "failed" && entry.interrupted) || (entry.status === "loading" && state.connection === "lost")) {
+                state.images.delete(key);
+            }
+        }
         state.connection = "open";
         const payload = JSON.parse(event.data);
         state.busy = isRecord(payload) && typeof payload.busy === "boolean" ? payload.busy : null;
@@ -1258,6 +1265,17 @@ function selectionRange(file, sel) {
     const key = side === "old" ? "o" : "n";
     const nums = rows.map((r) => r[key]).filter((v) => v != null);
     return { side, startLine: Math.min(...nums), endLine: Math.max(...nums) };
+}
+function lineComposerKey(path, range) {
+    return `line:${path}:${range.side}:${range.startLine}-${range.endLine}`;
+}
+function clearMatchingSelection(key) {
+    const sel = state.selection;
+    if (!sel || !key.startsWith("line:"))
+        return;
+    const file = displayFile(sel.path);
+    if (file && key === lineComposerKey(sel.path, selectionRange(file, sel)))
+        state.selection = null;
 }
 const fileOf = (p) => state.snapshot?.files.find((f) => f.path === p) ?? null;
 // ADO parity: selecting a file shows the whole file (changes inline); folders show diffs only.
@@ -3668,10 +3686,15 @@ function pinComposers() {
         }
         const sel = state.selection;
         const hunk = sel?.path === file.path ? file.hunks[sel.hunk] : undefined;
-        if (d.kind !== "line" || !sel || !hunk?.rows[sel.to])
+        if (d.kind !== "line")
+            return {};
+        const line = d.key && composerContexts.get(d.key)?.line;
+        if (line)
+            return { line };
+        if (!sel || !hunk?.rows[sel.to])
             return {};
         const range = selectionRange(file, sel);
-        return d.key === `line:${file.path}:${range.side}:${range.startLine}-${range.endLine}` ? { line: linePlace(file.hunks, sel.hunk, sel.to, diffBase()) } : {};
+        return d.key === lineComposerKey(file.path, range) ? { line: linePlace(file.hunks, sel.hunk, sel.to, diffBase()) } : {};
     };
     const pin = (key, options) => {
         if (pinnedComposers.has(key))
@@ -3713,7 +3736,7 @@ function pinComposers() {
         const pinnedKey = pin(d.key, {
             kind: d.kind, path: d.path, side: d.side === "old" ? "old" : "new",
             startLine: d.start ? Number(d.start) : undefined, endLine: d.end ? Number(d.end) : undefined, revisionId: d.revision,
-            label: box.querySelector(".label")?.textContent ?? "Comment on original selection", alwaysOpen: true,
+            label: composerContexts.get(d.key)?.label ?? box.querySelector(".label")?.textContent ?? "Comment on original selection", alwaysOpen: true,
             ...place(d),
         });
         if (pinnedKey) {
@@ -3728,7 +3751,7 @@ function pinComposers() {
     state.selection = null;
     persistPinnedComposers();
 }
-function composerHtml(key, { label, placeholder, kind, path, side, startLine, endLine, alwaysOpen, revisionId, }, composerView) {
+function composerHtml(key, { label, placeholder, kind, path, side, startLine, endLine, alwaysOpen, revisionId, resumed, line, }, composerView) {
     const draft = composerView?.draft ?? getDraft(key);
     const images = composerView?.imageIds ?? getDraftImages(key);
     const uploading = composerView?.uploading ?? imageUploads.has(key);
@@ -3740,7 +3763,7 @@ function composerHtml(key, { label, placeholder, kind, path, side, startLine, en
     const open = composerView?.open ?? (alwaysOpen || state.open.has(key) || Boolean(draft) || Boolean(images.length) || Boolean(p) || uploading);
     const composerRevisionId = revisionId ?? composerView?.revisionId ?? state.review?.currentRevisionId ?? undefined;
     if (open && (kind === "line" || kind === "change" || kind === "file") && !pinnedComposers.has(key)) {
-        composerContexts.set(key, { label, placeholder, kind, path, side, startLine, endLine, alwaysOpen: true, revisionId: composerRevisionId });
+        composerContexts.set(key, { label, placeholder, kind, path, side, startLine, endLine, alwaysOpen: true, revisionId: composerRevisionId, line });
     }
     const data = [
         `data-key="${esc(key)}"`,
@@ -3759,14 +3782,14 @@ function composerHtml(key, { label, placeholder, kind, path, side, startLine, en
             + `<button class="primary" data-action="submit" data-key="${k}" data-draft="1" title="Hold this comment as a draft until you submit the review"${disabled ? " disabled" : ""}>${p?.sending ? "Saving…" : "Add to review"}</button>`
         : `<button class="primary" data-action="submit" data-key="${k}"${disabled ? " disabled" : ""}>${p?.sending ? "Sending…" : "Comment"}</button>`;
     return `<div class="composer${open ? " open" : ""}" ${data}>`
-        + (label ? `<div class="label">${esc(label)}</div>` : "")
+        + (label ? `<div class="label">${resumed ? `<span class="delivery draft">Draft</span> ` : ""}${esc(label)}</div>` : "")
         + `<textarea data-composer="${k}" rows="1" placeholder="${esc(placeholder ?? "Write a comment…")}" ${p?.sending ? "disabled" : ""}>${draftHtml}</textarea>`
         + `<div class="review-commands" role="group" aria-label="Review commands" hidden></div>`
         + imagesHtml(images, key, Boolean(p?.sending))
         + (uploading ? `<div class="muted" role="status">Attaching image…</div>` : "")
         + (p?.error ? `<div class="err">${esc(p.error)}</div>` : "")
         + `<div class="bar"><span class="hint">/ for commands · Ctrl+Enter to ${batching ? "add to review" : "send"} · Esc to cancel${/^win/i.test(globalThis.navigator?.platform ?? "") ? " · Win+H for dictation" : ""}</span>`
-        + `<button data-action="cancel" data-key="${k}">Cancel</button>`
+        + `<button data-action="cancel" data-key="${k}">${resumed ? "Discard" : "Cancel"}</button>`
         + `${buttons}</div>`
         + `</div>`;
 }
@@ -4306,11 +4329,9 @@ function lessonsView() {
     return `<h2>Lessons learned (${lessons.length})</h2><table class="lessons-table"><thead><tr><th>Scope</th><th>Status</th><th>Rule</th><th>Saved to</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 const IMAGE_SIDES = ["old", "new"];
-const IMAGE_SIDE_LABELS = { old: "Before", new: "After" };
 const IMAGE_MODES = ["2-up", "swipe", "onion"];
 const IMAGE_MODE_LABELS = { "2-up": "2-up", swipe: "Swipe", onion: "Onion skin" };
 const DEFAULT_IMAGE_VIEW = { mode: "2-up", split: 50, opacity: 50 };
-const IMAGE_UNAVAILABLE = "Preview unavailable: the image may have changed since this revision, be unsupported, or exceed 2 MB. Refresh to compare the latest version.";
 // Start fetching an image this far before its block scrolls into view.
 const IMAGE_PREFETCH_MARGIN = "600px";
 let imageObserver = null;
@@ -4353,6 +4374,39 @@ function readDataUrl(blob) {
         reader.readAsDataURL(blob);
     });
 }
+async function fetchImage(revisionId, reviewId, path, side) {
+    let blob;
+    try {
+        const query = new URLSearchParams({ review: reviewId, path, side });
+        const response = await fetch(`/api/diff-image/${encodeURIComponent(revisionId)}?${query}`, { headers: { "X-MR-Token": TOKEN } });
+        if (!response.ok) {
+            if (response.status === 403)
+                return { status: "failed", reason: "Access denied. Reopen the canvas." };
+            const body = response.status === 404 ? await response.json().catch(() => null) : null;
+            const reason = isRecord(body) && isRecord(body.error) && typeof body.error.message === "string"
+                ? body.error.message : `The provider could not serve the image (HTTP ${response.status}).`;
+            return { status: "failed", reason };
+        }
+        blob = await response.blob();
+    }
+    catch {
+        return { status: "failed", interrupted: true, reason: "Could not reach the review provider. Refresh or reopen the canvas." };
+    }
+    let url;
+    try {
+        // A same-origin blob: SVG opened in its own tab would run scripts as this page; a data: URL has an opaque origin.
+        url = blob.type === "image/svg+xml" ? await readDataUrl(blob) : URL.createObjectURL(blob);
+        const image = new Image();
+        image.src = url;
+        await image.decode();
+        return { status: "ready", url, size: blob.size, width: image.naturalWidth, height: image.naturalHeight };
+    }
+    catch {
+        if (url?.startsWith("blob:"))
+            URL.revokeObjectURL(url);
+        return { status: "failed", reason: "The browser could not decode the image." };
+    }
+}
 async function loadImage(path, side, oid) {
     const revisionId = state.snapshot?.revisionId;
     const reviewId = state.review?.reviewId;
@@ -4361,25 +4415,7 @@ async function loadImage(path, side, oid) {
         return;
     const loading = { status: "loading" };
     state.images.set(key, loading);
-    let loaded = { status: "failed" };
-    try {
-        const query = new URLSearchParams({ review: reviewId, path, side });
-        const response = await fetch(`/api/diff-image/${encodeURIComponent(revisionId)}?${query}`, { headers: { "X-MR-Token": TOKEN } });
-        if (!response.ok)
-            throw new Error(`${response.status} ${response.statusText}`);
-        const blob = await response.blob();
-        // A same-origin blob: SVG opened in its own tab would run scripts as this page; a data: URL has an opaque origin.
-        const url = blob.type === "image/svg+xml" ? await readDataUrl(blob) : URL.createObjectURL(blob);
-        loaded = { status: "ready", url, width: 0, height: 0, size: blob.size };
-        const image = new Image();
-        image.src = url;
-        await image.decode();
-        loaded = { ...loaded, width: image.naturalWidth, height: image.naturalHeight };
-    }
-    catch {
-        revokeImageUrl(loaded);
-        loaded = { status: "failed" };
-    }
+    const loaded = await fetchImage(revisionId, reviewId, path, side);
     // The review, revision or path moved on while this image loaded.
     if (state.images.get(key) !== loading) {
         revokeImageUrl(loaded);
@@ -4448,7 +4484,8 @@ function imageDiffHtml(file) {
     const entries = sides.map(entryOf);
     const attrs = `class="image-diff" data-image-path="${path}"${entries.some((entry) => !entry) ? " data-image-pending" : ""}`;
     if (entries.every((entry) => entry?.status === "failed")) {
-        const message = file.binary ? `${file.note ?? "Binary file not shown."} ${IMAGE_UNAVAILABLE}` : IMAGE_UNAVAILABLE;
+        const reason = imageFailureView(sides, entryOf);
+        const message = file.binary ? `${file.note ?? "Binary file not shown."} ${reason}` : reason;
         return `<div ${attrs}><div class="card muted">${esc(message)}</div></div>`;
     }
     const image = (side, style = "") => {
@@ -4468,7 +4505,7 @@ function imageDiffHtml(file) {
         const figures = sides.map((side) => {
             const entry = entryOf(side);
             const body = entry?.status === "ready" ? image(side)
-                : `<p class="muted">${entry?.status === "failed" ? esc(IMAGE_UNAVAILABLE) : "Loading preview…"}</p>`;
+                : `<p class="muted">${entry?.status === "failed" ? esc(imageFailureView([side], entryOf)) : "Loading preview…"}</p>`;
             const meta = entry?.status === "ready" ? ` <span class="image-meta">${esc(imageMeta(entry))}</span>` : "";
             return `<figure><figcaption class="${side}">${IMAGE_SIDE_LABELS[side]}${meta}</figcaption><div class="image-stage">${body}</div></figure>`;
         });
@@ -4569,6 +4606,10 @@ function fileView(file, { stacked = false, folded = false, counts } = {}, contex
     }
     const sel = state.selection?.path === file.path ? state.selection : null;
     const selRange = sel ? selectionRange(file, sel) : null;
+    const lineKey = selRange ? lineComposerKey(file.path, selRange) : "";
+    const active = document.activeElement;
+    const drafts = lineDraftRows(file.path, lineKey, composerContexts, key => Boolean(getDraft(key) || getDraftImages(key).length || imageUploads.has(key) || state.pending.has(key)
+        || (active instanceof HTMLTextAreaElement && active.dataset.composer === key)));
     const syntax = highlightFile(file);
     html.push(`<div class="diff${file.full ? " full" : ""}">`);
     file.hunks.forEach((hunk, h) => {
@@ -4601,11 +4642,12 @@ function fileView(file, { stacked = false, folded = false, counts } = {}, contex
             }
             const rowThreads = placed.get(`r${h}:${i}`) ?? [];
             const rowPinned = pinnedHtml(`r${h}:${i}`);
+            const rowDrafts = drafts.size ? drafts.get(row.t === "del" ? `old:${row.o}` : `new:${row.n}`) : undefined;
             const composerHere = Boolean(sel && selRange && !state.dragging && sel.hunk === h && sel.to === i);
-            if (rowThreads.length || rowPinned || (composerHere && selRange)) {
-                const lineKey = composerHere && selRange ? `line:${file.path}:${selRange.side}:${selRange.startLine}-${selRange.endLine}` : "";
+            if (rowThreads.length || rowPinned || rowDrafts || (composerHere && selRange)) {
                 html.push(`<tr class="inline"><td colspan="4">${rowThreads.map((t) => threadHtml(t, context)).join("")}${rowPinned}`
-                    + (composerHere && selRange ? `<div class="thread">${composerHtml(lineKey, { kind: "line", path: file.path, side: selRange.side, startLine: selRange.startLine, endLine: selRange.endLine, label: `Comment on ${selRange.side === "old" ? "old " : ""}${lineLabel(selRange)}`, alwaysOpen: true })}</div>` : "")
+                    + (rowDrafts ?? []).map(key => `<div class="thread">${composerHtml(key, { ...composerContexts.get(key), resumed: true })}</div>`).join("")
+                    + (composerHere && selRange ? `<div class="thread">${composerHtml(lineKey, { kind: "line", path: file.path, ...selRange, line: composerContexts.get(lineKey)?.line ?? linePlace(file.hunks, h, i, diffBase()), label: `Comment on ${selRange.side === "old" ? "old " : ""}${lineLabel(selRange)}`, alwaysOpen: true })}</div>` : "")
                     + `</td></tr>`);
             }
         });
@@ -4745,8 +4787,7 @@ function closeComposer(key, discard) {
     state.open.delete(key);
     state.pending.delete(key);
     persistPinnedComposers();
-    if (key.startsWith("line:"))
-        state.selection = null;
+    clearMatchingSelection(key);
     if (document.activeElement instanceof HTMLElement && document.activeElement.dataset.composer === key)
         document.activeElement.blur();
     render();
@@ -4812,8 +4853,7 @@ async function submit(key, draft = defaultDraft()) {
         state.pending.delete(sentKey);
         state.open.delete(sentKey);
         persistPinnedComposers();
-        if (sentKey.startsWith("line:"))
-            state.selection = null;
+        clearMatchingSelection(sentKey);
         if (document.activeElement instanceof HTMLElement)
             document.activeElement.blur();
         await loadState();
@@ -5761,7 +5801,7 @@ function onMouseUp() {
         return;
     const r = selectionRange(file, selection);
     render();
-    focusComposer(`line:${file.path}:${r.side}:${r.startLine}-${r.endLine}`);
+    focusComposer(lineComposerKey(file.path, r));
 }
 // ---------- Boot ----------
 document.addEventListener("click", onClick);

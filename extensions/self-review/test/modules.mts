@@ -31,6 +31,7 @@ const agentRunModelsModule = await loadModule<typeof import("../src/web/agent-ru
 const markdownInlineModule = await loadModule<typeof import("../src/web/markdown-inline.mjs")>("../dist/web/markdown-inline.mjs");
 const threadViewModule = await loadModule<typeof import("../src/web/thread-view.mjs")>("../dist/web/thread-view.mjs");
 const fileStatsViewModule = await loadModule<typeof import("../src/web/file-stats-view.mjs")>("../dist/web/file-stats-view.mjs");
+const imageDiffViewModule = await loadModule<typeof import("../src/web/image-diff-view.mjs")>("../dist/web/image-diff-view.mjs");
 const fileTreeViewModule = await loadModule<typeof import("../src/web/file-tree-view.mjs")>("../dist/web/file-tree-view.mjs");
 const completionGuidance = await loadModule<typeof import("../src/lib/completion-guidance.mjs")>("../dist/lib/completion-guidance.mjs");
 const reviewWatcher = await loadModule<typeof import("../src/lib/review-watcher.mjs")>("../dist/lib/review-watcher.mjs");
@@ -83,6 +84,7 @@ export const rendererModuleExports: Readonly<Record<string, Readonly<Record<stri
     "./markdown-inline.mjs": markdownInlineModule,
     "./thread-view.mjs": threadViewModule,
     "./file-stats-view.mjs": fileStatsViewModule,
+    "./image-diff-view.mjs": imageDiffViewModule,
     "./file-tree-view.mjs": fileTreeViewModule,
 };
 export const { completionHooks, COMPLETION_REVIEW_GUIDANCE } = completionGuidance;
