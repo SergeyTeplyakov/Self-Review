@@ -325,7 +325,8 @@ const FULL_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 type FileDestinations = Map<string, ReadonlySet<string>>;
 
 // Read every name before moving any: two renames in the same commit can swap paths.
-function traceFileChanges(fields: string[], start: number, current: FileDestinations, direction: "forward" | "backward") {
+function traceFileChanges(fields: string[], start: number, current: FileDestinations, direction: "forward" | "backward",
+    untracked?: ReadonlySet<string>) {
     const paths = new Set<string>();
     const removed: string[] = [];
     const moved: FileDestinations = new Map();
@@ -336,6 +337,9 @@ function traceFileChanges(fields: string[], start: number, current: FileDestinat
         const renamed = status.startsWith("R");
         const target = renamed ? fields[next++] : source;
         if (!source || !target) throw new Error("Missing path in Git file history.");
+        // git rm --cached leaves a visible untracked file and a deletion relative to HEAD.
+        // A name reused after a committed deletion has no such local deletion.
+        if (status === "D" && untracked?.has(source)) moved.set(source, new Set([source]));
         const name = direction === "forward" ? source : target;
         const destinations = current.get(name);
         if (!destinations) continue;
@@ -416,12 +420,16 @@ export async function branchFileHistory(repoRoot: string, base: string, head: st
     const [local, fields] = await allFinished([diff(head), log(`${base}..${head}`)]);
     const tracked: FileDestinations = new Map();
     const deleted: FileDestinations = new Map();
+    const untracked = new Set<string>();
     for (const file of files) {
-        if (file.untracked) continue;
+        if (file.untracked) {
+            untracked.add(file.path);
+            continue;
+        }
         const names = file.status === "deleted" ? deleted : tracked;
         names.set(file.path, new Set([file.path]));
     }
-    traceFileChanges(local, 0, tracked, "backward");
+    traceFileChanges(local, 0, tracked, "backward", untracked);
     const children = deleted.size ? new Map<string, Child[]>() : undefined;
     const { commits, boundaries } = await traceHistory(head, tracked, fields, diff, children);
     if (children) {

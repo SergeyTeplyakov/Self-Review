@@ -82,18 +82,24 @@ test("commit filters follow staged and chained renames through a merge and path 
 });
 
 test("commit filters stop at additions and do not follow a reused source or destination", async t => {
-    const { run, put, commit, history } = await branch(t);
+    const { repoRoot, run, put, commit, history } = await branch(t);
     await put("a.txt", "original\n");
     await commit("add original");
     await run("mv", "a.txt", "b.txt");
     await commit("rename original");
     await run("rm", "-q", "b.txt");
     await commit("remove original");
+    await put("b.txt", "untracked reuse\n");
+    assert.deepEqual(await history(), []);
+    await rm(path.join(repoRoot, "b.txt"));
     await put("a.txt", "replacement\n");
     await commit("replacement");
     assert.deepEqual(await history(), [["replacement", ["a.txt"]]]);
     await run("mv", "a.txt", "b.txt");
     await commit("move replacement");
+    assert.deepEqual(await history(), [["move replacement", ["b.txt"]], ["replacement", ["b.txt"]]]);
+    await run("rm", "--cached", "b.txt");
+    await put("a.txt", "untracked reuse\n");
     assert.deepEqual(await history(), [["move replacement", ["b.txt"]], ["replacement", ["b.txt"]]]);
 });
 

@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("dcfa6b1428ece3ba2c60a054b67859e521caa6dfbff40896e6eb685de522e1f8");
+__selfReviewAssertBuild("41bd45675a8bbd7e23224373660b0707cba345d4681f140022bc6d1715972789");
 // Read-only git access for capturing review snapshots. Never mutates the repository:
 // GIT_OPTIONAL_LOCKS=0 keeps diff/status from rewriting the index.
 import { allFinished, readGitBlobPrefixes, runGit } from "./git-process.mjs";
@@ -305,7 +305,7 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
 const OBJECT_ONLY = { GIT_NO_LAZY_FETCH: "1" };
 const FULL_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 // Read every name before moving any: two renames in the same commit can swap paths.
-function traceFileChanges(fields, start, current, direction) {
+function traceFileChanges(fields, start, current, direction, untracked) {
     const paths = new Set();
     const removed = [];
     const moved = new Map();
@@ -317,6 +317,10 @@ function traceFileChanges(fields, start, current, direction) {
         const target = renamed ? fields[next++] : source;
         if (!source || !target)
             throw new Error("Missing path in Git file history.");
+        // git rm --cached leaves a visible untracked file and a deletion relative to HEAD.
+        // A name reused after a committed deletion has no such local deletion.
+        if (status === "D" && untracked?.has(source))
+            moved.set(source, new Set([source]));
         const name = direction === "forward" ? source : target;
         const destinations = current.get(name);
         if (!destinations)
@@ -404,13 +408,16 @@ export async function branchFileHistory(repoRoot, base, head, files) {
     const [local, fields] = await allFinished([diff(head), log(`${base}..${head}`)]);
     const tracked = new Map();
     const deleted = new Map();
+    const untracked = new Set();
     for (const file of files) {
-        if (file.untracked)
+        if (file.untracked) {
+            untracked.add(file.path);
             continue;
+        }
         const names = file.status === "deleted" ? deleted : tracked;
         names.set(file.path, new Set([file.path]));
     }
-    traceFileChanges(local, 0, tracked, "backward");
+    traceFileChanges(local, 0, tracked, "backward", untracked);
     const children = deleted.size ? new Map() : undefined;
     const { commits, boundaries } = await traceHistory(head, tracked, fields, diff, children);
     if (children) {
