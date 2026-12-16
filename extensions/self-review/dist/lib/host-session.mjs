@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("d34b434ef632f629e74fa691125770c9c643442b6b4defc7c0bd58037d4dc91a");
+__selfReviewAssertBuild("12df9890cd74bc984416c567494c95150d4c71dee1f6219b7508096b75db4c1d");
 import { readSessionActivity, readSessionStopped, readSessionUsage, sessionEventsFile } from "./session-usage.mjs";
 export function createHostSession({ session, isBusy, log }) {
     const requireSession = () => {

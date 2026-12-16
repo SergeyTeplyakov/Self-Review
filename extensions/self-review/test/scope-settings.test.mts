@@ -194,6 +194,29 @@ test("file history tracks the last completed review and commits even when HEAD a
     assert.deepEqual((await service.fileHistory(await service.openSibling(reviewId, "pending"))).commits, []);
 });
 
+test("commit filters follow a branch addition through renames without confusing a reused name", async () => {
+    const { service } = fresh();
+    const checkout = path.join(tmp, "renamed-history");
+    await git(tmp, "clone", "-q", repo, checkout);
+    await git(checkout, "mv", "committed.txt", "middle name.txt");
+    await git(checkout, "commit", "-qm", "rename once");
+    const reviewId = await service.ensureReview({ repoPath: checkout, base: "origin/main", exclude: ["a.cs"] });
+    assert.deepEqual((await service.fileHistory(reviewId)).commits.map(c => c.paths), [["middle name.txt"], ["middle name.txt"]]);
+    await git(checkout, "mv", "middle name.txt", "final.txt");
+    await git(checkout, "commit", "-qm", "rename twice");
+    await writeFile(path.join(checkout, "committed.txt"), "unrelated replacement\n");
+    await git(checkout, "add", "committed.txt");
+    await git(checkout, "commit", "-qm", "reuse original name");
+    await service.refresh(reviewId);
+    const history = await service.fileHistory(reviewId);
+    assert.deepEqual(history.commits.map(c => [c.subject, c.paths]), [
+        ["reuse original name", ["committed.txt"]],
+        ["rename twice", ["final.txt"]],
+        ["rename once", ["final.txt"]],
+        ["feature work", ["final.txt"]],
+    ]);
+});
+
 test("file tree combines initials, glob exclusions, folder, discussion and history without narrowing the snapshot", () => {
     const paths = ["src/CamelCasedThing.ts", "src/nested/CamelCasedThing.test.ts", "test/client.ts", "dist/client.js"];
     const files = paths.map((path, i) => ({ path, status: i ? "added" : "modified" }));

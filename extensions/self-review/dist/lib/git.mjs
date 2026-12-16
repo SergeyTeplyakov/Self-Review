@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("d34b434ef632f629e74fa691125770c9c643442b6b4defc7c0bd58037d4dc91a");
+__selfReviewAssertBuild("12df9890cd74bc984416c567494c95150d4c71dee1f6219b7508096b75db4c1d");
 // Read-only git access for capturing review snapshots. Never mutates the repository:
 // GIT_OPTIONAL_LOCKS=0 keeps diff/status from rewriting the index.
 import { allFinished, readGitBlobPrefixes, runGit } from "./git-process.mjs";
@@ -304,24 +304,22 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
 }
 const OBJECT_ONLY = { GIT_NO_LAZY_FETCH: "1" };
 const FULL_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-// Use the captured endpoints, not a moving HEAD. With rename detection off, both names
-// appear, so a path touched before a rename still matches its current diff entry.
+// Walk children before parents so each rename translates earlier touches to the current path.
 export async function branchFileHistory(repoRoot, base, head, files) {
     if (base === head || !files.length)
         return [];
     if (!FULL_OID.test(base) || !FULL_OID.test(head))
         throw new Error("Expected full Git object IDs for file history.");
     const { stdout } = await runGit(repoRoot, [
-        "log", "--no-color", "--no-show-signature", "--no-notes", "--no-renames", "--diff-merges=first-parent",
-        "--name-only", "-z", "--format=%x00%H%x00%s", `${base}..${head}`, "--",
+        "log", "--no-color", "--no-show-signature", "--no-notes", "--date-order", "--find-renames", "--diff-merges=first-parent",
+        "--name-status", "-z", "--format=%x00%H%x00%s", `${base}..${head}`, "--",
     ], { env: OBJECT_ONLY });
     const current = new Map(files.map(file => [file.path, file.path]));
     for (const file of files)
         if (file.oldPath && !current.has(file.oldPath))
             current.set(file.oldPath, file.path);
     const commits = [];
-    // -z terminates each field and path. An extra NUL starts a commit; Git inserts
-    // one newline before its first path. Never trim whitespace from a filename.
+    // An extra NUL starts a commit. Git prefixes the first status, not the path, with a newline.
     const fields = stdout.split("\0");
     for (let i = 0; i < fields.length - 1;) {
         if (fields[i++] !== "" || !FULL_OID.test(fields[i]))
@@ -329,13 +327,20 @@ export async function branchFileHistory(repoRoot, base, head, files) {
         const oid = fields[i++];
         const subject = fields[i++];
         const paths = new Set();
-        const first = i;
         while (fields[i]) {
-            const name = i === first ? fields[i].replace(/^\n/, "") : fields[i];
-            i++;
-            const path = current.get(name);
-            if (path)
-                paths.add(path);
+            const status = fields[i++].trim();
+            const source = fields[i++];
+            const renamed = status.startsWith("R");
+            const name = renamed ? fields[i++] : source;
+            if (!source || !name)
+                throw new Error("Missing path in Git file history.");
+            // Prefer the destination even if a later commit reused the source name.
+            const path = current.get(name) ?? current.get(source);
+            if (!path)
+                continue;
+            paths.add(path);
+            if (renamed)
+                current.set(source, path);
         }
         if (paths.size)
             commits.push({ oid, subject, paths: [...paths] });
