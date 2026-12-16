@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("d90161c25f278d4508a5b8e40bae95b4778ac879225a48f5024b3cfd3a87c720");
+__selfReviewAssertBuild("7e9e9b787dddc88010a7a057a5715e0781fecc426485a53347e8dd36adecb6f1");
 // Re-locates line anchors in a newer revision by content, ADO-style. A thread keeps
 // following its code when lines shift; if the code is gone, it is marked outdated
 // at the nearest valid line instead of being hidden.

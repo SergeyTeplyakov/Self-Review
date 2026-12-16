@@ -15,8 +15,8 @@ async function branch(t: TestContext) {
         await run("add", ".");
         await run("commit", "-qm", subject);
     };
-    const history = async () => {
-        const { baseCommit, headCommit, files, headPaths } = await git.captureSnapshot({ repoRoot, base: "main" });
+    const history = async (paths?: string[]) => {
+        const { baseCommit, headCommit, files, headPaths } = await git.captureSnapshot({ repoRoot, base: "main", paths });
         const commits = await git.branchFileHistory(repoRoot, baseCommit, headCommit, files, headPaths);
         return commits.map(c => [c.subject, c.paths.sort()] as const);
     };
@@ -176,6 +176,7 @@ test("simultaneous renames preserve both paths and earlier file identities", asy
     await run("mv", "left.ts", "tmp.ts");
     await run("mv", "right.ts", "left.ts");
     await run("mv", "tmp.ts", "right.ts");
+    assert.deepEqual(await history(["right.ts"]), [["edit left", ["right.ts"]], ["add both", ["right.ts"]]]);
     await commit("swap");
     assert.deepEqual(await history(), [
         ["swap", ["left.ts", "right.ts"]], ["edit left", ["right.ts"]], ["add both", ["left.ts", "right.ts"]],

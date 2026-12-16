@@ -311,8 +311,9 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
         uncommittedFiles.push(...checkContent.filter((file) => diffPaths.has(file) || gitlinks.has(file)));
     }
 
-    // A swap can appear as two modifications. Ordinary edits need no extra Git read.
-    const headPaths = baseCommit !== head && files.length && (stagedPathChange || modified > 1)
+    // A swap appears as two modifications, but a scoped status can hide one side.
+    const possibleSwap = modified > 1 || (modified === 1 && (paths?.length || exclude?.length));
+    const headPaths = baseCommit !== head && files.length && (stagedPathChange || possibleSwap)
         ? await captureHeadPaths(repoRoot, head, files) : [];
     return {
         base,

@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("d90161c25f278d4508a5b8e40bae95b4778ac879225a48f5024b3cfd3a87c720");
+__selfReviewAssertBuild("7e9e9b787dddc88010a7a057a5715e0781fecc426485a53347e8dd36adecb6f1");
 // Read-only git access for capturing review snapshots. Never mutates the repository:
 // GIT_OPTIONAL_LOCKS=0 keeps diff/status from rewriting the index.
 import { allFinished, readGitBlobPrefixes, runGit } from "./git-process.mjs";
@@ -296,8 +296,9 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
         }
         uncommittedFiles.push(...checkContent.filter((file) => diffPaths.has(file) || gitlinks.has(file)));
     }
-    // A swap can appear as two modifications. Ordinary edits need no extra Git read.
-    const headPaths = baseCommit !== head && files.length && (stagedPathChange || modified > 1)
+    // A swap appears as two modifications, but a scoped status can hide one side.
+    const possibleSwap = modified > 1 || (modified === 1 && (paths?.length || exclude?.length));
+    const headPaths = baseCommit !== head && files.length && (stagedPathChange || possibleSwap)
         ? await captureHeadPaths(repoRoot, head, files) : [];
     return {
         base,
