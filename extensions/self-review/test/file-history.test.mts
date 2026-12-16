@@ -18,7 +18,7 @@ async function branch(t: TestContext) {
     const history = async () => {
         const { baseCommit, headCommit, files } = await git.captureSnapshot({ repoRoot, base: "main" });
         const commits = await git.branchFileHistory(repoRoot, baseCommit, headCommit, files);
-        return commits.map(c => [c.subject, c.paths.sort()]);
+        return commits.map(c => [c.subject, c.paths.sort()] as const);
     };
     await run("init", "-qb", "main");
     await run("commit", "--allow-empty", "-qm", "base");
@@ -80,4 +80,27 @@ test("simultaneous renames preserve both paths and earlier file identities", asy
     assert.deepEqual(await history(), [
         ["swap", ["left.ts", "right.ts"]], ["edit left", ["right.ts"]], ["add both", ["left.ts", "right.ts"]],
     ]);
+});
+
+test("a merge retaining both rename destinations keeps both paths on their shared history", async t => {
+    const { run, put, commit, history } = await branch(t);
+    await put("original.txt", "original\n");
+    await commit("add original");
+    await put("original.txt", "edited\n");
+    await commit("edit original");
+    await run("branch", "other");
+    await run("mv", "original.txt", "left.txt");
+    await commit("rename left");
+    await run("checkout", "-q", "other");
+    await run("mv", "original.txt", "right.txt");
+    await commit("rename right");
+    await run("checkout", "-q", "feature");
+    await run("merge", "--no-commit", "-s", "ours", "other");
+    await run("checkout", "other", "--", "right.txt");
+    await commit("retain both");
+    const bySubject = Object.fromEntries(await history());
+    assert.deepEqual(bySubject["rename left"], ["left.txt"]);
+    assert.deepEqual(bySubject["rename right"], ["right.txt"]);
+    assert.deepEqual(bySubject["edit original"], ["left.txt", "right.txt"]);
+    assert.deepEqual(bySubject["add original"], ["left.txt", "right.txt"]);
 });

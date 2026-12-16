@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("311f003d1aeb94e981391be6e739927cf0977e86b4302a163c68e064e7632acf");
+__selfReviewAssertBuild("80554cdf18315cb65db52fd9e3e66110eb35ecfd6d9f1e387e47a738456cf513");
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";

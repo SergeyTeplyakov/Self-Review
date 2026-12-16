@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("311f003d1aeb94e981391be6e739927cf0977e86b4302a163c68e064e7632acf");
+__selfReviewAssertBuild("80554cdf18315cb65db52fd9e3e66110eb35ecfd6d9f1e387e47a738456cf513");
 // Read-only git access for capturing review snapshots. Never mutates the repository:
 // GIT_OPTIONAL_LOCKS=0 keeps diff/status from rewriting the index.
 import { allFinished, readGitBlobPrefixes, runGit } from "./git-process.mjs";
@@ -318,19 +318,20 @@ function traceFileChanges(fields, start, current) {
         const name = renamed ? fields[next++] : source;
         if (!source || !name)
             throw new Error("Missing path in Git file history.");
-        const path = current.get(name);
-        if (!path)
+        const destinations = current.get(name);
+        if (!destinations)
             continue;
-        paths.add(path);
+        for (const path of destinations)
+            paths.add(path);
         if (status === "A" || renamed)
             removed.push(name);
         if (renamed)
-            moved.set(source, path);
+            moved.set(source, destinations);
     }
     for (const name of removed)
         current.delete(name);
-    for (const [source, path] of moved)
-        current.set(source, path);
+    for (const [source, destinations] of moved)
+        current.set(source, destinations);
     return { next, paths: [...paths] };
 }
 // Walk children before parents so each rename translates earlier touches to the current path.
@@ -348,16 +349,23 @@ export async function branchFileHistory(repoRoot, base, head, files) {
             "--format=%x00%H%x00%P%x00%s", `${base}..${head}`, "--",
         ], { env: OBJECT_ONLY }),
     ]);
-    const tracked = new Map(files.filter(file => !file.untracked).map(file => [file.path, file.path]));
+    const tracked = new Map();
+    for (const file of files)
+        if (!file.untracked)
+            tracked.set(file.path, new Set([file.path]));
     traceFileChanges(local, 0, tracked);
     const pending = new Map([[head, tracked]]);
     const remember = (parent, paths) => {
         const existing = pending.get(parent);
-        if (!existing)
+        if (!existing) {
             pending.set(parent, paths);
-        else
-            for (const [name, path] of paths)
-                existing.set(name, path);
+            return;
+        }
+        for (const [name, destinations] of paths) {
+            const previous = existing.get(name);
+            if (previous !== destinations)
+                existing.set(name, previous ? new Set([...previous, ...destinations]) : destinations);
+        }
     };
     const commits = [];
     // An extra NUL starts a commit. Git prefixes the first status, not the path, with a newline.

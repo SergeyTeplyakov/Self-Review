@@ -322,12 +322,14 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
 const OBJECT_ONLY = { GIT_NO_LAZY_FETCH: "1" };
 const FULL_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
+type FileDestinations = Map<string, ReadonlySet<string>>;
+
 // Translate one --name-status -z diff backwards. Read every destination before
 // moving any names: two renames in the same commit can swap paths.
-function traceFileChanges(fields: string[], start: number, current: Map<string, string>) {
+function traceFileChanges(fields: string[], start: number, current: FileDestinations) {
     const paths = new Set<string>();
     const removed: string[] = [];
-    const moved = new Map<string, string>();
+    const moved: FileDestinations = new Map();
     let next = start;
     while (fields[next]) {
         const status = fields[next++].trim();
@@ -335,14 +337,14 @@ function traceFileChanges(fields: string[], start: number, current: Map<string, 
         const renamed = status.startsWith("R");
         const name = renamed ? fields[next++] : source;
         if (!source || !name) throw new Error("Missing path in Git file history.");
-        const path = current.get(name);
-        if (!path) continue;
-        paths.add(path);
+        const destinations = current.get(name);
+        if (!destinations) continue;
+        for (const path of destinations) paths.add(path);
         if (status === "A" || renamed) removed.push(name);
-        if (renamed) moved.set(source, path);
+        if (renamed) moved.set(source, destinations);
     }
     for (const name of removed) current.delete(name);
-    for (const [source, path] of moved) current.set(source, path);
+    for (const [source, destinations] of moved) current.set(source, destinations);
     return { next, paths: [...paths] };
 }
 
@@ -359,13 +361,20 @@ export async function branchFileHistory(repoRoot: string, base: string, head: st
             "--format=%x00%H%x00%P%x00%s", `${base}..${head}`, "--",
         ], { env: OBJECT_ONLY }),
     ]);
-    const tracked = new Map(files.filter(file => !file.untracked).map(file => [file.path, file.path]));
+    const tracked: FileDestinations = new Map();
+    for (const file of files) if (!file.untracked) tracked.set(file.path, new Set([file.path]));
     traceFileChanges(local, 0, tracked);
     const pending = new Map([[head, tracked]]);
-    const remember = (parent: string, paths: Map<string, string>) => {
+    const remember = (parent: string, paths: FileDestinations) => {
         const existing = pending.get(parent);
-        if (!existing) pending.set(parent, paths);
-        else for (const [name, path] of paths) existing.set(name, path);
+        if (!existing) {
+            pending.set(parent, paths);
+            return;
+        }
+        for (const [name, destinations] of paths) {
+            const previous = existing.get(name);
+            if (previous !== destinations) existing.set(name, previous ? new Set([...previous, ...destinations]) : destinations);
+        }
     };
     const commits = [];
     // An extra NUL starts a commit. Git prefixes the first status, not the path, with a newline.
