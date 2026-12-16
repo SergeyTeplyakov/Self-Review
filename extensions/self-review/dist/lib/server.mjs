@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("c0c3a72cef78c46f89b6e65441cc3fb30b84d51a17236688cb0a6617151e05d0");
+__selfReviewAssertBuild("b2216857bc762b1c54eaeb6ce638e8d2ae98c788d626b0eb2d3bfd8db7130a81");
 // Per-canvas-instance loopback HTTP server: static UI + JSON API + SSE change feed.
 // Bound to 127.0.0.1 on an ephemeral port; every /api call needs the per-instance token,
 // and POSTs need it as a header (cross-origin pages cannot set it without a preflight we never answer).

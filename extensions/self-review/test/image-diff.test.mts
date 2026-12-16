@@ -73,6 +73,10 @@ test("image requests serve only the selected side, review and revision", async (
         assert.equal((await get(image, "new", { auth: false })).status, 403);
         assert.match(await (await get("large.png", "new")).text(), /exceeds 2 MB/);
         assert.match(await (await get("invalid.png", "new")).text(), /unsupported image format/i);
+        await put(image, Buffer.concat([png(8), Buffer.alloc(2 * 1024 * 1024)]));
+        const replacement = await get(image, "new");
+        assert.equal(replacement.status, 404);
+        assert.match(await replacement.text(), /current working copy.*too large to verify.*Refresh/i);
         await put(image, png(8));
         await put("added.png", png(9));
         assert.equal((await get(image, "new")).status, 404, "never substitute newer working bytes");

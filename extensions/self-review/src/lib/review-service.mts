@@ -976,9 +976,10 @@ export class ReviewService extends EventEmitter {
         if (!file || !oid) throw notFound("No image on this side of the reviewed change.");
         const { repoRoot } = await this.getReview(reviewId);
         const blob = file.untracked ? null : await readGitBlob(repoRoot, oid, MAX_IMAGE_BYTES);
+        if (blob === "too-large") throw notFound("The image exceeds 2 MB.");
         // Git computes the worktree blob ID for diff without necessarily storing that blob.
         const bytes = blob ?? (side === "new" ? await this.git.readMatchingWorkingImage(repoRoot, file, oid) : null);
-        if (bytes === "too-large") throw notFound("The image exceeds 2 MB.");
+        if (bytes === "too-large") throw notFound("The current working copy is too large to verify (over 2 MB). Refresh to compare the latest version.");
         if (bytes === "changed") throw notFound("The image changed since this revision. Refresh to compare the latest version.");
         if (!bytes) throw notFound("The image for this revision is not available locally.");
         const type = diffImageType(bytes);

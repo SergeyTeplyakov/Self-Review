@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("c0c3a72cef78c46f89b6e65441cc3fb30b84d51a17236688cb0a6617151e05d0");
+__selfReviewAssertBuild("b2216857bc762b1c54eaeb6ce638e8d2ae98c788d626b0eb2d3bfd8db7130a81");
 // Review lifecycle: snapshots/revisions, threads, messages, delivery state, lessons.
 // Pure persistence + domain logic; agent delivery and HTTP live elsewhere.
 import { EventEmitter } from "node:events";
@@ -909,10 +909,12 @@ export class ReviewService extends EventEmitter {
             throw notFound("No image on this side of the reviewed change.");
         const { repoRoot } = await this.getReview(reviewId);
         const blob = file.untracked ? null : await readGitBlob(repoRoot, oid, MAX_IMAGE_BYTES);
+        if (blob === "too-large")
+            throw notFound("The image exceeds 2 MB.");
         // Git computes the worktree blob ID for diff without necessarily storing that blob.
         const bytes = blob ?? (side === "new" ? await this.git.readMatchingWorkingImage(repoRoot, file, oid) : null);
         if (bytes === "too-large")
-            throw notFound("The image exceeds 2 MB.");
+            throw notFound("The current working copy is too large to verify (over 2 MB). Refresh to compare the latest version.");
         if (bytes === "changed")
             throw notFound("The image changed since this revision. Refresh to compare the latest version.");
         if (!bytes)
