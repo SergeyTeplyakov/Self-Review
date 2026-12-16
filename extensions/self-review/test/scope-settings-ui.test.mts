@@ -3028,6 +3028,7 @@ test("the sidebar shows review scope near the file tree, and learning controls o
     assert.match(side(), /data-menu="comparison".*<span>All changes<\/span>/);
     assert.match(choices(), /data-scope="all" aria-pressed="true"/);
     assert.match(choices(), /data-scope="pending" aria-pressed="false"/);
+    assert.doesNotMatch(choices(), />3 files</, "Git status is not the inactive scope's diff count");
     assert.match(html, /change-context-heading.*Revision captured 2026.*r1 · 2 files.*<\/div><div class="change-context-details">/s);
     assert.match(html, /<span class="muted">vs<\/span><span class="pill mono" title="merge-base def">main<\/span>/);
     assert.match(html, /↑1 ↓2/);

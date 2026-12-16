@@ -3407,13 +3407,13 @@ function comparisonHtml(r) {
         + (historyError ? `<div class="side-empty del">${esc(historyError)}</div>` : !fileHistory ? `<div class="side-empty">Loading file history…</div>` : "")
         + (view.commits.length ? `<div class="history-title muted">Branch commits · newest first</div>` + view.commits.map(option).join("") : "");
 }
-function filterHtml(folders) {
+function filterHtml() {
     const select = (key, label, options) => `<label>${label}<select data-filter="${key}">${options.map(([value, name]) => `<option value="${esc(value)}"${fileFilters[key] === value ? " selected" : ""}>${esc(name)}</option>`).join("")}</select></label>`;
     return `<div><strong>Filter files</strong><button class="link" data-action="file-close">Close</button></div>`
         + `<input type="search" aria-label="Filter files by path" placeholder="File name, path or glob (e.g. *.ts)" title="Try CCT, src/**/*.ts or *.ts, !*.test.ts" value="${esc(fileFilters.query)}" data-filter="query">`
         + select("discussion", "Discussions", [["", "All files"], ["open", "To address"], ["any", "With discussions"], ["none", "No discussions"]])
         + select("status", "Change type", [["", "Any change"], ["added", "Added"], ["modified", "Modified"], ["deleted", "Deleted"], ["renamed", "Renamed"]])
-        + select("folder", "Folder", [["", "All folders"], ...folders.map(folder => [folder, folder])])
+        + `<label>Folder<select data-filter="folder"></select></label>`
         + `<div><button class="link" data-action="file-clear">Clear filters</button><button class="primary" data-action="file-close"></button></div>`;
 }
 function closeFileMenu(restoreFocus) {
@@ -3426,11 +3426,21 @@ function closeFileMenu(restoreFocus) {
     if (restoreFocus)
         trigger?.focus({ preventScroll: true });
 }
+function positionFileMenu() {
+    if (!fileMenu)
+        return;
+    const menu = requiredElement("#file-menu");
+    const rect = requiredElement(`#side [data-menu="${fileMenu}"]`).getBoundingClientRect();
+    const side = requiredElement("#side").getBoundingClientRect();
+    if (rect.bottom <= side.top || rect.top >= side.bottom)
+        return closeFileMenu(false);
+    menu.style.left = `${Math.max(4, Math.min(rect.left, innerWidth - menu.offsetWidth - 8))}px`;
+    menu.style.top = `${Math.max(4, Math.min(rect.bottom + 4, innerHeight - menu.offsetHeight - 8))}px`;
+}
 function renderFileMenu(r, tree) {
     if (!fileMenu)
         return;
     const menu = requiredElement("#file-menu");
-    const trigger = requiredElement(`#side [data-menu="${fileMenu}"]`);
     const opening = menu.hidden || menu.className !== fileMenu;
     menu.hidden = false;
     menu.className = fileMenu;
@@ -3445,13 +3455,17 @@ function renderFileMenu(r, tree) {
     else {
         // Keep the live input (including its caret and IME composition) while updating the tree.
         if (opening)
-            menu.innerHTML = filterHtml(tree.folders);
+            menu.innerHTML = filterHtml();
+        const folder = requiredElement('#file-menu [data-filter="folder"]');
+        if (folder instanceof HTMLSelectElement && (folder.length !== tree.folders.length + 1
+            || tree.folders.some((path, i) => folder.options[i + 1].value !== path))) {
+            folder.replaceChildren(new Option("All folders", ""), ...tree.folders.map(path => new Option(path, path)));
+            folder.value = fileFilters.folder;
+        }
         const n = tree.visible.length;
         requiredElement("#file-menu .primary").textContent = `Show ${n} ${n === 1 ? "file" : "files"}`;
     }
-    const rect = trigger.getBoundingClientRect();
-    menu.style.left = `${Math.max(4, Math.min(rect.left, innerWidth - menu.offsetWidth - 8))}px`;
-    menu.style.top = `${Math.max(4, Math.min(rect.bottom + 4, innerHeight - menu.offsetHeight - 8))}px`;
+    positionFileMenu();
     if (opening)
         (menu.querySelector('input, [aria-pressed="true"]') ?? menu.querySelector("button"))?.focus();
 }
@@ -3492,8 +3506,11 @@ function renderSide(background = false) {
     else if (fileChoice && !fileHistory) {
         html.push(`<div class="side-empty">${historyError ? esc(historyError) : "Loading file history…"}</div>`);
     }
-    else if (tree.count || fileChoice) {
+    else if (tree.count) {
         html.push(`<div class="side-empty">No matching files. <button class="link" data-action="file-clear">Clear filters</button></div>`);
+    }
+    else if (fileChoice) {
+        html.push(`<div class="side-empty">No matching files. <button class="link" data-action="scope" data-scope="${scopeOf(r)}">Clear history selection</button></div>`);
     }
     else if (state.snapshot) {
         const after = scopeOf(r) === "all" && r.git?.delivered?.separation === "separated" ? r.git.delivered.pullRequestNumber : null;
@@ -5181,9 +5198,7 @@ async function onClick(e) {
                 break;
             case "file-clear":
                 fileFilters = { ...emptyFilters };
-                if (!fileMenu)
-                    fileChoice = "";
-                else
+                if (fileMenu)
                     requiredElement("#file-menu").hidden = true;
                 renderSide();
                 break;
@@ -5517,6 +5532,8 @@ async function onPaste(event) {
     }
 }
 function onKeyDown(e) {
+    if (fileMenu && e.isComposing)
+        return;
     if (fileMenu && (e.key === "Escape" || (e.key === "Enter" && e.target instanceof HTMLInputElement && e.target.dataset.filter === "query"))) {
         e.preventDefault();
         closeFileMenu(true);
@@ -5764,8 +5781,14 @@ document.addEventListener("click", (e) => {
     else
         requestAnimationFrame(renderRuler);
 });
-document.addEventListener("scroll", (e) => { if (e.target instanceof HTMLElement && e.target.id === "main")
-    paintRulerViewport(); }, true);
+document.addEventListener("scroll", (e) => {
+    if (!(e.target instanceof HTMLElement))
+        return;
+    if (e.target.id === "main")
+        paintRulerViewport();
+    if (e.target.id === "side")
+        positionFileMenu();
+}, true);
 globalThis.addEventListener?.("resize", () => {
     if (fileMenu)
         renderSide(true);

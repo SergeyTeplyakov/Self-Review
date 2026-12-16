@@ -22,7 +22,7 @@ export function comparisonView(review, total, choice, history, ago) {
         choices: [
             option("all", "All changes", "Branch commits and local edits", pending ? undefined : total, pending ? "" : revision),
             ...(last && history?.since ? [option("since", "Since last review", `Agent review · ${ago(last.finishedAt ?? last.createdAt)}`, history.changed.length, last.revisionId === revision ? revision : `${last.revisionId} → ${revision}`)] : []),
-            option("pending", "Uncommitted changes", `Since the latest commit · ${review.git?.headCommit?.slice(0, 7) ?? "HEAD"}`, pending ? total : review.git?.uncommittedFiles, pending ? revision : ""),
+            option("pending", "Uncommitted changes", `Since the latest commit · ${review.git?.headCommit?.slice(0, 7) ?? "HEAD"}`, pending ? total : undefined, pending ? revision : ""),
         ],
         commits: history?.commits.map(c => option(c.oid, c.oid.slice(0, 7), c.subject || "(no subject)", c.paths.length)) ?? [],
     };
