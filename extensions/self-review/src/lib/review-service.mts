@@ -19,7 +19,7 @@ import { readGitBlob } from "./git-process.mjs";
 import { DIFF_IMAGE_TYPES, diffImageType, MAX_IMAGE_BYTES } from "./image-format.mjs";
 export { ReviewError } from "../web/contracts.mjs";
 import type { InstructionMapping, Log, PullRequestInfo, ReviewScope, DeliveryChoice } from "../../types/contracts.js";
-import type { Store } from "./store.mjs";
+import type { ReviewUpdate, Store } from "./store.mjs";
 import type { DiffFile, DiffSide } from "./diff.mjs";
 
 import type {
@@ -1139,7 +1139,8 @@ export class ReviewService extends EventEmitter {
         const lessonsInput = Array.isArray(input.lessons) ? input.lessons.map((value: unknown) => lessonInput(value)) : [];
 
         const touchedLessons = new Map<string, Lesson>();
-        const result = await this.store.updateReview(reviewId, async (review) => {
+        const maySave = author === "agent" && lessonsInput.some(l => l.scope !== "personal" && l.status !== "declined");
+        const result = await this.updateWithCheckout(reviewId, maySave ? "guidelines" : null, async (review, blocked) => {
             if (!review) throw notFound(`Review ${reviewId} not found.`);
             if (isRetiredCommitReview(review)) throw retiredCommitError(review);
             const dup = findDuplicate(review, input.clientRequestId);
@@ -1240,6 +1241,10 @@ export class ReviewService extends EventEmitter {
                 if (autoSave) {
                     for (const lesson of touchedLessons.values()) {
                         if (lesson.status !== "proposed") continue;
+                        if (lesson.scope === "repo" && blocked) {
+                            lesson.saveError = blocked;
+                            continue;
+                        }
                         try {
                             await saveRule(this.store, review.repoRoot, lesson, this.settings);
                         } catch (error) {
@@ -1251,7 +1256,7 @@ export class ReviewService extends EventEmitter {
             }
             thread.messages.push(message);
             return { review, value: { thread, message, duplicate: false }, journalLessons: touchedLessons.values() };
-        });
+        }, input.parallelAttemptId);
         this.changed(reviewId, "message");
         return result;
     }
@@ -1260,7 +1265,7 @@ export class ReviewService extends EventEmitter {
         rule?: unknown; scope?: unknown; mapping?: unknown; destination?: unknown; expectedSavedTo?: unknown; expectedInstructionMappings?: unknown;
     }) {
         if (typeof rule !== "string" || (scope !== "repo" && scope !== "personal")) throw invalid("Provide the displayed rule and scope.");
-        const { lesson, saved } = await this.store.updateReview(reviewId, async (review) => {
+        const { lesson, saved } = await this.updateWithCheckout(reviewId, scope === "repo" ? "guidelines" : null, async (review, blocked) => {
             if (!review) throw notFound(`Review ${reviewId} not found.`);
             if (isRetiredCommitReview(review)) throw retiredCommitError(review);
             const proposal = review.lessons.find((item) => item.lessonId === lessonId);
@@ -1271,6 +1276,7 @@ export class ReviewService extends EventEmitter {
             if (proposal.status === "saved") {
                 return { write: false, value: { lesson: proposal, saved: false }, journalLessons: [proposal] };
             }
+            if (blocked) throw new ReviewError("conflict", blocked);
             if (expectedSavedTo !== undefined && typeof expectedSavedTo !== "string") {
                 throw invalid("expectedSavedTo must be a string.");
             }
@@ -1449,26 +1455,43 @@ export class ReviewService extends EventEmitter {
         return applied;
     }
 
-    async claimCommentEdit(reviewId: string, messageId: string, attemptId: string) {
+    // Always lock checkout before review. Guideline saves finish under both locks; an agent
+    // edit runs outside them, with its persisted applying delivery holding the reservation.
+    private async updateWithCheckout<T>(reviewId: string, operation: "claim" | "guidelines" | null,
+        mutate: (review: Review | null, blocked?: string) => Promise<ReviewUpdate<T>>, finishingAttempt?: string): Promise<T> {
+        if (!operation) return this.store.updateReview(reviewId, mutate);
         const { repoRoot } = await this.getReview(reviewId);
-        const root = await stat(repoRoot, { bigint: true });
-        const checkout = root.ino ? `${root.dev}:${root.ino}` : pathKey(await realpath(repoRoot));
-        await this.store.claimCommentEdit(checkout, reviewId, async previous => {
+        let checkout: string;
+        try {
+            const root = await stat(repoRoot, { bigint: true });
+            checkout = root.ino ? `${root.dev}:${root.ino}` : pathKey(await realpath(repoRoot));
+        } catch (error) {
+            if (operation === "claim") throw error;
+            this.log(`self-review: checkout unavailable for guideline save: ${errorMessage(error)}`, "warning");
+            return this.store.updateReview(reviewId, review => mutate(review, "Checkout unavailable. Reopen it before saving the guideline."));
+        }
+        return this.store.withCheckoutLock(checkout, reviewId, operation, async previous => {
             const busy = previous && allMessages(previous).some(({ message }) => {
                 const d = message.delivery;
                 return d?.state === "processing" && d.parallelPhase === "applying"
+                    && (!finishingAttempt || d.attemptId !== finishingAttempt)
                     && (!d.claimPid || d.claimPid === this.pid || this.isProcessAlive(d.claimPid));
             });
-            if (busy) throw new ReviewError("conflict", "Another comment is being applied in this checkout. Recheck the changes and resend.");
-            await this.store.updateReview(reviewId, review => {
-                const current = review && allMessages(review).find(e => e.message.messageId === messageId)?.message.delivery;
-                if (!review || current?.attemptId !== attemptId || current.state !== "processing" || current.parallelPhase !== "ready") {
-                    throw new ReviewError("conflict", "This comment attempt is no longer ready to apply.");
-                }
-                current.parallelPhase = "applying";
-                current.updatedAt = nowIso();
-                return { review };
-            });
+            if (busy && operation === "claim") throw new ReviewError("conflict", "Another comment is being applied in this checkout. Recheck the changes and resend.");
+            const blocked = busy ? "Another comment is being applied in this checkout. Save the guideline after the edit finishes." : undefined;
+            return this.store.updateReview(reviewId, review => mutate(review, blocked));
+        });
+    }
+
+    async claimCommentEdit(reviewId: string, messageId: string, attemptId: string) {
+        await this.updateWithCheckout(reviewId, "claim", async review => {
+            const current = review && allMessages(review).find(e => e.message.messageId === messageId)?.message.delivery;
+            if (!review || current?.attemptId !== attemptId || current.state !== "processing" || current.parallelPhase !== "ready") {
+                throw new ReviewError("conflict", "This comment attempt is no longer ready to apply.");
+            }
+            current.parallelPhase = "applying";
+            current.updatedAt = nowIso();
+            return { review };
         });
         this.changed(reviewId, "delivery");
     }

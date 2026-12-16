@@ -1,7 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -22,8 +22,8 @@ async function fixture(t: TestContext, limit: number | null = 2) {
     await write("a.txt", "user uncommitted");
     await write("untracked.txt", "user untracked");
     const store = new Store(path.join(tmp, "store"));
-    const service = new ReviewService({ store });
     const settings = new SettingsService({ store });
+    const service = new ReviewService({ store, settings, autoSaveLearnedRules: async root => (await settings.get(root)).autoSaveLearnedRules });
     if (limit !== null) await settings.update(root, { commentConcurrency: limit });
     const reviewId = await service.ensureReview({ repoPath: root, scope: "pending" });
     const sent: SendOptions[] = [];
@@ -267,6 +267,68 @@ async function overlappingComments(t: TestContext, scope: "pending" | "all") {
     assert.equal((await second.parallel.take(retry)).done, true);
     assert.equal((await other.findMessage(reviewId, b.message.messageId)).thread.messages.length, 2);
 }
+
+test("a repository guideline stays proposed while another provider edits the checkout", async t => {
+    const f = await fixture(t, null);
+    const file = ".github/copilot-instructions.md";
+    await mkdir(path.join(f.root, ".github"));
+    await f.write(file, "Original instructions\n");
+    const store = new Store(f.service.store.root);
+    const settings = new SettingsService({ store });
+    await settings.update(f.root, {
+        autoSaveLearnedRules: true,
+        instructionMappings: [{ pathPrefix: "", instructionRoot: "", splitLanguageSpecific: false }],
+    });
+    const other = new ReviewService({ store, settings, autoSaveLearnedRules: async root => (await settings.get(root)).autoSaveLearnedRules });
+    const reviewId = await other.ensureReview({ repoPath: f.root, base: "main", scope: "all" });
+    let dispatch = "";
+    const learner = new Delivery({
+        service: other, commentConcurrency: async root => commentConcurrencyLimit(await settings.get(root)),
+        send: async options => { dispatch = options.prompt; return "learn"; },
+    });
+    await f.send(await f.newThread("Update the repository instructions."));
+    const run = f.runId();
+    const [editor] = (await f.delivery.parallel.take(run)).jobs;
+    await f.delivery.parallel.finish(run, editor.jobId, { ...proposed, body: `Update ${file}.` });
+    assert.equal((await f.delivery.parallel.take(run)).edit?.jobId, editor.jobId);
+    const original = await f.read(file);
+
+    const rule = "Preserve existing instructions.";
+    const { thread, message } = await other.createThread(reviewId, { kind: "overview", body: `/learn ${rule}` });
+    await learner.deliver(reviewId, thread.threadId, message.messageId, "learner");
+    const learnRun = dispatchId(dispatch);
+    const [job] = (await learner.parallel.take(learnRun)).jobs;
+    await learner.parallel.finish(learnRun, job.jobId, { ...answered, lessons: [{ rule, scope: "repo" }] });
+    assert.equal((await learner.parallel.take(learnRun)).done, true);
+    const [lesson] = (await other.getReview(reviewId)).lessons;
+    assert.equal(lesson.status, "proposed");
+    assert.match(lesson.saveError ?? "", /applying|being applied/i);
+    assert.equal(await f.read(file), original);
+    const save = () => other.saveLesson(reviewId, lesson.lessonId, { scope: "repo", rule });
+    await assert.rejects(save(), /applying|being applied/i);
+
+    await f.write(file, original + "Coordinator edit\n");
+    const ownRule = "Keep instructions concise.";
+    assert.equal((await f.delivery.parallel.finish(run, editor.jobId, { ...changed, lessons: [{ rule: ownRule }] })).outcome, "changed");
+    assert.equal((await f.delivery.parallel.take(run)).done, true);
+    assert.equal((await f.service.getReview(f.reviewId)).lessons[0].status, "saved");
+    assert.equal((await save()).status, "saved");
+    assert.equal(await f.read(file), `${original}Coordinator edit\n\n- ${ownRule}\n\n- ${rule}\n`);
+});
+
+test("a missing checkout does not lose the reply or auto-save its guideline", async t => {
+    const f = await fixture(t);
+    const service = new ReviewService({ store: f.service.store, autoSaveLearnedRules: async () => true });
+    const { thread, message } = await f.newThread("/learn Preserve replies.");
+    await rename(f.root, `${f.root}-moved`);
+    await service.addMessage(f.reviewId, thread.threadId, {
+        author: "agent", inReplyTo: message.messageId, body: "Proposed.", lessons: [{ rule: "Preserve replies." }],
+    });
+    const review = await service.getReview(f.reviewId);
+    assert.equal(review.threads[0].messages[0].delivery?.state, "replied");
+    assert.equal(review.lessons[0].status, "proposed");
+    assert.match(review.lessons[0].saveError ?? "", /checkout unavailable/i);
+});
 
 test("re-analyze a stale proposal after an earlier edit and after a user's concurrent edit", async t => {
     const f = await fixture(t);

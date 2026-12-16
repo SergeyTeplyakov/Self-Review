@@ -100,6 +100,12 @@ assignments, not arbitrary filesystem writes, serial prompts, or older providers
 that do not participate.
 [Overlapping comments and resend](../extensions/self-review/test/parallel-comments.test.mts).
 
+Repository guideline saves take the same checkout lock before locking the
+review. If another edit is applying, automatic saves keep the reply and the
+proposal, and manual saves report a conflict. Save the proposal after the edit
+finishes. The applying attempt can save its own guidelines when it reports its
+result. Guideline saves never replace the indexed writer.
+
 **R4 — Staleness.** Before applying a proposal, the provider refreshes the
 review. A changed branch or HEAD fails the attempt with a recheck/resend reason.
 An outdated anchor also fails an ordinary comment, but an agent finding's
