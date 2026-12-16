@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("a7441145b3f0220ac2f3f60045e0b7019b512c6f53f967323a0d90fba3794661");
+__selfReviewAssertBuild("57e5edf01fbb38228a422803fa8c1dbb41c38af66b23fc21a740e9432e5ab8e2");
 // Review lifecycle: snapshots/revisions, threads, messages, delivery state, lessons.
 // Pure persistence + domain logic; agent delivery and HTTP live elsewhere.
 import { EventEmitter } from "node:events";
@@ -890,14 +890,14 @@ export class ReviewService extends EventEmitter {
         if (!current || !review.git)
             throw notFound("No current revision for file history.");
         // Committing a local edit can advance HEAD without changing the all-scope diff.
-        const { baseCommit, headCommit } = review.git;
+        const { baseCommit, headCommit, headPaths } = review.git;
         const last = [...(review.agentReviews ?? [])].reverse().find(run => run.state === "completed");
         const before = last && last.revisionId !== revisionId ? await this.store.readSnapshot(reviewId, last.revisionId) : current;
         if (!before)
             throw notFound(`Cannot read the last reviewed revision ${last?.revisionId}.`);
         const changed = await changedPaths(review.repoRoot, before, current);
-        const commits = await this.git.branchFileHistory(review.repoRoot, baseCommit, headCommit, current.files, review.git.headPaths);
-        return { reviewId, revisionId, headCommit, since: last?.revisionId ?? null, changed, commits };
+        const commits = await this.git.branchFileHistory(review.repoRoot, baseCommit, headCommit, current.files, headPaths);
+        return { reviewId, revisionId, headCommit, headPaths, since: last?.revisionId ?? null, changed, commits };
     }
     async getDiffImage(reviewId, revisionId, filePath, side) {
         if (side !== "old" && side !== "new")

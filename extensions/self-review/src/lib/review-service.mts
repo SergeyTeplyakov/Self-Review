@@ -959,13 +959,13 @@ export class ReviewService extends EventEmitter {
         const current = await this.store.readSnapshot(reviewId, revisionId);
         if (!current || !review.git) throw notFound("No current revision for file history.");
         // Committing a local edit can advance HEAD without changing the all-scope diff.
-        const { baseCommit, headCommit } = review.git;
+        const { baseCommit, headCommit, headPaths } = review.git;
         const last = [...(review.agentReviews ?? [])].reverse().find(run => run.state === "completed");
         const before = last && last.revisionId !== revisionId ? await this.store.readSnapshot(reviewId, last.revisionId) : current;
         if (!before) throw notFound(`Cannot read the last reviewed revision ${last?.revisionId}.`);
         const changed = await changedPaths(review.repoRoot, before, current);
-        const commits = await this.git.branchFileHistory(review.repoRoot, baseCommit, headCommit, current.files, review.git.headPaths);
-        return { reviewId, revisionId, headCommit, since: last?.revisionId ?? null, changed, commits };
+        const commits = await this.git.branchFileHistory(review.repoRoot, baseCommit, headCommit, current.files, headPaths);
+        return { reviewId, revisionId, headCommit, headPaths, since: last?.revisionId ?? null, changed, commits };
     }
 
     async getDiffImage(reviewId: string, revisionId: string, filePath: string | null, side: string | null) {

@@ -1,4 +1,6 @@
 // Shared by the Node provider and browser. No Node or SDK imports here.
+import type { ReviewGit } from "./review.js";
+
 export type DeliveryMode = "immediate" | "batch" | "ask";
 export type DeliveryChoice = Exclude<DeliveryMode, "ask"> | null;
 export type ReviewScope = "all" | "pending";
@@ -6,6 +8,7 @@ export interface FileHistory {
     reviewId: string;
     revisionId: string;
     headCommit: string;
+    headPaths?: ReviewGit["headPaths"];
     since: string | null;
     changed: string[];
     commits: { oid: string; subject: string; paths: string[] }[];

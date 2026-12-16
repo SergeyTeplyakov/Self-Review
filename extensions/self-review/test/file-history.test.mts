@@ -115,10 +115,13 @@ test("a lazy history lookup follows the captured rename until the next refresh",
     await run("mv", "one.txt", "two.txt");
     const reviewId = await service.ensureReview({ repoPath: repoRoot, base: "main" });
     await run("mv", "two.txt", "one.txt");
-    const paths = async () => (await service.fileHistory(reviewId)).commits.map(c => c.paths);
-    assert.deepEqual(await paths(), [["two.txt"]]);
+    const captured = await service.fileHistory(reviewId);
+    assert.deepEqual(captured.headPaths, [["two.txt", "one.txt"]]);
+    assert.deepEqual(captured.commits.map(c => c.paths), [["two.txt"]]);
     await service.refresh(reviewId);
-    assert.deepEqual(await paths(), [["one.txt"]]);
+    const refreshed = await service.fileHistory(reviewId);
+    assert.equal(refreshed.headPaths, undefined);
+    assert.deepEqual(refreshed.commits.map(c => c.paths), [["one.txt"]]);
 });
 
 test("commit filters follow staged and chained renames through a merge and path reuse", async t => {
