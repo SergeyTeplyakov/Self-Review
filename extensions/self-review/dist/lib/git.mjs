@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("12df9890cd74bc984416c567494c95150d4c71dee1f6219b7508096b75db4c1d");
+__selfReviewAssertBuild("311f003d1aeb94e981391be6e739927cf0977e86b4302a163c68e064e7632acf");
 // Read-only git access for capturing review snapshots. Never mutates the repository:
 // GIT_OPTIONAL_LOCKS=0 keeps diff/status from rewriting the index.
 import { allFinished, readGitBlobPrefixes, runGit } from "./git-process.mjs";
@@ -304,20 +304,61 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
 }
 const OBJECT_ONLY = { GIT_NO_LAZY_FETCH: "1" };
 const FULL_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+// Translate one --name-status -z diff backwards. Read every destination before
+// moving any names: two renames in the same commit can swap paths.
+function traceFileChanges(fields, start, current) {
+    const paths = new Set();
+    const removed = [];
+    const moved = new Map();
+    let next = start;
+    while (fields[next]) {
+        const status = fields[next++].trim();
+        const source = fields[next++];
+        const renamed = status.startsWith("R");
+        const name = renamed ? fields[next++] : source;
+        if (!source || !name)
+            throw new Error("Missing path in Git file history.");
+        const path = current.get(name);
+        if (!path)
+            continue;
+        paths.add(path);
+        if (status === "A" || renamed)
+            removed.push(name);
+        if (renamed)
+            moved.set(source, path);
+    }
+    for (const name of removed)
+        current.delete(name);
+    for (const [source, path] of moved)
+        current.set(source, path);
+    return { next, paths: [...paths] };
+}
 // Walk children before parents so each rename translates earlier touches to the current path.
 export async function branchFileHistory(repoRoot, base, head, files) {
     if (base === head || !files.length)
         return [];
     if (!FULL_OID.test(base) || !FULL_OID.test(head))
         throw new Error("Expected full Git object IDs for file history.");
-    const { stdout } = await runGit(repoRoot, [
-        "log", "--no-color", "--no-show-signature", "--no-notes", "--date-order", "--find-renames", "--diff-merges=first-parent",
-        "--name-status", "-z", "--format=%x00%H%x00%s", `${base}..${head}`, "--",
-    ], { env: OBJECT_ONLY });
-    const current = new Map(files.map(file => [file.path, file.path]));
-    for (const file of files)
-        if (file.oldPath && !current.has(file.oldPath))
-            current.set(file.oldPath, file.path);
+    const flags = ["--no-color", "--no-ext-diff", "--no-textconv", "--break-rewrites", "--find-renames", "--name-status", "-z"];
+    const diff = async (...refs) => (await runGit(repoRoot, ["diff", ...flags, ...refs, "--"], { env: OBJECT_ONLY })).stdout.split("\0");
+    const [local, { stdout }] = await allFinished([
+        diff(head),
+        runGit(repoRoot, [
+            "log", ...flags, "--no-show-signature", "--no-notes", "--date-order", "--diff-merges=first-parent",
+            "--format=%x00%H%x00%P%x00%s", `${base}..${head}`, "--",
+        ], { env: OBJECT_ONLY }),
+    ]);
+    const tracked = new Map(files.filter(file => !file.untracked).map(file => [file.path, file.path]));
+    traceFileChanges(local, 0, tracked);
+    const pending = new Map([[head, tracked]]);
+    const remember = (parent, paths) => {
+        const existing = pending.get(parent);
+        if (!existing)
+            pending.set(parent, paths);
+        else
+            for (const [name, path] of paths)
+                existing.set(name, path);
+    };
     const commits = [];
     // An extra NUL starts a commit. Git prefixes the first status, not the path, with a newline.
     const fields = stdout.split("\0");
@@ -325,25 +366,27 @@ export async function branchFileHistory(repoRoot, base, head, files) {
         if (fields[i++] !== "" || !FULL_OID.test(fields[i]))
             throw new Error("Invalid Git file history.");
         const oid = fields[i++];
+        const parents = fields[i++].split(" ").filter(Boolean);
+        if (!parents.every(parent => FULL_OID.test(parent)))
+            throw new Error("Invalid Git file history parents.");
         const subject = fields[i++];
-        const paths = new Set();
-        while (fields[i]) {
-            const status = fields[i++].trim();
-            const source = fields[i++];
-            const renamed = status.startsWith("R");
-            const name = renamed ? fields[i++] : source;
-            if (!source || !name)
-                throw new Error("Missing path in Git file history.");
-            // Prefer the destination even if a later commit reused the source name.
-            const path = current.get(name) ?? current.get(source);
-            if (!path)
-                continue;
-            paths.add(path);
-            if (renamed)
-                current.set(source, path);
+        const current = pending.get(oid);
+        if (!current)
+            throw new Error("Missing child mapping in Git file history.");
+        pending.delete(oid);
+        // A merge may add a file relative to one parent that already exists on
+        // the other. Keep ancestry separate until the two walks meet again.
+        for (const parent of parents.slice(1)) {
+            const other = new Map(current);
+            traceFileChanges(await diff(parent, oid), 0, other);
+            remember(parent, other);
         }
-        if (paths.size)
-            commits.push({ oid, subject, paths: [...paths] });
+        const { next, paths } = traceFileChanges(fields, i, current);
+        i = next;
+        if (paths.length)
+            commits.push({ oid, subject, paths });
+        if (parents.length)
+            remember(parents[0], current);
     }
     return commits;
 }

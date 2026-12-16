@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "./provider-build.mjs";
-__selfReviewAssertBuild("12df9890cd74bc984416c567494c95150d4c71dee1f6219b7508096b75db4c1d");
+__selfReviewAssertBuild("311f003d1aeb94e981391be6e739927cf0977e86b4302a163c68e064e7632acf");
 export const REVIEW_COMMANDS = [
     { name: "explain", description: "Explain the selected review context without editing it." },
     { name: "learn", description: "Turn settled feedback into a reusable guideline." },
