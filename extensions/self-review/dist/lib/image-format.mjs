@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("9361a7426e545b625f7d27c8f9c1c38ab35d29bef5a76117ee230d41f158467f");
+__selfReviewAssertBuild("dcfa6b1428ece3ba2c60a054b67859e521caa6dfbff40896e6eb685de522e1f8");
 export const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
 export const IMAGE_TYPES = { png: "image/png", jpg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
 // imageType reads no further than this.

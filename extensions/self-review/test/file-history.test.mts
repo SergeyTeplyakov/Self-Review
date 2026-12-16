@@ -123,6 +123,28 @@ test("a deleted file keeps its base name across renames and stops at deletion ev
     ]);
 });
 
+test("deletions on an older fork follow base renames but not a later reuse of the same path", async t => {
+    const { run, put, commit, history } = await branch(t);
+    await run("checkout", "-q", "main");
+    await put("original.txt", "shared\n");
+    await put("reused.txt", "old\n");
+    await commit("shared ancestor");
+    await run("branch", "side");
+    await run("mv", "original.txt", "base.txt");
+    await run("rm", "reused.txt");
+    await commit("rename and remove on main");
+    await put("reused.txt", "new\n");
+    await commit("replace on main");
+    await run("checkout", "-q", "side");
+    await run("rm", "original.txt", "reused.txt");
+    await commit("side deletion");
+    await run("checkout", "-qb", "integration", "main");
+    await run("merge", "--no-commit", "-s", "ours", "side");
+    await run("rm", "base.txt", "reused.txt");
+    await commit("merge");
+    assert.deepEqual(await history(), [["merge", ["base.txt", "reused.txt"]], ["side deletion", ["base.txt"]]]);
+});
+
 test("simultaneous renames preserve both paths and earlier file identities", async t => {
     const { run, put, commit, history } = await branch(t);
     await put("left.ts", "left file\n".repeat(120));
