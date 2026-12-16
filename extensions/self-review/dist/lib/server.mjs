@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("57e5edf01fbb38228a422803fa8c1dbb41c38af66b23fc21a740e9432e5ab8e2");
+__selfReviewAssertBuild("068171cab93a6b0b53456150cc3ad9c7e6daef50c3fc7b504150c1d58ef847fe");
 // Per-canvas-instance loopback HTTP server: static UI + JSON API + SSE change feed.
 // Bound to 127.0.0.1 on an ephemeral port; every /api call needs the per-instance token,
 // and POSTs need it as a header (cross-origin pages cannot set it without a preflight we never answer).
@@ -36,6 +36,7 @@ const STATIC = {
     "/markdown-inline.mjs": ["markdown-inline.mjs", "text/javascript; charset=utf-8"],
     "/thread-view.mjs": ["thread-view.mjs", "text/javascript; charset=utf-8"],
     "/file-stats-view.mjs": ["file-stats-view.mjs", "text/javascript; charset=utf-8"],
+    "/image-diff-view.mjs": ["image-diff-view.mjs", "text/javascript; charset=utf-8"],
     "/file-tree-view.mjs": ["file-tree-view.mjs", "text/javascript; charset=utf-8"],
 };
 const ASSET_FILES = [...new Set(Object.values(STATIC).map(([file]) => file))];

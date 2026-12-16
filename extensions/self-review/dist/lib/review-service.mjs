@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("57e5edf01fbb38228a422803fa8c1dbb41c38af66b23fc21a740e9432e5ab8e2");
+__selfReviewAssertBuild("068171cab93a6b0b53456150cc3ad9c7e6daef50c3fc7b504150c1d58ef847fe");
 // Review lifecycle: snapshots/revisions, threads, messages, delivery state, lessons.
 // Pure persistence + domain logic; agent delivery and HTTP live elsewhere.
 import { EventEmitter } from "node:events";
@@ -908,13 +908,20 @@ export class ReviewService extends EventEmitter {
         if (!file || !oid)
             throw notFound("No image on this side of the reviewed change.");
         const { repoRoot } = await this.getReview(reviewId);
-        let bytes = file.untracked ? null : await readGitBlob(repoRoot, oid, MAX_IMAGE_BYTES);
+        const blob = file.untracked ? null : await readGitBlob(repoRoot, oid, MAX_IMAGE_BYTES);
+        if (blob === "too-large")
+            throw notFound("The image exceeds 2 MB.");
         // Git computes the worktree blob ID for diff without necessarily storing that blob.
-        if (!bytes && side === "new")
-            bytes = await this.git.readMatchingWorkingImage(repoRoot, file, oid);
-        const type = bytes && diffImageType(bytes);
-        if (!bytes || !type)
-            throw notFound("Image unavailable in this revision, unsupported, or over 2 MB.");
+        const bytes = blob ?? (side === "new" ? await this.git.readMatchingWorkingImage(repoRoot, file, oid) : null);
+        if (bytes === "too-large")
+            throw notFound("The current working copy is too large to verify (over 2 MB). Refresh to compare the latest version.");
+        if (bytes === "changed")
+            throw notFound("The image changed since this revision. Refresh to compare the latest version.");
+        if (!bytes)
+            throw notFound("The image for this revision is not available locally.");
+        const type = diffImageType(bytes);
+        if (!type)
+            throw notFound("Unsupported image format.");
         return { bytes, mimeType: DIFF_IMAGE_TYPES[type] };
     }
     // Validate gaps against the saved base as well as hunks so newer edits cannot leak into an older revision.

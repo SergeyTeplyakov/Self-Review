@@ -9,7 +9,7 @@ import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { Delivery, ReviewService, SettingsService, Store, git as gitModule, runGit, startReviewServer, loadWebAssets } from "./modules.mjs";
+import { Delivery, ReviewService, ReviewWatcher, SettingsService, Store, git as gitModule, runGit, startReviewServer, loadWebAssets } from "./modules.mjs";
 import type { FileContent, ReviewMessage, ReviewService as ReviewServiceType, ReviewThread } from "../src/lib/review-service.mjs";
 import type { SendOptions } from "../src/lib/delivery.mjs";
 import type { Store as StoreType } from "../src/lib/store.mjs";
@@ -1325,6 +1325,8 @@ test("descriptions persist across reopen, reject stale updates, and are captured
 });
 
 test("state returns the latest Overview after slow PR discovery and exposes capture progress and failures", async (t) => {
+    // Only the captures driven below may change the branch or refresh state during discovery.
+    t.mock.method(ReviewWatcher.prototype, "setReview", async () => {});
     let releaseDiscovery = () => {};
     let discoveryStarted = () => {};
     const discoveryGate = new Promise<void>((resolve) => { releaseDiscovery = resolve; });

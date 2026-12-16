@@ -43,7 +43,7 @@ export interface Snapshot {
     delivered?: DeliveredSeparation;
 }
 
-type RepoFile = { tooLarge?: false; buffer: Buffer; contentHash?: string } | { tooLarge: true; contentHash: string };
+type RepoFile = { tooLarge?: false; buffer: Buffer; contentHash?: string } | { tooLarge: true; contentHash?: string };
 type ImageSides = NonNullable<DiffFile["imageSides"]>;
 const errorCode = (error: unknown) => error && typeof error === "object" && "code" in error ? error.code : undefined;
 
@@ -125,7 +125,7 @@ async function readRepoFile(repoRoot: string, relPath: string, maxBytes = Infini
     safeJoin(root, path.relative(root, resolved));
     const handle = await open(resolved, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     try {
-        if (!hashOversized && (await handle.stat()).size > maxBytes) return null;
+        if (!hashOversized && (await handle.stat()).size > maxBytes) return { tooLarge: true };
         if (!Number.isFinite(maxBytes)) return { buffer: await handle.readFile() };
         const hash = createHash("sha256");
         const chunks: Buffer[] = [];
@@ -134,7 +134,7 @@ async function readRepoFile(repoRoot: string, relPath: string, maxBytes = Infini
         for await (const chunk of handle.createReadStream({ autoClose: false })) {
             hash.update(chunk);
             size += chunk.length;
-            if (!hashOversized && size > maxBytes) return null;
+            if (!hashOversized && size > maxBytes) return { tooLarge: true };
             if (size <= maxBytes) chunks.push(chunk);
             else chunks.length = 0;
         }
@@ -203,7 +203,7 @@ async function addImageSides(repoRoot: string, baseCommit: string, patches: Diff
             if (!oid) continue;
             // Git's diff names an unstaged file's blob without storing it; use the file only if its bytes still match.
             const bytes = signatures.get(oid) ?? (side === "new" ? await readMatchingWorkingImage(repoRoot, file, oid) : null);
-            const type = bytes && diffImageType(bytes);
+            const type = Buffer.isBuffer(bytes) && diffImageType(bytes);
             if (!type) continue;
             images[side] = oid;
             raster ||= type !== "svg";
@@ -535,19 +535,20 @@ export async function readCommitFile(repoRoot: string, commit: string, relPath: 
     return r.stdout.split("\n").map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
 }
 
-export async function readMatchingWorkingImage(repoRoot: string, file: DiffFile, expected: string) {
+export async function readMatchingWorkingImage(repoRoot: string, file: DiffFile, expected: string): Promise<Buffer | "too-large" | "changed" | null> {
     try {
         const result = await readRepoFile(repoRoot, file.path, MAX_IMAGE_BYTES, false);
-        if (!result || result.tooLarge) return null;
+        if (!result) return null;
+        if (result.tooLarge) return "too-large";
         const bytes = result.buffer;
-        if (file.untracked) return result.contentHash === expected ? bytes : null;
+        if (file.untracked) return result.contentHash === expected ? bytes : "changed";
         const blobId = (content: Buffer) => createHash(expected.length === 64 ? "sha256" : "sha1")
             .update(`blob ${content.length}\0`).update(content).digest("hex");
         if (blobId(bytes) === expected) return bytes;
         // Git hashes text after converting CRLF to LF on check-in (core.autocrlf, text, eol). XML parsers read CRLF as
         // LF, so an SVG that matches once converted renders exactly as its blob does.
         const normalized = diffImageType(bytes) === "svg" && Buffer.from(bytes.toString("latin1").replaceAll("\r\n", "\n"), "latin1");
-        return normalized && blobId(normalized) === expected ? bytes : null;
+        return normalized && blobId(normalized) === expected ? bytes : "changed";
     } catch (err) {
         if (errorCode(err) === "ENOENT" || errorCode(err) === "ENOTDIR") return null;
         throw err;

@@ -18,7 +18,7 @@ export async function allFinished<T extends readonly unknown[] | []>(reads: T): 
     return values as { -readonly [P in keyof T]: Awaited<T[P]> };
 }
 
-export async function readGitBlob(cwd: string, oid: string, maxBytes: number): Promise<Buffer | null> {
+export async function readGitBlob(cwd: string, oid: string, maxBytes: number): Promise<Buffer | "too-large" | null> {
     if (!FULL_OID.test(oid)) throw new Error("Expected a full Git object ID.");
     try {
         const { stdout } = await promisify(execFile)("git", ["cat-file", "blob", oid], {
@@ -26,7 +26,10 @@ export async function readGitBlob(cwd: string, oid: string, maxBytes: number): P
         });
         return stdout;
     } catch (error) {
-        if (error instanceof Error && "code" in error && (error.code === 128 || error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")) return null;
+        if (error instanceof Error && "code" in error) {
+            if (error.code === 128) return null;
+            if (error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return "too-large";
+        }
         throw error;
     }
 }

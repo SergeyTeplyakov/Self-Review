@@ -4648,14 +4648,74 @@ const imageEntry = (app: LoadedApp, path: string, side: "old" | "new", oid: stri
 const imageHtml = (app: LoadedApp, file: ImageFile) => app.run(`imageDiffHtml(${JSON.stringify(file)})`);
 const readyImage = (width: number, height: number, size: number, url = "blob:image") => ({ status: "ready", url, width, height, size });
 
+async function reconnectingImageApp(globals: Record<string, unknown>) {
+    let hello!: (event: { data: string }) => void;
+    class Events {
+        addEventListener(name: string, listener: typeof hello) {
+            if (name === "hello") hello = listener;
+        }
+    }
+    const { app, file } = await imageReviewApp({ EventSource: Events, ...globals });
+    app.run('scheduleReload = () => {}; connect(); state.connection = "lost"');
+    return { app, file, reconnect: () => hello({ data: "{}" }) };
+}
+
+test("reconnecting replaces an outstanding single-sided preview before the first request settles", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let requests = 0;
+    const { app, file, reconnect } = await reconnectingImageApp({
+        fetch: async () => {
+            if (++requests === 1) {
+                await gate;
+                throw new Error("old connection");
+            }
+            return { ok: true, blob: async () => new Blob(["png"], { type: "image/png" }) };
+        },
+        Image: class { naturalWidth = 24; naturalHeight = 12; async decode() {} },
+    });
+    file.imageSides = { new: NEW_IMAGE };
+    app.state.files = [file];
+    app.run(`state.view = { type: "file", path: "${IMAGE_PATH}" }; renderRuler = () => {}; renderMain();`);
+    const block = Object.assign(new MockElement(), { dataset: { imagePath: IMAGE_PATH }, outerHTML: app.node("#main").innerHTML });
+    app.document.querySelectorAll = selector => selector === ".image-diff[data-image-path]"
+        || (selector === ".image-diff[data-image-pending]" && block.outerHTML.includes("data-image-pending")) ? [block] : [];
+    const first = app.run<LoadImage>("loadImage")(IMAGE_PATH, "new", NEW_IMAGE);
+    reconnect();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(requests, 2);
+    assert.match(block.outerHTML, /24 × 12 px/);
+    release();
+    await first;
+    assert.match(block.outerHTML, /24 × 12 px/);
+    app.run("pruneImages(null)");
+});
+
+test("reconnecting retries interrupted previews in the same revision but not permanent failures", async () => {
+    const { app, file, reconnect } = await reconnectingImageApp({ fetch: async (url: string) => {
+        if (url.includes("side=old")) throw new TypeError("Failed to fetch");
+        return jsonResponse({ error: { message: "The image exceeds 2 MB." } }, 404);
+    } });
+    const load = app.run<LoadImage>("loadImage");
+    await load(IMAGE_PATH, "old", OLD_IMAGE);
+    await load(IMAGE_PATH, "new", NEW_IMAGE);
+    const html = imageHtml(app, file);
+    assert.match(html, /Before: .*provider/);
+    assert.match(html, /After: .*exceeds 2 MB/);
+    reconnect();
+    assert.match(imageHtml(app, file), /data-image-pending/);
+    assert.match(imageHtml(app, file), /exceeds 2 MB/);
+    assert.doesNotMatch(imageHtml(app, file), /Before: .*provider/);
+});
+
 test("a background revision can retry an image preview that failed after a partial repaint", async () => {
     const { app, file } = await imageReviewApp();
     app.state.files = [file];
     app.run(`state.view = { type: "file", path: "${IMAGE_PATH}" }; renderRuler = () => {}; renderMain();`);
     const imageBlock = Object.assign(new MockElement(), { dataset: { imagePath: IMAGE_PATH }, outerHTML: "" });
     app.document.querySelectorAll = (selector) => selector === ".image-diff[data-image-path]" ? [imageBlock] : [];
-    setImage(app, "old", OLD_IMAGE, { status: "failed" });
-    setImage(app, "new", NEW_IMAGE, { status: "failed" });
+    setImage(app, "old", OLD_IMAGE, { status: "failed", reason: "Image not found." });
+    setImage(app, "new", NEW_IMAGE, { status: "failed", reason: "Image not found." });
     app.run("repaintImageDiffs(() => true)");
     assert.match(imageBlock.outerHTML, /Preview unavailable/);
     app.state.snapshot = { revisionId: "r2", files: [file] };
@@ -4675,13 +4735,13 @@ test("image previews show loading, size metadata and per-side fallbacks, offerin
     assert.doesNotMatch(html, /image-modes|<img/);
 
     setImage(app, "old", OLD_IMAGE, readyImage(640, 480, 2048));
-    setImage(app, "new", NEW_IMAGE, { status: "failed" });
+    setImage(app, "new", NEW_IMAGE, { status: "failed", reason: "Image not found." });
     html = imageHtml(app, file);
     assert.doesNotMatch(html, /data-image-pending|image-modes/);
     assert.match(html, /<figcaption class="old">Before <span class="image-meta">640 × 480 px · 2\.0 KB<\/span><\/figcaption><div class="image-stage"><img data-image-key="old:1{40}:art\/logo.png" alt="Before: art\/logo.png"><\/div>/);
     assert.match(html, /<figcaption class="new">After<\/figcaption><div class="image-stage"><p class="muted">Preview unavailable: /);
 
-    setImage(app, "old", OLD_IMAGE, { status: "failed" });
+    setImage(app, "old", OLD_IMAGE, { status: "failed", reason: "Image not found." });
     assert.match(imageHtml(app, file), /<div class="card muted">Binary file not shown\. Preview unavailable: /, "an unreadable image falls back to the binary message");
 
     setImage(app, "old", OLD_IMAGE, readyImage(640, 480, 2048));
@@ -4749,7 +4809,7 @@ test("an SVG keeps its textual diff below the preview and falls back to its sour
     app.state.files = [svg];
     let html = app.run(`fileView(${JSON.stringify(svg)}, { stacked: true })`);
     assert.ok(html.includes('class="image-diff"') && html.indexOf('class="image-diff"') < html.indexOf('<tr class="row '), "the preview precedes the source diff");
-    setImage(app, "new", NEW_IMAGE, { status: "failed" }, "art/icon.svg");
+    setImage(app, "new", NEW_IMAGE, { status: "failed", reason: "Image not found." }, "art/icon.svg");
     html = app.run(`fileView(${JSON.stringify(svg)}, { stacked: true })`);
     assert.match(html, /<div class="card muted">Preview unavailable: /);
     assert.doesNotMatch(html, /Binary file not shown/);
@@ -4788,7 +4848,7 @@ test("images load as data: URLs for SVG and revocable blob: URLs otherwise, fail
         if (url === "/api/refresh") return jsonResponse({});
         requests.push(url);
         const body = bodies[new URLSearchParams(url.split("?")[1]).get("path") ?? ""];
-        return body ? { ok: true, blob: async () => body } : { ok: false, status: 404, statusText: "Not Found" };
+        return body ? { ok: true, blob: async () => body } : jsonResponse({ error: { message: "Image not found." } }, 404);
     };
     const { app } = await imageReviewApp({ fetch, Image: FakeImage, FileReader: FakeFileReader });
     const loadImage = app.run<LoadImage>("loadImage");
@@ -4802,7 +4862,7 @@ test("images load as data: URLs for SVG and revocable blob: URLs otherwise, fail
 
     // Another path with the same bytes whose working-tree file changed after capture.
     await loadImage("stale.png", "new", NEW_IMAGE);
-    assert.deepEqual(imageEntry(app, "stale.png", "new", NEW_IMAGE), { status: "failed" });
+    assert.deepEqual(imageEntry(app, "stale.png", "new", NEW_IMAGE), { status: "failed", reason: "Image not found." });
     await loadImage(IMAGE_PATH, "new", NEW_IMAGE);
     const pngUrl = app.read<{ url: string }>(`state.images.get(imageKey("${IMAGE_PATH}", "new", "${NEW_IMAGE}"))`).url;
     assert.match(pngUrl, /^blob:/, "one path's failure does not hide another path with identical bytes");
@@ -4811,10 +4871,10 @@ test("images load as data: URLs for SVG and revocable blob: URLs otherwise, fail
     assert.equal(requests.length, 3, "a cached image is not fetched again");
 
     await loadImage("missing.png", "old", OLD_IMAGE);
-    assert.deepEqual(imageEntry(app, "missing.png", "old", OLD_IMAGE), { status: "failed" });
+    assert.deepEqual(imageEntry(app, "missing.png", "old", OLD_IMAGE), { status: "failed", reason: "Image not found." });
     decodeFails = true;
     await loadImage(IMAGE_PATH, "old", BROKEN_IMAGE);
-    assert.deepEqual(imageEntry(app, IMAGE_PATH, "old", BROKEN_IMAGE), { status: "failed" });
+    assert.deepEqual(imageEntry(app, IMAGE_PATH, "old", BROKEN_IMAGE), { status: "failed", reason: "The browser could not decode the image." });
 
     const key = (path: string, side: string, oid: string) => `${side}:${oid}:${path}`;
     app.state.snapshot = { revisionId: "r1", files: [
