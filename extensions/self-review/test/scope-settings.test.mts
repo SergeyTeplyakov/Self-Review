@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-    Delivery, ReviewService, SettingsService, Store, computeReviewId, normalizeRemoteUrl, pathKey,
+    Delivery, ReviewService, SettingsService, Store, computeReviewId, emptyFilters, fileTreeView, normalizeRemoteUrl, pathKey,
     repoIdentity, repoSettings, runGit, scopeOf, selectInstructionMapping, startReviewServer,
 } from "./modules.mjs";
 import type { Review, ReviewService as ReviewServiceType, ReviewThread } from "../src/lib/review-service.mjs";
@@ -164,6 +164,53 @@ function required<T>(value: T | null | undefined): T {
 function errorHasCode(error: unknown, code: string): boolean {
     return error instanceof Error && "code" in error && error.code === code;
 }
+
+test("file history tracks the last completed review and commits even when HEAD advances without a new diff", async () => {
+    const { store, service } = fresh();
+    const checkout = path.join(tmp, "file-history");
+    await git(tmp, "clone", "-q", repo, checkout);
+    const reviewId = await service.ensureReview({ repoPath: checkout, base: "origin/main", exclude: ["committed.txt"] });
+    const first = await service.fileHistory(reviewId);
+    assert.deepEqual(first.commits.map(c => [c.subject, c.paths]), [["feature work", ["a.cs"]]]);
+    assert.equal(first.since, null);
+    await store.updateReview(reviewId, current => {
+        const review = required(current);
+        const run = { runId: "one", owner: "test", revisionId: "r1", createdAt: new Date().toISOString(), results: [],
+            models: ["test"], intent: "", focus: "review" as const, claimPid: process.pid };
+        review.agentReviews = [{ ...run, state: "completed" }, { ...run, runId: "two", revisionId: "r2", state: "failed" }];
+        return { review };
+    });
+    await writeFile(path.join(checkout, "keep.txt"), "changed\n");
+    await service.refresh(reviewId);
+    const second = await service.fileHistory(reviewId);
+    assert.equal(second.since, "r1");
+    assert.deepEqual(second.changed, ["keep.txt"]);
+    await git(checkout, "commit", "-qam", "second <commit>");
+    await service.refresh(reviewId);
+    const third = await service.fileHistory(reviewId);
+    assert.equal(third.revisionId, second.revisionId);
+    assert.deepEqual(third.commits.map(c => [c.subject, c.paths]), [["second <commit>", ["keep.txt"]], ["feature work", ["a.cs"]]]);
+    assert.deepEqual(third.changed, ["keep.txt"]);
+    assert.deepEqual((await service.fileHistory(await service.openSibling(reviewId, "pending"))).commits, []);
+});
+
+test("file tree combines initials, glob exclusions, folder, discussion and history without narrowing the snapshot", () => {
+    const paths = ["src/CamelCasedThing.ts", "src/nested/CamelCasedThing.test.ts", "test/client.ts", "dist/client.js"];
+    const files = paths.map((path, i) => ({ path, status: i ? "added" : "modified" }));
+    const counts = new Map([[paths[0], { total: 2, toAddress: 1 }], [paths[1], { total: 1, toAddress: 0 }]]);
+    const history = { reviewId: "a", revisionId: "r2", headCommit: "h", since: "r1", changed: paths.slice(1),
+        commits: [{ oid: "oid", subject: "Add tests", paths: [paths[2]] }] };
+    const filter = (query: string, choice = "", extra = {}) =>
+        fileTreeView(files, counts, { ...emptyFilters, query, ...extra }, choice, history).visible.map(f => f.path);
+    assert.deepEqual(filter("cct"), paths.slice(0, 2));
+    assert.deepEqual(filter("src\\**\\*.TS, !*.test.ts"), [paths[0]]);
+    assert.deepEqual(filter("src/*.ts, *.?s", "", { status: "added", discussion: "none" }), paths.slice(2));
+    assert.deepEqual(filter("*.ts", "since", { folder: "src/", discussion: "any" }), [paths[1]]);
+    assert.deepEqual(filter("*.ts", "oid"), [paths[2]]);
+    assert.deepEqual(filter("", "", { discussion: "open" }), [paths[0]]);
+    assert.deepEqual(filter("*.cct"), []);
+    assert.deepEqual(filter(""), paths);
+});
 
 test("each scope diffs against its own base and gets its own review", async () => {
     const { service } = fresh();

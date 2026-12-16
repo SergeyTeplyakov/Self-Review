@@ -46,6 +46,7 @@ const STATIC: Record<string, [file: string, contentType: string]> = {
     "/markdown-inline.mjs": ["markdown-inline.mjs", "text/javascript; charset=utf-8"],
     "/thread-view.mjs": ["thread-view.mjs", "text/javascript; charset=utf-8"],
     "/file-stats-view.mjs": ["file-stats-view.mjs", "text/javascript; charset=utf-8"],
+    "/file-tree-view.mjs": ["file-tree-view.mjs", "text/javascript; charset=utf-8"],
 };
 const ASSET_FILES = [...new Set(Object.values(STATIC).map(([file]) => file))];
 const ASSET_DEBOUNCE_MS = 250;
@@ -428,6 +429,9 @@ export async function startReviewServer({
             }
             if (parts[0] === "snapshot" && parts.length === 2) {
                 return send(res, 200, await service.getSnapshot(reviewId, parts[1]));
+            }
+            if (parts[0] === "file-history" && parts.length === 1) {
+                return send(res, 200, await service.fileHistory(reviewId));
             }
             if (parts[0] === "content" && parts.length === 2) {
                 return send(res, 200, await service.getRevisionContent(reviewId, parts[1], url.searchParams.get("path")));

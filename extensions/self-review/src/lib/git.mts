@@ -322,6 +322,38 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
 const OBJECT_ONLY = { GIT_NO_LAZY_FETCH: "1" };
 const FULL_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
+// Use the captured endpoints, not a moving HEAD. With rename detection off, both names
+// appear, so a path touched before a rename still matches its current diff entry.
+export async function branchFileHistory(repoRoot: string, base: string, head: string, files: DiffFile[]) {
+    if (base === head || !files.length) return [];
+    if (!FULL_OID.test(base) || !FULL_OID.test(head)) throw new Error("Expected full Git object IDs for file history.");
+    const { stdout } = await runGit(repoRoot, [
+        "log", "--no-color", "--no-show-signature", "--no-notes", "--no-renames", "--diff-merges=first-parent",
+        "--name-only", "-z", "--format=%x00%H%x00%s", `${base}..${head}`, "--",
+    ], { env: OBJECT_ONLY });
+    const current = new Map(files.map(file => [file.path, file.path]));
+    for (const file of files) if (file.oldPath && !current.has(file.oldPath)) current.set(file.oldPath, file.path);
+    const commits = [];
+    // -z terminates each field and path. An extra NUL starts a commit; Git inserts
+    // one newline before its first path. Never trim whitespace from a filename.
+    const fields = stdout.split("\0");
+    for (let i = 0; i < fields.length - 1;) {
+        if (fields[i++] !== "" || !FULL_OID.test(fields[i])) throw new Error("Invalid Git file history.");
+        const oid = fields[i++];
+        const subject = fields[i++];
+        const paths = new Set<string>();
+        const first = i;
+        while (fields[i]) {
+            const name = i === first ? fields[i].replace(/^\n/, "") : fields[i];
+            i++;
+            const path = current.get(name);
+            if (path) paths.add(path);
+        }
+        if (paths.size) commits.push({ oid, subject, paths: [...paths] });
+    }
+    return commits;
+}
+
 async function readUpstream(repoRoot: string): Promise<Snapshot["upstream"]> {
     const up = await runGit(repoRoot, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], { allowFail: true });
     if (!up.ok || !up.stdout.trim()) return null;

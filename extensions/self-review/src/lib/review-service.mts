@@ -18,7 +18,7 @@ import { pathKey, selectInstructionMapping, validateMappingPrefixes, type Settin
 import { readGitBlob } from "./git-process.mjs";
 import { DIFF_IMAGE_TYPES, diffImageType, MAX_IMAGE_BYTES } from "./image-format.mjs";
 export { ReviewError } from "../web/contracts.mjs";
-import type { InstructionMapping, Log, PullRequestInfo, ReviewScope, DeliveryChoice } from "../../types/contracts.js";
+import type { FileHistory, InstructionMapping, Log, PullRequestInfo, ReviewScope, DeliveryChoice } from "../../types/contracts.js";
 import type { ReviewUpdate, Store } from "./store.mjs";
 import type { DiffFile, DiffSide } from "./diff.mjs";
 
@@ -900,6 +900,31 @@ export class ReviewService extends EventEmitter {
         const snapshot = await this.store.readSnapshot(reviewId, rev);
         if (!snapshot) throw notFound(`Revision ${rev} not found for review ${reviewId}.`);
         return snapshot;
+    }
+
+    // Read lazily: neither the commit list nor the previous snapshot belongs on the refresh path.
+    async fileHistory(reviewId: string): Promise<FileHistory> {
+        const review = await this.getReview(reviewId);
+        const revisionId = review.currentRevisionId;
+        if (!revisionId) throw notFound("No current revision for file history.");
+        const current = await this.store.readSnapshot(reviewId, revisionId);
+        if (!current || !review.git) throw notFound("No current revision for file history.");
+        // Committing a local edit can advance HEAD without changing the all-scope diff.
+        const { baseCommit, headCommit } = review.git;
+        const last = [...(review.agentReviews ?? [])].reverse().find(run => run.state === "completed");
+        const before = last && last.revisionId !== revisionId ? await this.store.readSnapshot(reviewId, last.revisionId) : current;
+        if (!before) throw notFound(`Cannot read the last reviewed revision ${last?.revisionId}.`);
+        const changed: string[] = [];
+        if (before !== current) {
+            const previous = new Map(before.files.map(file => [file.path, file]));
+            for (const file of current.files) {
+                // Binary patches without blob IDs cannot establish equality.
+                const unknownBinary = file.binary && !file.contentHash && !file.imageSides?.new && file.status !== "deleted";
+                if (unknownBinary || !isDeepStrictEqual(previous.get(file.path), file)) changed.push(file.path);
+            }
+        }
+        const commits = await this.git.branchFileHistory(review.repoRoot, baseCommit, headCommit, current.files);
+        return { reviewId, revisionId, headCommit, since: last?.revisionId ?? null, changed, commits };
     }
 
     async getDiffImage(reviewId: string, revisionId: string, filePath: string | null, side: string | null) {
