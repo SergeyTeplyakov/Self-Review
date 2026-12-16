@@ -824,6 +824,7 @@ export class ReviewService extends EventEmitter {
                 baseCommit: snapshot.baseCommit,
                 upstream: snapshot.upstream,
                 uncommittedFiles: snapshot.uncommittedFiles.length,
+                ...(snapshot.headPaths && { headPaths: snapshot.headPaths }),
                 capturedAt: nowIso(),
                 ...(completion && snapshot.delivered
                     ? { delivered: { pullRequestNumber: completion.pullRequest.number, separation: snapshot.delivered } }
@@ -944,7 +945,7 @@ export class ReviewService extends EventEmitter {
                 }
             }
         }
-        const commits = await this.git.branchFileHistory(review.repoRoot, baseCommit, headCommit, current.files);
+        const commits = await this.git.branchFileHistory(review.repoRoot, baseCommit, headCommit, current.files, review.git.headPaths);
         return { reviewId, revisionId, headCommit, since: last?.revisionId ?? null, changed, commits };
     }
 

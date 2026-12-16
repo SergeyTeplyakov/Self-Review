@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("41bd45675a8bbd7e23224373660b0707cba345d4681f140022bc6d1715972789");
+__selfReviewAssertBuild("d90161c25f278d4508a5b8e40bae95b4778ac879225a48f5024b3cfd3a87c720");
 // Review lifecycle: snapshots/revisions, threads, messages, delivery state, lessons.
 // Pure persistence + domain logic; agent delivery and HTTP live elsewhere.
 import { EventEmitter } from "node:events";
@@ -743,6 +743,7 @@ export class ReviewService extends EventEmitter {
                 baseCommit: snapshot.baseCommit,
                 upstream: snapshot.upstream,
                 uncommittedFiles: snapshot.uncommittedFiles.length,
+                ...(snapshot.headPaths && { headPaths: snapshot.headPaths }),
                 capturedAt: nowIso(),
                 ...(completion && snapshot.delivered
                     ? { delivered: { pullRequestNumber: completion.pullRequest.number, separation: snapshot.delivered } }
@@ -874,7 +875,7 @@ export class ReviewService extends EventEmitter {
                 }
             }
         }
-        const commits = await this.git.branchFileHistory(review.repoRoot, baseCommit, headCommit, current.files);
+        const commits = await this.git.branchFileHistory(review.repoRoot, baseCommit, headCommit, current.files, review.git.headPaths);
         return { reviewId, revisionId, headCommit, since: last?.revisionId ?? null, changed, commits };
     }
     async getDiffImage(reviewId, revisionId, filePath, side) {

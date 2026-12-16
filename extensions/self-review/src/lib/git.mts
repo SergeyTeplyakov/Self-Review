@@ -9,7 +9,7 @@ import path from "node:path";
 import { mergeTypeChanges, parseDiffPatches, synthesizeAddedFile } from "./diff.mjs";
 import type { DiffFile } from "./diff.mjs";
 import type { DeliveredSeparation, ReviewScope } from "../../types/contracts.js";
-import type { GitUpstream } from "../../types/review.js";
+import type { GitUpstream, ReviewGit } from "../../types/review.js";
 import { DIFF_IMAGE_SNIFF_BYTES, diffImageType, imagePath, MAX_IMAGE_BYTES } from "./image-format.mjs";
 
 export interface CaptureOptions {
@@ -37,6 +37,7 @@ export interface Snapshot {
     branch: string;
     upstream: GitUpstream | null;
     uncommittedFiles: string[];
+    headPaths?: ReviewGit["headPaths"];
     fingerprint: string;
     files: DiffFile[];
     delivered?: DeliveredSeparation;
@@ -279,11 +280,15 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
     // even when Git's content-aware diff is empty. Do not refresh the user's index.
     const uncommittedFiles: string[] = [];
     const checkContent: string[] = [];
+    let stagedPathChange = false;
+    let modified = 0;
     for (let i = 0; i < pending.length; i++) {
         const entry = pending[i];
         if (!entry) continue;
         const [index, worktree] = entry;
         const file = entry.slice(3);
+        if (/[ADRC]/.test(index)) stagedPathChange = true;
+        if (index === "M" || worktree === "M") modified++;
         if (index === " " && worktree === "M") checkContent.push(file);
         else uncommittedFiles.push(file);
         if (/[RC]/.test(entry.slice(0, 2))) i++; // NUL porcelain includes the original path as an extra field.
@@ -306,10 +311,14 @@ export async function captureSnapshot({ repoRoot, base, paths, exclude, includeU
         uncommittedFiles.push(...checkContent.filter((file) => diffPaths.has(file) || gitlinks.has(file)));
     }
 
+    // A swap can appear as two modifications. Ordinary edits need no extra Git read.
+    const headPaths = baseCommit !== head && files.length && (stagedPathChange || modified > 1)
+        ? await captureHeadPaths(repoRoot, head, files) : [];
     return {
         base,
         baseCommit,
         headCommit: head,
+        ...(headPaths.length ? { headPaths } : {}),
         branch,
         upstream,
         uncommittedFiles,
@@ -323,10 +332,29 @@ const OBJECT_ONLY = { GIT_NO_LAZY_FETCH: "1" };
 const FULL_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 type FileDestinations = Map<string, ReadonlySet<string>>;
+const HISTORY_FLAGS = ["--no-color", "--no-ext-diff", "--no-textconv", "--break-rewrites", "--find-renames", "--name-status", "-z"];
+
+async function captureHeadPaths(repoRoot: string, head: string, files: DiffFile[]) {
+    const { stdout } = await runGit(repoRoot, ["diff", ...HISTORY_FLAGS, head, "--"], { env: OBJECT_ONLY });
+    const fields = stdout.split("\0");
+    const visible = new Set(files.map(file => file.path));
+    const untracked = new Set(files.filter(file => file.untracked).map(file => file.path));
+    const paths: NonNullable<ReviewGit["headPaths"]> = [];
+    for (let i = 0; fields[i];) {
+        const status = fields[i++];
+        const source = fields[i++];
+        if (status.startsWith("R")) {
+            const target = fields[i++];
+            if (visible.has(target)) paths.push([target, source]);
+        } else if (status === "A" && visible.has(source)) paths.push([source, null]);
+        // git rm --cached leaves a visible untracked file and a deletion relative to HEAD.
+        else if (status === "D" && untracked.has(source)) paths.push([source, source]);
+    }
+    return paths;
+}
 
 // Read every name before moving any: two renames in the same commit can swap paths.
-function traceFileChanges(fields: string[], start: number, current: FileDestinations, direction: "forward" | "backward",
-    untracked?: ReadonlySet<string>) {
+function traceFileChanges(fields: string[], start: number, current: FileDestinations, direction: "forward" | "backward") {
     const paths = new Set<string>();
     const removed: string[] = [];
     const moved: FileDestinations = new Map();
@@ -337,9 +365,6 @@ function traceFileChanges(fields: string[], start: number, current: FileDestinat
         const renamed = status.startsWith("R");
         const target = renamed ? fields[next++] : source;
         if (!source || !target) throw new Error("Missing path in Git file history.");
-        // git rm --cached leaves a visible untracked file and a deletion relative to HEAD.
-        // A name reused after a committed deletion has no such local deletion.
-        if (status === "D" && untracked?.has(source)) moved.set(source, new Set([source]));
         const name = direction === "forward" ? source : target;
         const destinations = current.get(name);
         if (!destinations) continue;
@@ -408,28 +433,27 @@ async function traceHistory(head: string, tracked: FileDestinations, fields: str
 }
 
 // Surviving files have a working-tree name. Deletions only have a base name, so follow them in the other direction.
-export async function branchFileHistory(repoRoot: string, base: string, head: string, files: DiffFile[]) {
+export async function branchFileHistory(repoRoot: string, base: string, head: string, files: DiffFile[], headPaths: ReviewGit["headPaths"]) {
     if (base === head || !files.length) return [];
     if (!FULL_OID.test(base) || !FULL_OID.test(head)) throw new Error("Expected full Git object IDs for file history.");
-    const flags = ["--no-color", "--no-ext-diff", "--no-textconv", "--break-rewrites", "--find-renames", "--name-status", "-z"];
-    const diff = async (...refs: string[]) => (await runGit(repoRoot, ["diff", ...flags, ...refs, "--"], { env: OBJECT_ONLY })).stdout.split("\0");
+    const diff = async (parent: string, oid: string) => (await runGit(repoRoot, ["diff", ...HISTORY_FLAGS, parent, oid, "--"], { env: OBJECT_ONLY })).stdout.split("\0");
     const log = async (...range: string[]) => (await runGit(repoRoot, [
-        "log", ...flags, "--no-show-signature", "--no-notes", "--date-order", "--diff-merges=first-parent",
+        "log", ...HISTORY_FLAGS, "--no-show-signature", "--no-notes", "--date-order", "--diff-merges=first-parent",
         "--format=%x00%H%x00%P%x00%s", ...range, "--",
     ], { env: OBJECT_ONLY })).stdout.split("\0");
-    const [local, fields] = await allFinished([diff(head), log(`${base}..${head}`)]);
+    const fields = await log(`${base}..${head}`);
     const tracked: FileDestinations = new Map();
     const deleted: FileDestinations = new Map();
-    const untracked = new Set<string>();
+    const capturedNames = new Map(headPaths);
     for (const file of files) {
-        if (file.untracked) {
-            untracked.add(file.path);
-            continue;
+        if (file.status === "deleted") {
+            deleted.set(file.path, new Set([file.path]));
+        } else {
+            const name = capturedNames.get(file.path);
+            if (name === null || (file.untracked && name === undefined)) continue;
+            tracked.set(name ?? file.path, new Set([file.path]));
         }
-        const names = file.status === "deleted" ? deleted : tracked;
-        names.set(file.path, new Set([file.path]));
     }
-    traceFileChanges(local, 0, tracked, "backward", untracked);
     const children = deleted.size ? new Map<string, Child[]>() : undefined;
     const { commits, boundaries } = await traceHistory(head, tracked, fields, diff, children);
     if (children) {

@@ -295,6 +295,8 @@ export interface ReviewGit {
     branch: string;
     headCommit: string;
     baseCommit: string;
+    // Exceptions to matching a reviewed path to the same name at HEAD. Null means a local addition.
+    headPaths?: [path: string, headPath: string | null][];
     upstream: GitUpstream | null;
     uncommittedFiles: number;
     capturedAt: string;

@@ -16,8 +16,8 @@ async function branch(t: TestContext) {
         await run("commit", "-qm", subject);
     };
     const history = async () => {
-        const { baseCommit, headCommit, files } = await git.captureSnapshot({ repoRoot, base: "main" });
-        const commits = await git.branchFileHistory(repoRoot, baseCommit, headCommit, files);
+        const { baseCommit, headCommit, files, headPaths } = await git.captureSnapshot({ repoRoot, base: "main" });
+        const commits = await git.branchFileHistory(repoRoot, baseCommit, headCommit, files, headPaths);
         return commits.map(c => [c.subject, c.paths.sort()] as const);
     };
     await run("init", "-qb", "main");
@@ -55,6 +55,21 @@ test("Since last review ignores staging but keeps edits and binary deletions aga
     await service.refresh(reviewId);
     const advanced = await service.fileHistory(reviewId);
     assert.deepEqual([staged.changed, advanced.changed], [["edited.txt"], ["edited.txt", "image.png", "removed.bin"]]);
+});
+
+test("a lazy history lookup follows the captured rename until the next refresh", async t => {
+    const { repoRoot, run, put, commit } = await branch(t);
+    const store = new Store(path.join(repoRoot, ".git", "reviews"));
+    const service = new ReviewService({ store, settings: new SettingsService({ store }) });
+    await put("one.txt", "original\n");
+    await commit("add");
+    await run("mv", "one.txt", "two.txt");
+    const reviewId = await service.ensureReview({ repoPath: repoRoot, base: "main" });
+    await run("mv", "two.txt", "one.txt");
+    const paths = async () => (await service.fileHistory(reviewId)).commits.map(c => c.paths);
+    assert.deepEqual(await paths(), [["two.txt"]]);
+    await service.refresh(reviewId);
+    assert.deepEqual(await paths(), [["one.txt"]]);
 });
 
 test("commit filters follow staged and chained renames through a merge and path reuse", async t => {
