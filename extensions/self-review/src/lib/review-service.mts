@@ -975,11 +975,14 @@ export class ReviewService extends EventEmitter {
         const oid = file?.imageSides?.[side];
         if (!file || !oid) throw notFound("No image on this side of the reviewed change.");
         const { repoRoot } = await this.getReview(reviewId);
-        let bytes = file.untracked ? null : await readGitBlob(repoRoot, oid, MAX_IMAGE_BYTES);
+        const blob = file.untracked ? null : await readGitBlob(repoRoot, oid, MAX_IMAGE_BYTES);
         // Git computes the worktree blob ID for diff without necessarily storing that blob.
-        if (!bytes && side === "new") bytes = await this.git.readMatchingWorkingImage(repoRoot, file, oid);
-        const type = bytes && diffImageType(bytes);
-        if (!bytes || !type) throw notFound("Image unavailable in this revision, unsupported, or over 2 MB.");
+        const bytes = blob ?? (side === "new" ? await this.git.readMatchingWorkingImage(repoRoot, file, oid) : null);
+        if (bytes === "too-large") throw notFound("The image exceeds 2 MB.");
+        if (bytes === "changed") throw notFound("The image changed since this revision. Refresh to compare the latest version.");
+        if (!bytes) throw notFound("The image for this revision is not available locally.");
+        const type = diffImageType(bytes);
+        if (!type) throw notFound("Unsupported image format.");
         return { bytes, mimeType: DIFF_IMAGE_TYPES[type] };
     }
 

@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("57e5edf01fbb38228a422803fa8c1dbb41c38af66b23fc21a740e9432e5ab8e2");
+__selfReviewAssertBuild("c0c3a72cef78c46f89b6e65441cc3fb30b84d51a17236688cb0a6617151e05d0");
 // Read-only git access for capturing review snapshots. Never mutates the repository:
 // GIT_OPTIONAL_LOCKS=0 keeps diff/status from rewriting the index.
 import { allFinished, readGitBlobPrefixes, runGit } from "./git-process.mjs";
@@ -93,7 +93,7 @@ async function readRepoFile(repoRoot, relPath, maxBytes = Infinity, hashOversize
     const handle = await open(resolved, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     try {
         if (!hashOversized && (await handle.stat()).size > maxBytes)
-            return null;
+            return { tooLarge: true };
         if (!Number.isFinite(maxBytes))
             return { buffer: await handle.readFile() };
         const hash = createHash("sha256");
@@ -104,7 +104,7 @@ async function readRepoFile(repoRoot, relPath, maxBytes = Infinity, hashOversize
             hash.update(chunk);
             size += chunk.length;
             if (!hashOversized && size > maxBytes)
-                return null;
+                return { tooLarge: true };
             if (size <= maxBytes)
                 chunks.push(chunk);
             else
@@ -181,7 +181,7 @@ async function addImageSides(repoRoot, baseCommit, patches, textImageIds) {
                 continue;
             // Git's diff names an unstaged file's blob without storing it; use the file only if its bytes still match.
             const bytes = signatures.get(oid) ?? (side === "new" ? await readMatchingWorkingImage(repoRoot, file, oid) : null);
-            const type = bytes && diffImageType(bytes);
+            const type = Buffer.isBuffer(bytes) && diffImageType(bytes);
             if (!type)
                 continue;
             images[side] = oid;
@@ -537,11 +537,13 @@ export async function readCommitFile(repoRoot, commit, relPath) {
 export async function readMatchingWorkingImage(repoRoot, file, expected) {
     try {
         const result = await readRepoFile(repoRoot, file.path, MAX_IMAGE_BYTES, false);
-        if (!result || result.tooLarge)
+        if (!result)
             return null;
+        if (result.tooLarge)
+            return "too-large";
         const bytes = result.buffer;
         if (file.untracked)
-            return result.contentHash === expected ? bytes : null;
+            return result.contentHash === expected ? bytes : "changed";
         const blobId = (content) => createHash(expected.length === 64 ? "sha256" : "sha1")
             .update(`blob ${content.length}\0`).update(content).digest("hex");
         if (blobId(bytes) === expected)
@@ -549,7 +551,7 @@ export async function readMatchingWorkingImage(repoRoot, file, expected) {
         // Git hashes text after converting CRLF to LF on check-in (core.autocrlf, text, eol). XML parsers read CRLF as
         // LF, so an SVG that matches once converted renders exactly as its blob does.
         const normalized = diffImageType(bytes) === "svg" && Buffer.from(bytes.toString("latin1").replaceAll("\r\n", "\n"), "latin1");
-        return normalized && blobId(normalized) === expected ? bytes : null;
+        return normalized && blobId(normalized) === expected ? bytes : "changed";
     }
     catch (err) {
         if (errorCode(err) === "ENOENT" || errorCode(err) === "ENOTDIR")
