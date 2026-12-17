@@ -12,7 +12,7 @@ import { IMAGE_SIDE_LABELS, imageFailureView, type ImageEntry } from "./image-di
 import { comparisonView, emptyFilters, fileTreeView, isFileHistory, isHeadPaths, lastCompletedReview } from "./file-tree-view.mjs";
 import {
     categoryLabel, discussionCountView, lessonStatus, lessonStatusTitle, lineDraftRows, lineLabel, locationLabel as locLabel,
-    sidebarCounts, sumDiscussionCounts, threadView,
+    navigationCounts, sidebarCounts, sumDiscussionCounts, threadView,
 } from "./thread-view.mjs";
 import { closingCodeRun, closingInlineDelimiter, MD_RENDER_DESTINATION, MD_RENDER_TOKENS } from "./markdown-inline.mjs";
 import type { DeliveryNoticeView, DiscussionCounts, MessageView, ThreadView, ThreadViewContext } from "./thread-view.mjs";
@@ -25,7 +25,8 @@ import type {
 } from "../../types/review.js";
 
 type View =
-    | { type: "overview" | "lessons" | "agent-comments" | "history" }
+    | { type: "overview"; linkedThreadId?: string }
+    | { type: "lessons" | "agent-comments" | "history" }
     | { type: "file" | "folder"; path: string };
 type Language = keyof typeof SOURCE_KEYWORDS | "css" | "xml" | "json" | "yaml" | "markdown";
 type LexicalState = {
@@ -218,7 +219,8 @@ function onRefreshProgress(event: MessageEvent<string>): void {
 
 function isView(value: unknown): value is View {
     if (!isRecord(value)) return false;
-    if (value.type === "overview" || value.type === "lessons" || value.type === "agent-comments" || value.type === "history") return true;
+    if (value.type === "overview") return value.linkedThreadId === undefined || typeof value.linkedThreadId === "string";
+    if (value.type === "lessons" || value.type === "agent-comments" || value.type === "history") return true;
     return (value.type === "file" || value.type === "folder") && typeof value.path === "string";
 }
 
@@ -3562,7 +3564,8 @@ function discussionCountsHtml(counts: DiscussionCounts | undefined): string {
 }
 
 function navLabelHtml(name: string, counts: DiscussionCounts | undefined): string {
-    return `<span class="nav-label"><span class="name">${esc(name)}</span>${discussionCountsHtml(counts)}</span>`;
+    const visible = navigationCounts(counts, state.snapshot?.files.length);
+    return `<span class="nav-label"><span class="name">${esc(name)}</span>${discussionCountsHtml(visible)}</span>`;
 }
 
 const CHEVRON = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
@@ -3642,9 +3645,6 @@ function descriptionHtml(view: ReturnType<typeof overviewViewModel>): string {
     if (!d) return "";
     const content = `<div class="muted">${esc(d.metadata)}</div>`
         + (d.body !== undefined ? md(d.body) : `<div class="empty">No saved description. Descriptions are not generated automatically. Ask Copilot below to describe the purpose, behavior, scope, verification, and risks.</div>`);
-    if (d.historyKey) {
-        return `<details class="card description" data-history-key="${esc(d.historyKey)}"><summary>${esc(d.heading)}</summary>${content}</details>`;
-    }
     return `<div class="section-head"><h2>${esc(d.heading)}</h2><span class="spacer"></span>`
         + (view.empty ? "" : `<button data-action="discuss-description">Discuss / request edits</button>`)
         + `</div><div class="card description">${content}</div>`;
@@ -4029,6 +4029,12 @@ function pinComposers(): void {
     // Row indices belong to the previous snapshot, never to the refreshed diff.
     state.selection = null;
     persistPinnedComposers();
+}
+
+function hasComposerWork(key: string): boolean {
+    const active = document.activeElement;
+    return Boolean(getDraft(key) || getDraftImages(key).length || imageUploads.has(key) || state.pending.has(key)
+        || (active instanceof HTMLTextAreaElement && active.dataset.composer === key));
 }
 
 function composerHtml(key: string, {
@@ -4582,15 +4588,14 @@ function historyView(): string {
 function overviewView(context: ThreadViewContext = threadViewContext("overview")): string {
     const r = state.review;
     if (!r) return "";
-    const view = overviewViewModel(r, state.snapshot?.files.length);
-    // Older runs' simplification reports are shown with their run under Agent reviews.
-    const reports = currentAgentReviews()?.reportThreadIds;
-    const threads = r.threads.filter((t) => !reports?.has(t.threadId));
-    const overall = threads.filter((t) => t.kind === "overview" && t.status === "active");
-    const unplaced = threads.filter((t) => t.kind !== "overview" && t.status === "active" && !isPlaced(t));
-    const others = threads.filter((t) => t.kind !== "overview");
-    const active = others.filter((t) => t.status === "active");
-    const done = threads.filter((t) => t.status !== "active");
+    const view = overviewViewModel(r, {
+        fileCount: state.snapshot?.files.length,
+        reportThreadIds: currentAgentReviews()?.reportThreadIds,
+        linkedThreadId: state.view.type === "overview" ? state.view.linkedThreadId : undefined,
+        hasOverviewDraft: hasComposerWork("overview:new"),
+        context,
+    });
+    const { overall, unplaced, active, done } = view;
     const listRow = (t: ReviewThread) => {
         const last = t.messages[t.messages.length - 1];
         const lastUser = [...t.messages].reverse().find((m) => m.author === "user");
@@ -4605,11 +4610,11 @@ function overviewView(context: ThreadViewContext = threadViewContext("overview")
     };
     return emptyDiffHtml()
         + descriptionHtml(view)
-        + `<h2>Overall discussion</h2>`
-        + (overall.length ? overall.map((t) => threadHtml(t, context)).join("") : `<div class="empty">No overall comments yet.</div>`)
-        + `<div class="thread">${composerHtml("overview:new", { kind: "overview", label: view.discussionLabel, placeholder: view.placeholder, alwaysOpen: true })}</div>`
+        + (view.showDiscussion ? `<h2>Overall discussion</h2>` : "")
+        + (view.showNoComments ? `<div class="empty">No overall comments yet.</div>` : overall.map((t) => threadHtml(t, context)).join(""))
+        + (view.showComposer ? `<div class="thread">${composerHtml("overview:new", { kind: "overview", label: view.discussionLabel, placeholder: view.placeholder, alwaysOpen: true })}</div>` : "")
         + (unplaced.length ? `<h2>Comments outside the current diff (${unplaced.length})</h2>${unplaced.map((t) => threadHtml(t, context)).join("")}` : "")
-        + `<h2>Active threads (${active.length})</h2><div class="card">${active.length ? active.map(listRow).join("") : `<div class="empty">${esc(view.noThreads)}</div>`}</div>`
+        + (active ? `<h2>Active threads (${active.length})</h2><div class="card">${active.length ? active.map(listRow).join("") : `<div class="empty">No active threads. Select lines in a file to comment.</div>`}</div>` : "")
         + (done.length ? `<h2>Closed threads (${done.length})</h2>${done.map((t) => threadHtml(t, context)).join("")}` : "");
 }
 
@@ -4905,10 +4910,7 @@ function fileView(
     const sel = state.selection?.path === file.path ? state.selection : null;
     const selRange = sel ? selectionRange(file, sel) : null;
     const lineKey = selRange ? lineComposerKey(file.path, selRange) : "";
-    const active = document.activeElement;
-    const drafts = lineDraftRows(file.path, lineKey, composerContexts, key =>
-        Boolean(getDraft(key) || getDraftImages(key).length || imageUploads.has(key) || state.pending.has(key)
-            || (active instanceof HTMLTextAreaElement && active.dataset.composer === key)));
+    const drafts = lineDraftRows(file.path, lineKey, composerContexts, hasComposerWork);
     const syntax = highlightFile(file);
     html.push(`<div class="diff${file.full ? " full" : ""}">`);
     file.hunks.forEach((hunk: DiffHunk, h: number) => {
@@ -5054,6 +5056,9 @@ function jumpToThread(threadId: string): void {
     if ((inFile || unplacedInFile) && path && state.view.type === "folder" && inDir(path, state.view.path)) {
         state.fileFold.set(path, false);
         render();
+    } else if (state.snapshot?.files.length === 0 && t.status !== "active") {
+        // A direct link (for example, from a lesson) should still reveal its discussion.
+        navigate({ type: "overview", linkedThreadId: threadId });
     } else {
         navigate((inFile || unplacedInFile) && path ? { type: "file", path } : { type: "overview" });
     }

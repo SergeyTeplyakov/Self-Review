@@ -222,6 +222,10 @@ export function discussionCountView({ total, toAddress }: DiscussionCounts) {
     };
 }
 
+export function navigationCounts(counts: DiscussionCounts | undefined, fileCount: number | undefined) {
+    return fileCount === 0 && !counts?.toAddress ? undefined : counts;
+}
+
 export function sumDiscussionCounts(counts: Iterable<DiscussionCounts | undefined>): DiscussionCounts {
     const result = { total: 0, toAddress: 0 };
     for (const count of counts) {

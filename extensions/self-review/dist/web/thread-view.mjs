@@ -60,6 +60,9 @@ export function discussionCountView({ total, toAddress }) {
         title: `${toAddress} active / ${total} total discussions. Active means work still requiring action. Each thread counts once, not once per reply or reviewer.`,
     };
 }
+export function navigationCounts(counts, fileCount) {
+    return fileCount === 0 && !counts?.toAddress ? undefined : counts;
+}
 export function sumDiscussionCounts(counts) {
     const result = { total: 0, toAddress: 0 };
     for (const count of counts) {

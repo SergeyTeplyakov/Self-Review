@@ -136,7 +136,8 @@ threads once, including fixed, resolved, closed, ignored, and stale history.
 Fixing the last active issue changes **1/23** to **0/23**; reopening it restores
 **1/23**, without adding a discussion. There is no separate badge repeating the
 active count. Standalone run reports are not discussions, and unpublished
-model candidates are not counted.
+model candidates are not counted. On an empty diff the sidebar hides counts
+with no work requiring action; the underlying totals are unchanged.
 
 An unapproved finding from a superseded run, one with an outdated anchor, a
 skipped finding, or one rated not useful is not outstanding work. An approved

@@ -607,29 +607,92 @@ test("missing and older descriptions are not presented as pending generation or 
     assert.match(app.run("overviewView()"), /Earlier diff: description has not been updated for the current revision/);
 });
 
-test("an empty diff folds only the earlier overview, not the discussion or a current description", async () => {
+test("an empty Overview hides earlier work and idle counters until files return in either scope", async () => {
     const app = await loadApp();
     const description = { version: 12, revisionId: "r426", body: "Earlier work" };
-    app.state.review = reviewFixture({ currentRevisionId: "r614", description });
-    app.state.snapshot = { revisionId: "r614", files: [] };
-    const html = app.run("overviewView()");
-    assert.match(html, /No changes to review\./);
-    assert.doesNotMatch(html, /Change overview|Discuss \/ request edits|Select lines in a file|Ask to revise the description/);
-    assert.match(html, /<details [^>]*data-history-key="[^"]+"><summary>Previous overview · r426<\/summary>[\s\S]*?Earlier work[\s\S]*?<\/details>[\s\S]*?Overall discussion/);
-    assert.doesNotMatch(html, /<details[^>]*\bopen\b[^>]*><summary>Previous overview/);
+    const threads = Array.from({ length: 6 }, (_, i) => ({
+        threadId: `old-${i}`, status: "resolved", kind: "line",
+        agentReview: { runId: "old", revisionId: "r426", model: "reviewer", category: "bug", severity: "required" },
+        messages: [{ messageId: `m${i}`, author: "agent", body: "Old discussion", createdAt: "2026-01-01T00:00:00Z" }],
+    }));
+    for (const scope of ["all", "pending"]) {
+        app.state.review = reviewFixture({ scope, currentRevisionId: "r624", description, threads });
+        app.state.snapshot = { revisionId: "r624", files: [] };
+        const empty = app.run("overviewView()");
+        assert.match(empty, scope === "all" ? /No changes to review/ : /Switch to All changes/);
+        assert.equal(empty, app.run("emptyDiffHtml()"));
+        app.run("renderSide()");
+        assert.doesNotMatch(app.node("#side").innerHTML, /discussion-total/);
 
-    app.state.review = reviewFixture({ currentRevisionId: "r614", description: { ...description, revisionId: "r614" } });
+        app.state.snapshot = { revisionId: "r625", files: [{ path: "new.ts", status: "added", hunks: [], additions: 0, deletions: 0 }] };
+        app.state.review.currentRevisionId = "r625";
+        app.run(`fileFilters.query = "no-match"; renderSide()`);
+        const side = app.node("#side").innerHTML;
+        assert.match(side, /No matching files/);
+        assert.equal(side.match(/0\/6 discussions/g)?.length, 2);
+        const restored = app.run("overviewView()");
+        assert.match(restored, /Change overview[\s\S]*Earlier work[\s\S]*Overall discussion[\s\S]*Closed threads \(6\)/);
+        app.run(`fileFilters.query = ""`);
+    }
+});
+
+test("an empty Overview keeps only a description saved for this revision", async () => {
+    const app = await loadApp();
+    app.state.snapshot = { revisionId: "r614", files: [] };
+    app.state.review = reviewFixture({ currentRevisionId: "r614", description: { version: 12, revisionId: "r614", body: "Current note" } });
     const current = app.run("overviewView()");
-    assert.doesNotMatch(current, /Change overview|Previous overview|Earlier diff/);
-    assert.match(current, /Saved overview[\s\S]*Earlier work/);
-    app.state.review = reviewFixture();
-    assert.doesNotMatch(app.run("overviewView()"), /Change overview|No saved description|Discuss \/ request edits/);
+    assert.doesNotMatch(current, /Change overview|Previous overview|Earlier diff|Overall discussion|textarea/);
+    assert.match(current, /Saved overview[\s\S]*Current note/);
+    app.state.review = reviewFixture({ currentRevisionId: "r614" });
+    assert.equal(app.run("overviewView()"), app.run("emptyDiffHtml()"));
+});
+
+test("an empty Overview retains active discussions, drafts, attachments and delivery recovery, not unrelated history", async () => {
+    const app = await loadApp();
+    const thread = (threadId: string, delivery = "replied", status = "closed", kind = "overview") => ({
+        threadId, kind, status,
+        messages: [{ messageId: threadId, author: "user", body: threadId, delivery: { state: delivery }, createdAt: "2026-01-01" }],
+    });
+    app.state.review = reviewFixture({ threads: [
+        thread("question", "queued", "active"), thread("outside", "replied", "active", "line"),
+        thread("reply"), thread("image"), thread("failed", "failed"), thread("held", "draft"),
+        thread("queued", "queued"), thread("silent", "no-reply"), thread("history"),
+    ] });
+    app.state.snapshot = { files: [] };
+    app.run(`setDraft("reply:reply", "Keep editing"); setDraftImages("reply:image", ["my-image"]); renderSide()`);
+    assert.match(app.node("#side").innerHTML, /1\/9 discussions/);
+    const html = app.run("overviewView()");
+    assert.match(html, /Overall discussion[\s\S]*data-thread-id="question"/);
+    assert.match(html, /Comments outside the current diff \(1\)[\s\S]*data-thread-id="outside"/);
+    assert.match(html, /Keep editing[\s\S]*data-image="my-image"/);
+    assert.match(html, /data-action="retry" data-message="failed"/);
+    assert.match(html, /data-action="send-draft" data-message="held"/);
+    assert.match(html, /data-thread-id="queued"[\s\S]*Queued for Copilot/);
+    assert.match(html, /data-action="retry" data-message="silent"/);
+    assert.doesNotMatch(html, /data-thread-id="history"|overview:new|Active threads/);
+    app.run(`setDraftImages("overview:new", ["new-image"])`);
+    assert.match(app.run("overviewView()"), /data-composer="overview:new"[\s\S]*data-image="new-image"/);
+    app.run(`setDraftImages("overview:new", []); state.pending.set("overview:new", { error: "Save failed" })`);
+    assert.match(app.run("overviewView()"), /Save failed/);
+});
+
+test("following a link to a closed discussion on an empty diff reveals only that thread", async () => {
+    const app = await loadApp();
+    app.state.review = reviewFixture({ threads: ["linked", "other"].map(threadId => ({
+        threadId, kind: "overview", status: "resolved", messages: [{ author: "agent", body: threadId, createdAt: "2026-01-01" }],
+    })) });
+    app.state.snapshot = { files: [] };
+    app.run(`renderRuler = () => {}; revealPendingJump = () => {}; jumpToThread("linked")`);
+    assert.match(app.node("#main").innerHTML, /data-thread-id="linked"/);
+    assert.doesNotMatch(app.node("#main").innerHTML, /data-thread-id="other"/);
+    app.run(`navigate({ type: "overview" })`);
+    assert.equal(app.node("#main").innerHTML, app.run("emptyDiffHtml()"));
 });
 
 test("a stale overview stays expanded while loading and when a file has no text changes", async () => {
     const app = await loadApp();
     app.state.review = reviewFixture({ description: { version: 2, revisionId: "r0", body: "File rename" } });
-    assert.doesNotMatch(app.run("overviewView()"), /Previous overview/);
+    assert.match(app.run("overviewView()"), /Change overview[\s\S]*File rename/);
     app.state.snapshot = { files: [{ path: "renamed", hunks: [], additions: 0, deletions: 0 }] };
     const html = app.run("overviewView()");
     assert.doesNotMatch(html, /Previous overview/);
