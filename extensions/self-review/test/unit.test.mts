@@ -609,6 +609,61 @@ test("syntax highlighting escapes source, preserves text, and recognizes code an
     assert.equal(vm.runInContext('syntaxLanguage("notes.txt")', context), null);
 });
 
+test("TypeScript and JavaScript module diffs highlight both deleted and added code", async () => {
+    const context = vm.createContext({
+        URLSearchParams, location: { search: "" },
+        document: { addEventListener() {}, querySelector: () => ({}) },
+        localStorage: { getItem: () => null }, setInterval() {},
+    });
+    await loadApp(context);
+    for (const ext of ["ts", "tsx", "mts", "cts", "d.MTS", "js", "mjs", "cjs", "jsx"]) {
+        const file = { path: `src/example.${ext}`, hunks: [{ rows: [
+            { t: "del", o: 1, n: null, s: "export const before = 1;" },
+            { t: "add", o: null, n: 1, s: 'export const after = "<new>"; // note' },
+        ] }] };
+        const [[oldRow, newRow]] = vm.runInContext(`highlightFile(${JSON.stringify(file)})`, context);
+        assert.match(oldRow, /syn-keyword">const/, file.path);
+        assert.match(newRow, /syn-string">&quot;&lt;new&gt;&quot;/, file.path);
+        assert.match(newRow, /syn-comment">\/\/ note/, file.path);
+    }
+    const typed = vm.runInContext('highlightLine("type Key = keyof Data;", syntaxLanguage("types.d.cts"))', context);
+    assert.match(typed, /syn-keyword">type</);
+    assert.match(typed, /syn-keyword">keyof</);
+});
+
+test("source files and Markdown fences use the same language-specific keywords and comments", async () => {
+    const context = vm.createContext({
+        URLSearchParams, location: { search: "" },
+        document: { addEventListener() {}, querySelector: () => ({}) },
+        localStorage: { getItem: () => null }, setInterval() {},
+    });
+    await loadApp(context);
+    for (const [ext, fence, keyword, rest, comment] of [
+        ["mts", "typescript", "satisfies", " Options", "// note"],
+        ["py", "python", "def", " halve(x): return x // 2", "# note"],
+        ["PS1", "powershell", "Function", " Read-File {}", "# note"],
+        ["go", "go", "func", " main() {}", "// note"],
+        ["rs", "rust", "fn", " main() {}", "// note"],
+        ["rb", "ruby", "unless", " valid", "# note"],
+        ["php", "php", "function", " read() {}", "// note"],
+        ["sh", "bash", "then", " echo $# '#'", "# note"],
+        ["sql", "sql", "SELECT", " '--' FROM items", "-- note"],
+        ["cc", "c++", "class", " Example {};", "// note"],
+    ]) {
+        const source = `${keyword}${rest} ${comment}`;
+        const line = (language: string): string => vm.runInContext(`highlightLine(${JSON.stringify(source)}, ${language})`, context);
+        const html = line(`syntaxLanguage("example.${ext}")`);
+        assert.ok(html.includes(`class="syn-keyword">${keyword}</span>`), ext);
+        assert.ok(html.endsWith(`<span class="syn-comment">${comment}</span>`), ext);
+        assert.equal(line(`fenceLanguage("${fence}")`), html, fence);
+        assert.equal(html.replace(/<\/?span\b[^>]*>/g, ""), source.replaceAll("'", "&#39;"), ext);
+    }
+    const css = vm.runInContext('highlightLine(".item { color: #abc; } /* note */", syntaxLanguage("theme.css"))', context);
+    assert.match(css, /syn-property">color</);
+    assert.match(css, /syn-number">#abc</);
+    assert.match(css, /syn-comment/);
+});
+
 test("multiline syntax state stays separate for old and new sides and resets over missing context", async () => {
     const context = vm.createContext({
         URLSearchParams, location: { search: "" },

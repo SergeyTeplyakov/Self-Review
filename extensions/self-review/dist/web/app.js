@@ -465,12 +465,38 @@ function esc(value) {
     return String(value ?? "").replace(/[&<>"']/g, (character) => entities[character] ?? character);
 }
 const CODE_KEYWORDS = new Set(("abstract as async await base bool boolean break byte case catch char checked class const continue decimal default delegate delete do double else enum event export extends extern false finally fixed float for foreach from function get if implements import in init int interface internal is let lock long namespace new null object operator out override params partial private protected public readonly record ref required return sbyte sealed set short sizeof stackalloc static string struct super switch this throw true try typeof uint ulong unchecked undefined unsafe ushort using var virtual void volatile while with yield").split(" "));
+const SOURCE_KEYWORDS = {
+    code: CODE_KEYWORDS,
+    typescript: new Set([...CODE_KEYWORDS, ..."any asserts bigint constructor declare infer instanceof keyof module never number of satisfies symbol type unique unknown".split(" ")]),
+    python: new Set("and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return True try while with yield".split(" ")),
+    powershell: new Set("begin break catch class continue data do dynamicparam else elseif end enum exit filter finally for foreach function if in param process return switch throw trap try until using while".split(" ")),
+    go: new Set("break case chan const continue default defer else fallthrough false for func go goto if import interface map nil package range return select struct switch true type var".split(" ")),
+    rust: new Set("as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while".split(" ")),
+    ruby: new Set("alias and begin break case class def do else elsif end ensure false for if in module next nil not or redo rescue retry return self super then true undef unless until when while yield".split(" ")),
+    php: new Set("abstract and array as break case catch class const continue declare default do echo else elseif enum extends false final finally fn for foreach function if implements include instanceof interface namespace new null or private protected public readonly require return static switch throw trait true try use while yield".split(" ")),
+    shell: new Set("case do done elif else esac export fi for function if in local return then until while".split(" ")),
+    sql: new Set("all alter and as asc begin by case create delete desc distinct drop else end exists false from group having in index inner insert into is join left like limit not null on or order outer right select set table then true union update values view when where with".split(" ")),
+};
 const highlightedFiles = new WeakMap();
 function syntaxLanguage(filePath) {
     const ext = filePath.split(".").pop()?.toLowerCase() ?? "";
-    if (["cs", "js", "mjs", "cjs", "jsx", "ts", "tsx", "java", "c", "h", "cpp", "hpp"].includes(ext))
+    if (["ts", "tsx", "mts", "cts"].includes(ext))
+        return "typescript";
+    if (["cs", "csx", "js", "mjs", "cjs", "jsx", "java", "c", "h", "cc", "hh", "cpp", "hpp", "cxx", "hxx"].includes(ext))
         return "code";
-    if (["xml", "html", "htm", "csproj", "props", "targets", "config", "svg", "xaml"].includes(ext))
+    if (["py", "pyi", "pyw"].includes(ext))
+        return "python";
+    if (["ps1", "psm1", "psd1"].includes(ext))
+        return "powershell";
+    if (["sh", "bash", "zsh"].includes(ext))
+        return "shell";
+    if (ext === "rs")
+        return "rust";
+    if (ext === "rb")
+        return "ruby";
+    if (ext === "go" || ext === "php" || ext === "sql" || ext === "css")
+        return ext;
+    if (["xml", "html", "htm", "csproj", "fsproj", "vbproj", "vcxproj", "props", "targets", "config", "svg", "xaml"].includes(ext))
         return "xml";
     if (["json", "jsonc"].includes(ext))
         return "json";
@@ -486,11 +512,19 @@ function highlightLine(text, language, lexical = {}) {
         return esc(text);
     if (language === "markdown")
         return highlightMarkdown(text, lexical);
+    const keywords = language === "xml" || language === "json" || language === "yaml" || language === "css" ? null : SOURCE_KEYWORDS[language];
+    const ignoreCase = language === "powershell" || language === "sql" || language === "php";
+    const lineComment = language === "sql" ? "--"
+        : language === "xml" || language === "css" ? null
+            : language === "python" || language === "ruby" || language === "powershell" || language === "shell" || language === "yaml" ? "#"
+                : "//";
+    const blockComment = language === "xml" ? "<!--" : language === "powershell" ? "<#" : lineComment === "#" ? null : "/*";
     const out = [];
     const emit = (value, kind) => out.push(kind ? `<span class="syn-${kind}">${esc(value)}</span>` : esc(value));
     const tokens = language === "xml"
         ? /<!--|<\/?[\w:.-]+|\/?>|[\w:.-]+(?=\s*=)|"(?:[^"]*)"|'(?:[^']*)'/g
-        : /\/\*|\/\/.*$|#[^\n]*$|@"(?:""|[^"])*"|\$?"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b(?:0[xX][\da-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b|[A-Za-z_$][\w$]*/g;
+        : language === "css" ? /\/\*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[.#@]?[\w-]+/g
+            : /\/\*|\/\/|<#|#|--|@"(?:""|[^"])*"|\$?"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b(?:0[xX][\da-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b|[A-Za-z_$][\w$]*/g;
     let offset = 0;
     while (offset < text.length) {
         if (lexical.comment) {
@@ -512,8 +546,17 @@ function highlightLine(text, language, lexical = {}) {
         emit(text.slice(offset, match.index));
         const token = match[0];
         offset = tokens.lastIndex;
-        if ((language === "xml" && token === "<!--") || (language === "code" && token === "/*")) {
-            lexical.comment = language === "xml" ? "-->" : "*/";
+        if (token === lineComment || (language === "php" && token === "#" && text[offset] !== "[")) {
+            // Keep embedded hashes such as shell's $# and YAML URL fragments in the source token stream.
+            if ((language === "shell" || language === "yaml") && match.index > 0 && !/\s/.test(text[match.index - 1])) {
+                emit(token);
+                continue;
+            }
+            emit(text.slice(match.index), "comment");
+            break;
+        }
+        if (token === blockComment) {
+            lexical.comment = token === "<!--" ? "-->" : token === "<#" ? "#>" : "*/";
             emit(token, "comment");
         }
         else if (language === "xml") {
@@ -525,27 +568,30 @@ function highlightLine(text, language, lexical = {}) {
             if (/\/?>$/.test(token))
                 lexical.tag = false;
         }
-        else if ((language === "code" || language === "json") && token.startsWith("//")
-            || language === "yaml" && token.startsWith("#")) {
-            emit(token, "comment");
-        }
         else if (/^(?:@|\$)?["'`]/.test(token)) {
             emit(token, language === "json" && /^\s*:/.test(text.slice(offset)) ? "property" : "string");
+        }
+        else if (language === "css") {
+            const kind = /^#[a-f\d]{3,8}$/i.test(token) || /^\d/.test(token) ? "number"
+                : /^[.#@]/.test(token) ? "keyword" : /^\s*:/.test(text.slice(offset)) ? "property" : null;
+            emit(token, kind);
         }
         else if (/^\d/.test(token)) {
             emit(token, "number");
         }
         else {
-            const kind = language === "code" && CODE_KEYWORDS.has(token)
-                || language !== "code" && /^(true|false|null)$/.test(token) ? "keyword"
+            const kind = (keywords ? keywords.has(ignoreCase ? token.toLowerCase() : token) : /^(true|false|null)$/.test(token)) ? "keyword"
                 : language === "yaml" && /^\s*:/.test(text.slice(offset)) ? "property"
-                    : language === "code" && /^[A-Z]/.test(token) ? "type" : null;
+                    : keywords && !ignoreCase && /^[A-Z]/.test(token) ? "type" : null;
             emit(token, kind);
         }
     }
     return out.join("");
 }
-const MD_FENCE_ALIASES = { javascript: "js", typescript: "ts", csharp: "cs", "c#": "cs", "c++": "cpp", markdown: "md" };
+const MD_FENCE_ALIASES = {
+    javascript: "js", typescript: "ts", csharp: "cs", "c#": "cs", "c++": "cpp", markdown: "md",
+    python: "py", powershell: "ps1", pwsh: "ps1", rust: "rs", ruby: "rb", shell: "sh",
+};
 const MD_INLINE = /\\[!-\/:-@[-`{-~]|`+|<!--|!?\[|<(?:https?:\/\/|mailto:)[^<>\s]+>|(?<![\w/])https?:\/\/[^\s<>]*[^\s<>.,;:!?'")\]]|<\/?[A-Za-z][\w-]*(?:\s[^<>]*)?\/?>|\*\*|__|~~|[*_|]/g;
 const MD_LINK = /!?\[((?:\\.|[^\\\]\n])*)\](?:\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)((?:\s+(?:"[^"]*"|'[^']*'))?\s*)\)|\[([^\]\n]*)\])/y;
 const MD_STYLES = { "**": "strong", __: "strong", "*": "em", _: "em", "~~": "del" };
