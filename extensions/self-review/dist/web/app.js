@@ -531,12 +531,24 @@ function powershellCommentStart(text, index) {
         start--;
     return start === 0 || /[=;({,]/.test(text[start - 1]) || /\breturn$/i.test(text.slice(0, start));
 }
+function powershellStringEnd(text, offset, quote) {
+    for (let i = offset; i < text.length; i++) {
+        if (quote === '"' && text[i] === "`")
+            i++;
+        else if (text[i] === quote) {
+            if (text[i + 1] !== quote)
+                return i;
+            i++;
+        }
+    }
+    return -1;
+}
 function sourceTokens(delimiters) {
     const words = /\b(?:0[xX][\da-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b|[A-Za-z_$][\w$]*/;
     return new RegExp(`${delimiters.source}|${words.source}`, `g${delimiters.flags}`);
 }
 const DEFAULT_TOKENS = sourceTokens(/\/\*|\/\/|#|--|@"(?:""|[^"])*"|\$?"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/);
-const POWERSHELL_TOKENS = sourceTokens(/`.|<#|#|@["'][ \t]*$|"(?:`.|""|[^"`])*"|'(?:''|[^'])*'/);
+const POWERSHELL_TOKENS = sourceTokens(/`.|<#|#|@["'][ \t]*$|["']/);
 // Backslashes escape unquoted characters and ANSI-C quotes, but are literal inside ordinary single quotes.
 const SHELL_TOKENS = sourceTokens(/\\.|[#()]|\$'(?:\\.|[^'\\])*'|'[^']*'|"(?:\\.|[^"\\])*"/);
 const GO_TOKENS = sourceTokens(/\/\*|\/\/|`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/);
@@ -589,6 +601,8 @@ function highlightLine(text, language, lexical = {}) {
             let end;
             if (lexical.string?.mode === "lineStart")
                 end = text.startsWith(delimiter) ? 0 : -1;
+            else if (lexical.string?.mode === "powershell")
+                end = powershellStringEnd(text, offset, delimiter);
             else if (language === "rust" && lexical.comment)
                 end = rustCommentEnd(text, offset, lexical);
             else
@@ -642,7 +656,14 @@ function highlightLine(text, language, lexical = {}) {
             emit(text.slice(match.index), "comment");
             break;
         }
-        if (language === "powershell" && token.startsWith("@")) {
+        if (language === "powershell" && (token === '"' || token === "'")) {
+            const end = powershellStringEnd(text, offset, token);
+            if (end < 0)
+                lexical.string = { end: token, mode: "powershell" };
+            offset = end < 0 ? text.length : end + 1;
+            emit(text.slice(match.index, offset), "string");
+        }
+        else if (language === "powershell" && token.startsWith("@")) {
             lexical.string = { end: token[1] + "@", mode: "lineStart" };
             emit(token, "string");
         }

@@ -30,7 +30,7 @@ type Language = keyof typeof SOURCE_KEYWORDS | "css" | "xml" | "json" | "yaml" |
 type LexicalState = {
     comment?: string | null;
     rustCommentDepth?: number;
-    string?: { end: string; mode: "raw" | "escaped" | "lineStart" };
+    string?: { end: string; mode: "raw" | "escaped" | "lineStart" | "powershell" };
     shellParens?: ("substitution" | "group")[];
     tag?: boolean;
     fence?: { marker: string; language: Language | null; lexical: LexicalState } | null;
@@ -723,13 +723,24 @@ function powershellCommentStart(text: string, index: number): boolean {
     return start === 0 || /[=;({,]/.test(text[start - 1]) || /\breturn$/i.test(text.slice(0, start));
 }
 
+function powershellStringEnd(text: string, offset: number, quote: string): number {
+    for (let i = offset; i < text.length; i++) {
+        if (quote === '"' && text[i] === "`") i++;
+        else if (text[i] === quote) {
+            if (text[i + 1] !== quote) return i;
+            i++;
+        }
+    }
+    return -1;
+}
+
 function sourceTokens(delimiters: RegExp): RegExp {
     const words = /\b(?:0[xX][\da-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b|[A-Za-z_$][\w$]*/;
     return new RegExp(`${delimiters.source}|${words.source}`, `g${delimiters.flags}`);
 }
 
 const DEFAULT_TOKENS = sourceTokens(/\/\*|\/\/|#|--|@"(?:""|[^"])*"|\$?"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/);
-const POWERSHELL_TOKENS = sourceTokens(/`.|<#|#|@["'][ \t]*$|"(?:`.|""|[^"`])*"|'(?:''|[^'])*'/);
+const POWERSHELL_TOKENS = sourceTokens(/`.|<#|#|@["'][ \t]*$|["']/);
 // Backslashes escape unquoted characters and ANSI-C quotes, but are literal inside ordinary single quotes.
 const SHELL_TOKENS = sourceTokens(/\\.|[#()]|\$'(?:\\.|[^'\\])*'|'[^']*'|"(?:\\.|[^"\\])*"/);
 const GO_TOKENS = sourceTokens(/\/\*|\/\/|`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/);
@@ -781,6 +792,7 @@ function highlightLine(text: string, language: Language | null, lexical: Lexical
         if (delimiter) {
             let end: number;
             if (lexical.string?.mode === "lineStart") end = text.startsWith(delimiter) ? 0 : -1;
+            else if (lexical.string?.mode === "powershell") end = powershellStringEnd(text, offset, delimiter);
             else if (language === "rust" && lexical.comment) end = rustCommentEnd(text, offset, lexical);
             else end = text.indexOf(delimiter, offset);
             while (lexical.string?.mode === "escaped" && end >= 0 && isEscaped(text, end, "\\")) {
@@ -830,7 +842,12 @@ function highlightLine(text: string, language: Language | null, lexical: Lexical
             emit(text.slice(match.index), "comment");
             break;
         }
-        if (language === "powershell" && token.startsWith("@")) {
+        if (language === "powershell" && (token === '"' || token === "'")) {
+            const end = powershellStringEnd(text, offset, token);
+            if (end < 0) lexical.string = { end: token, mode: "powershell" };
+            offset = end < 0 ? text.length : end + 1;
+            emit(text.slice(match.index, offset), "string");
+        } else if (language === "powershell" && token.startsWith("@")) {
             lexical.string = { end: token[1] + "@", mode: "lineStart" };
             emit(token, "string");
         } else if (match.groups?.rawHashes !== undefined) {

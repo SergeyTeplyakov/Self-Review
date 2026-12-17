@@ -734,14 +734,22 @@ test("multiline strings keep comment markers literal across diff rows and Markdo
     assert.match(shell[1], /#word; .*syn-keyword">if/);
     for (const quote of ["'", '"']) {
         const lines = [`$text = @${quote}  `, "<# not a comment", `inside ${quote}@`, `${quote}@; return # end`, "function Next {}"];
+        const continued = [`$text = ${quote}first`, `inside ${quote}${quote} <# literal`, `last${quote}; return # end`, "function Next {}"];
         for (const path of ["script.ps1", "README.md"]) {
-            const fenced = path === "README.md";
-            const source = fenced ? ["```pwsh", ...lines, "```"] : lines;
-            const rows = render(path, source.map((s, i) => ({ n: i + 1, s }))).slice(fenced ? 1 : 0);
+            const script = (body: string[]) => {
+                const fenced = path === "README.md";
+                const source = fenced ? ["```pwsh", ...body, "```"] : body;
+                return render(path, source.map((s, i) => ({ n: i + 1, s }))).slice(fenced ? 1 : 0);
+            };
+            const rows = script(lines);
             assert.match(rows[4], /syn-keyword">function/);
             assert.match(rows[1], /syn-string">&lt;# not a comment/);
             assert.match(rows[2], /syn-string">inside/);
             assert.match(rows[3], /syn-keyword">return.*syn-comment"># end/);
+            const ordinary = script(continued);
+            assert.match(ordinary[3], /syn-keyword">function/);
+            assert.match(ordinary[1], /syn-string">inside .*&lt;# literal/);
+            assert.match(ordinary[2], /syn-keyword">return.*syn-comment"># end/);
         }
     }
     const rust = render("sample.rs", [
