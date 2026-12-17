@@ -29,6 +29,7 @@ type View =
 type Language = keyof typeof SOURCE_KEYWORDS | "css" | "xml" | "json" | "yaml" | "markdown";
 type LexicalState = {
     comment?: string | null;
+    stringDelimiter?: "`" | '"""' | "'''";
     tag?: boolean;
     fence?: { marker: string; language: Language | null; lexical: LexicalState } | null;
 };
@@ -698,6 +699,28 @@ function syntaxLanguage(filePath: string): Language | null {
     return null;
 }
 
+function backslashEscaped(text: string, index: number): boolean {
+    let start = index;
+    while (text[start - 1] === "\\") start--;
+    return (index - start) % 2 !== 0;
+}
+
+function shellWordStart(text: string, index: number): boolean {
+    return index === 0 || (/[\s;&|()<>]/.test(text[index - 1]) && !backslashEscaped(text, index - 1));
+}
+
+function sourceTokens(delimiters: RegExp): RegExp {
+    const words = /\b(?:0[xX][\da-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b|[A-Za-z_$][\w$]*/;
+    return new RegExp(`${delimiters.source}|${words.source}`, `g${delimiters.flags}`);
+}
+
+const DEFAULT_TOKENS = sourceTokens(/\/\*|\/\/|#|--|@"(?:""|[^"])*"|\$?"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/);
+const POWERSHELL_TOKENS = sourceTokens(/<#|#|"(?:`.|""|[^"`])*"|'(?:''|[^'])*'/);
+const GO_TOKENS = sourceTokens(/\/\*|\/\/|`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/);
+const PYTHON_TOKENS = sourceTokens(/#|"""|'''|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/);
+// Rust lifetime markers are not opening quotes. Only consume a complete character literal.
+const RUST_TOKENS = sourceTokens(/\/\*|\/\/|"(?:\\.|[^"\\])*"|'(?:[^'\\\r\n\t]|\\(?:[nrt0'"\\]|x[\da-fA-F]{2}|u\{[\da-fA-F][\da-fA-F_]*\}))'/u);
+
 // Lexical highlighting only: escape every source fragment and preserve its exact text.
 function highlightLine(text: string, language: Language | null, lexical: LexicalState = {}): string {
     if (!language) return esc(text);
@@ -713,16 +736,25 @@ function highlightLine(text: string, language: Language | null, lexical: Lexical
     const emit = (value: string, kind?: string | null) => out.push(kind ? `<span class="syn-${kind}">${esc(value)}</span>` : esc(value));
     const tokens = language === "xml"
         ? /<!--|<\/?[\w:.-]+|\/?>|[\w:.-]+(?=\s*=)|"(?:[^"]*)"|'(?:[^']*)'/g
-        : language === "css" ? /\/\*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[.#@]?[\w-]+/g
-        : /\/\*|\/\/|<#|#|--|@"(?:""|[^"])*"|\$?"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b(?:0[xX][\da-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b|[A-Za-z_$][\w$]*/g;
+        : language === "css" ? /\/\*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[{};]|[.#@]?[\w-]+/g
+        : language === "powershell" ? POWERSHELL_TOKENS
+        : language === "go" ? GO_TOKENS
+        : language === "python" ? PYTHON_TOKENS
+        : language === "rust" ? RUST_TOKENS : DEFAULT_TOKENS;
+    let cssPosition: "start" | "value" | "selector" = "start";
     let offset = 0;
     while (offset < text.length) {
-        if (lexical.comment) {
-            const end = text.indexOf(lexical.comment, offset);
-            const next = end < 0 ? text.length : end + lexical.comment.length;
-            emit(text.slice(offset, next), "comment");
+        const delimiter = lexical.stringDelimiter ?? lexical.comment;
+        if (delimiter) {
+            let end = text.indexOf(delimiter, offset);
+            while (language === "python" && end >= 0 && backslashEscaped(text, end)) {
+                end = text.indexOf(delimiter, end + 1);
+            }
+            const next = end < 0 ? text.length : end + delimiter.length;
+            emit(text.slice(offset, next), lexical.stringDelimiter ? "string" : "comment");
             offset = next;
             if (end < 0) break;
+            lexical.stringDelimiter = undefined;
             lexical.comment = null;
             continue;
         }
@@ -737,14 +769,18 @@ function highlightLine(text: string, language: Language | null, lexical: Lexical
         offset = tokens.lastIndex;
         if (token === lineComment || (language === "php" && token === "#" && text[offset] !== "[")) {
             // Keep embedded hashes such as shell's $# and YAML URL fragments in the source token stream.
-            if ((language === "shell" || language === "yaml") && match.index > 0 && !/\s/.test(text[match.index - 1])) {
+            if ((language === "shell" && !shellWordStart(text, match.index))
+                || (language === "yaml" && match.index > 0 && !/\s/.test(text[match.index - 1]))) {
                 emit(token);
                 continue;
             }
             emit(text.slice(match.index), "comment");
             break;
         }
-        if (token === blockComment) {
+        if ((language === "go" && token === "`") || (language === "python" && (token === '"""' || token === "'''"))) {
+            lexical.stringDelimiter = token;
+            emit(token, "string");
+        } else if (token === blockComment) {
             lexical.comment = token === "<!--" ? "-->" : token === "<#" ? "#>" : "*/";
             emit(token, "comment");
         } else if (language === "xml") {
@@ -756,9 +792,19 @@ function highlightLine(text: string, language: Language | null, lexical: Lexical
         } else if (/^(?:@|\$)?["'`]/.test(token)) {
             emit(token, language === "json" && /^\s*:/.test(text.slice(offset)) ? "property" : "string");
         } else if (language === "css") {
-            const kind = /^#[a-f\d]{3,8}$/i.test(token) || /^\d/.test(token) ? "number"
-                : /^[.#@]/.test(token) ? "keyword" : /^\s*:/.test(text.slice(offset)) ? "property" : null;
-            emit(token, kind);
+            // A colon alone is ambiguous: a pseudo-class can look like a property.
+            if (/^[{};]$/.test(token)) {
+                cssPosition = "start";
+                emit(token);
+            } else if (cssPosition === "value") {
+                emit(token, /^(?:#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})$|\d)/i.test(token) ? "number" : null);
+            } else if (cssPosition === "start" && /^[-\w]/.test(token) && /^\s*:[^{};]*[;}]/.test(text.slice(offset))) {
+                cssPosition = "value";
+                emit(token, "property");
+            } else {
+                cssPosition = "selector";
+                emit(token, /^[.#@]/.test(token) ? "keyword" : null);
+            }
         } else if (/^\d/.test(token)) {
             emit(token, "number");
         } else {

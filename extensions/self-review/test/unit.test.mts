@@ -658,10 +658,68 @@ test("source files and Markdown fences use the same language-specific keywords a
         assert.equal(line(`fenceLanguage("${fence}")`), html, fence);
         assert.equal(html.replace(/<\/?span\b[^>]*>/g, ""), source.replaceAll("'", "&#39;"), ext);
     }
-    const css = vm.runInContext('highlightLine(".item { color: #abc; } /* note */", syntaxLanguage("theme.css"))', context);
+    const highlight = (source: string, language: string): string =>
+        vm.runInContext(`highlightLine(${JSON.stringify(source)}, ${JSON.stringify(language)})`, context);
+    for (const literal of ['"hello `"# still string"', '"C:\\#cache\\"', "'C:\\#cache\\'", "'it''s # here'"]) {
+        const html = highlight(`Write-Output ${literal}; Return # end`, "powershell");
+        const escaped = literal.replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+        assert.equal(html, `Write-Output <span class="syn-string">${escaped}</span>; <span class="syn-keyword">Return</span> <span class="syn-comment"># end</span>`);
+    }
+    for (const separator of [";", "&&", "|", "(", "<"]) {
+        assert.match(highlight(`echo ok${separator}# if then`, "shell"), /syn-comment"># if then<\/span>$/);
+    }
+    assert.doesNotMatch(highlight("echo $# ${name#pattern} word#part ';#' a\\;#b", "shell"), /syn-comment/);
+    assert.doesNotMatch(highlight("key: value;#part", "yaml"), /syn-comment/);
+    const signature = "fn join<'a, 'b>(x: &'a str, y: &'b str) {}";
+    assert.doesNotMatch(highlight(signature, "rust"), /syn-string/);
+    for (const char of ["a", "\u{1f980}", "\\n", "\\x41", "\\u{1F980}", "\\'"]) {
+        assert.equal(highlight(`'${char}'`, "rust"), `<span class="syn-string">&#39;${char.replaceAll("'", "&#39;")}&#39;</span>`);
+    }
+    const css = highlight("button:hover, #abc { color: #abc; } /* note */", "css");
+    assert.doesNotMatch(css.split("{")[0], /syn-(property|number)/);
+    assert.doesNotMatch(highlight("button:hover, #abc", "css"), /syn-(property|number)/);
+    assert.match(highlight("  color: #abc;", "css"), /syn-property">color.*syn-number">#abc/);
     assert.match(css, /syn-property">color</);
     assert.match(css, /syn-number">#abc</);
     assert.match(css, /syn-comment/);
+});
+
+test("multiline strings keep comment markers literal across diff rows and Markdown fences", async () => {
+    const context = vm.createContext({
+        URLSearchParams, location: { search: "" },
+        document: { addEventListener() {}, querySelector: () => ({}) },
+        localStorage: { getItem: () => null }, setInterval() {},
+    });
+    await loadApp(context);
+    const render = (path: string, rows: { s: string; o?: number; n?: number }[]): string[] =>
+        vm.runInContext(`highlightFile(${JSON.stringify({ path, hunks: [{ rows }] })})[0]`, context);
+    const go = render("main.go", [
+        { n: 1, s: "const patterns = `assets/*" },
+        { o: 1, s: "func old() {}" },
+        { n: 2, s: "images/*\\`; var x = 1" },
+        { n: 3, s: "func main() {}" },
+        { n: 4, s: "const more = `" },
+        { n: 20, s: "func end() {}" },
+    ]);
+    assert.doesNotMatch(go.join(""), /syn-comment/);
+    assert.match(go[2], /syn-string">images.*syn-keyword">var/);
+    for (const i of [1, 3, 5]) assert.match(go[i], /syn-keyword">func/);
+    const fence = render("README.md", ["```go", "var x = `", "/*` // ok", "```"].map((s, i) => ({ n: i + 1, s })));
+    assert.match(fence[2], /syn-string">\/\*`<\/span> <span class="syn-comment">\/\/ ok/);
+    for (const quote of ['"""', "'''"]) {
+        const python = render("sample.py", [
+            { n: 1, s: `doc = ${quote}start` },
+            { n: 2, s: `\\${quote} if True` },
+            { n: 3, s: "# not a comment <&>" },
+            { n: 4, s: `end\\\\${quote}; pass # done` },
+            { n: 5, s: quote },
+            { n: 10, s: "return True" },
+        ]);
+        assert.equal(python[2], '<span class="syn-string"># not a comment &lt;&amp;&gt;</span>');
+        assert.doesNotMatch(python[1], /syn-keyword/);
+        assert.match(python[3], /syn-string">end.*syn-keyword">pass.*syn-comment"># done/);
+        assert.match(python[5], /syn-keyword">return/);
+    }
 });
 
 test("multiline syntax state stays separate for old and new sides and resets over missing context", async () => {
