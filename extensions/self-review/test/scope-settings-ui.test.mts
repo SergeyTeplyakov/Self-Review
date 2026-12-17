@@ -602,9 +602,38 @@ test("the bottom bar shows the version reported by the serving extension after l
 test("missing and older descriptions are not presented as pending generation or current content", async () => {
     const app = await loadApp();
     app.state.review = reviewFixture();
-    assert.match(app.run("descriptionHtml()"), /No saved description\. Descriptions are not generated automatically/);
+    assert.match(app.run("overviewView()"), /No saved description\. Descriptions are not generated automatically/);
     app.state.review = reviewFixture({ description: { version: 1, revisionId: "r0", body: "Original purpose" } });
-    assert.match(app.run("descriptionHtml()"), /Earlier diff: description has not been updated for the current revision/);
+    assert.match(app.run("overviewView()"), /Earlier diff: description has not been updated for the current revision/);
+});
+
+test("an empty diff folds only the earlier overview, not the discussion or a current description", async () => {
+    const app = await loadApp();
+    const description = { version: 12, revisionId: "r426", body: "Earlier work" };
+    app.state.review = reviewFixture({ currentRevisionId: "r614", description });
+    app.state.snapshot = { revisionId: "r614", files: [] };
+    const html = app.run("overviewView()");
+    assert.match(html, /No changes to review\./);
+    assert.doesNotMatch(html, /Change overview|Discuss \/ request edits|Select lines in a file|Ask to revise the description/);
+    assert.match(html, /<details [^>]*data-history-key="[^"]+"><summary>Previous overview · r426<\/summary>[\s\S]*?Earlier work[\s\S]*?<\/details>[\s\S]*?Overall discussion/);
+    assert.doesNotMatch(html, /<details[^>]*\bopen\b[^>]*><summary>Previous overview/);
+
+    app.state.review = reviewFixture({ currentRevisionId: "r614", description: { ...description, revisionId: "r614" } });
+    const current = app.run("overviewView()");
+    assert.doesNotMatch(current, /Change overview|Previous overview|Earlier diff/);
+    assert.match(current, /Saved overview[\s\S]*Earlier work/);
+    app.state.review = reviewFixture();
+    assert.doesNotMatch(app.run("overviewView()"), /Change overview|No saved description|Discuss \/ request edits/);
+});
+
+test("a stale overview stays expanded while loading and when a file has no text changes", async () => {
+    const app = await loadApp();
+    app.state.review = reviewFixture({ description: { version: 2, revisionId: "r0", body: "File rename" } });
+    assert.doesNotMatch(app.run("overviewView()"), /Previous overview/);
+    app.state.snapshot = { files: [{ path: "renamed", hunks: [], additions: 0, deletions: 0 }] };
+    const html = app.run("overviewView()");
+    assert.doesNotMatch(html, /Previous overview/);
+    assert.match(html, /Change overview[\s\S]*Earlier diff:[\s\S]*File rename/);
 });
 
 const clicker = (app: LoadedApp) => (action: string, dataset: Record<string, string> = {}) => {

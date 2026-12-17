@@ -46,6 +46,7 @@ const STATIC: Record<string, [file: string, contentType: string]> = {
     "/markdown-inline.mjs": ["markdown-inline.mjs", "text/javascript; charset=utf-8"],
     "/thread-view.mjs": ["thread-view.mjs", "text/javascript; charset=utf-8"],
     "/file-stats-view.mjs": ["file-stats-view.mjs", "text/javascript; charset=utf-8"],
+    "/overview-view.mjs": ["overview-view.mjs", "text/javascript; charset=utf-8"],
     "/image-diff-view.mjs": ["image-diff-view.mjs", "text/javascript; charset=utf-8"],
     "/file-tree-view.mjs": ["file-tree-view.mjs", "text/javascript; charset=utf-8"],
 };

@@ -517,6 +517,8 @@ button.reveal-file svg { width: 15px; height: 15px; }
 
 .tree-controls { display: flex; gap: 12px; padding: 0 12px 8px; font-size: 0.85em; }
 .description { padding: 16px; max-width: 980px; overflow-wrap: anywhere; }
+.description > summary { cursor: pointer; }
+.description[open] > summary { margin-bottom: 12px; }
 .description .md h1 { font-size: 1.4em; }
 .description .md h2 { font-size: 1.15em; margin-top: 20px; }
 .description .md li { margin: 4px 0; }

@@ -7,6 +7,7 @@ import { agentReviewsView, FINDING_SEVERITIES, findingApproval, isActiveAgentRun
 import { agentRunView, CRITICALITY_LABELS, FIX_POLICY_LABELS, isAgentRunFilter } from "./agent-run-view.mjs";
 import { agentRunModelsHtml, setAgentRunModel } from "./agent-run-models.mjs";
 import { fileStatView } from "./file-stats-view.mjs";
+import { overviewViewModel } from "./overview-view.mjs";
 import { IMAGE_SIDE_LABELS, imageFailureView } from "./image-diff-view.mjs";
 import { comparisonView, emptyFilters, fileTreeView, isFileHistory, isHeadPaths, lastCompletedReview } from "./file-tree-view.mjs";
 import { categoryLabel, discussionCountView, lessonStatus, lessonStatusTitle, lineDraftRows, lineLabel, locationLabel as locLabel, sidebarCounts, sumDiscussionCounts, threadView, } from "./thread-view.mjs";
@@ -3539,17 +3540,18 @@ function setAllDirsCollapsed(collapse) {
     state.collapsedDirs = new Set(dirs);
     localStorage.setItem(`sr:${review.reviewId}:collapsed`, JSON.stringify(dirs));
 }
-function descriptionHtml() {
-    const review = state.review;
-    if (!review)
+function descriptionHtml(view) {
+    const d = view.description;
+    if (!d)
         return "";
-    const d = review.description;
-    const stale = d && d.revisionId !== review.currentRevisionId;
-    return `<div class="section-head"><h2>Change overview</h2><span class="spacer"></span>`
-        + `<button data-action="discuss-description">Discuss / request edits</button></div>`
-        + `<div class="card description"><div class="muted">Local PR-style draft; not synced to the published PR.`
-        + (d ? ` v${d.version} · based on ${esc(d.revisionId)}${stale ? " · Earlier diff: description has not been updated for the current revision." : ""}` : "")
-        + `</div>${d ? md(d.body) : `<div class="empty">No saved description. Descriptions are not generated automatically. Ask Copilot below to describe the purpose, behavior, scope, verification, and risks.</div>`}</div>`;
+    const content = `<div class="muted">${esc(d.metadata)}</div>`
+        + (d.body !== undefined ? md(d.body) : `<div class="empty">No saved description. Descriptions are not generated automatically. Ask Copilot below to describe the purpose, behavior, scope, verification, and risks.</div>`);
+    if (d.historyKey) {
+        return `<details class="card description" data-history-key="${esc(d.historyKey)}"><summary>${esc(d.heading)}</summary>${content}</details>`;
+    }
+    return `<div class="section-head"><h2>${esc(d.heading)}</h2><span class="spacer"></span>`
+        + (view.empty ? "" : `<button data-action="discuss-description">Discuss / request edits</button>`)
+        + `</div><div class="card description">${content}</div>`;
 }
 let renderedSide = "";
 let fileFilters = { ...emptyFilters };
@@ -4473,6 +4475,7 @@ function overviewView(context = threadViewContext("overview")) {
     const r = state.review;
     if (!r)
         return "";
+    const view = overviewViewModel(r, state.snapshot?.files.length);
     // Older runs' simplification reports are shown with their run under Agent reviews.
     const reports = currentAgentReviews()?.reportThreadIds;
     const threads = r.threads.filter((t) => !reports?.has(t.threadId));
@@ -4494,12 +4497,12 @@ function overviewView(context = threadViewContext("overview")) {
             + `</div>`;
     };
     return emptyDiffHtml()
-        + descriptionHtml()
+        + descriptionHtml(view)
         + `<h2>Overall discussion</h2>`
         + (overall.length ? overall.map((t) => threadHtml(t, context)).join("") : `<div class="empty">No overall comments yet.</div>`)
-        + `<div class="thread">${composerHtml("overview:new", { kind: "overview", label: "Discuss the change or request description edits", placeholder: "Ask to revise the description, discuss the design, or request a change…", alwaysOpen: true })}</div>`
+        + `<div class="thread">${composerHtml("overview:new", { kind: "overview", label: view.discussionLabel, placeholder: view.placeholder, alwaysOpen: true })}</div>`
         + (unplaced.length ? `<h2>Comments outside the current diff (${unplaced.length})</h2>${unplaced.map((t) => threadHtml(t, context)).join("")}` : "")
-        + `<h2>Active threads (${active.length})</h2><div class="card">${active.length ? active.map(listRow).join("") : `<div class="empty">No active threads. Select lines in a file to comment.</div>`}</div>`
+        + `<h2>Active threads (${active.length})</h2><div class="card">${active.length ? active.map(listRow).join("") : `<div class="empty">${esc(view.noThreads)}</div>`}</div>`
         + (done.length ? `<h2>Closed threads (${done.length})</h2>${done.map((t) => threadHtml(t, context)).join("")}` : "");
 }
 function lessonsEmptyHint() {
