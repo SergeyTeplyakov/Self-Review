@@ -705,6 +705,26 @@ test("a linked discussion survives the last file leaving the diff", async () => 
     assert.doesNotMatch(app.node("#main").innerHTML, /data-thread-id="other"/);
 });
 
+test("a linked file discussion survives file and folder fallback until navigation", async () => {
+    for (const start of ["overview", "folder"]) {
+        const app = await loadApp();
+        const path = "src/new.ts";
+        app.state.review = reviewFixture({ threads: ["linked", "other"].map(threadId => ({
+            threadId, kind: "file", location: { path, state: "current" }, status: "resolved", messages: [],
+        })) });
+        app.state.snapshot = { files: [{ path, hunks: [], additions: 0, deletions: 0 }] };
+        if (start === "folder") app.run(`state.view = { type: "folder", path: "src" }`);
+        app.run(`renderRuler = () => {}; revealPendingJump = () => {}; jumpToThread("linked"); state.pendingJump = null`);
+        assert.equal(app.read("state.view.type"), start === "folder" ? "folder" : "file");
+        app.state.snapshot = { files: [] };
+        app.run("render()");
+        assert.match(app.node("#main").innerHTML, /data-thread-id="linked"/);
+        assert.doesNotMatch(app.node("#main").innerHTML, /data-thread-id="other"/);
+        app.run(`navigate({ type: "overview" })`);
+        assert.equal(app.node("#main").innerHTML, app.run("emptyDiffHtml()"));
+    }
+});
+
 test("following a link to a closed discussion on an empty diff reveals only that thread", async () => {
     const app = await loadApp();
     app.state.review = reviewFixture({ threads: ["linked", "other"].map(threadId => ({

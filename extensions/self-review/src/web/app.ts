@@ -27,7 +27,7 @@ import type {
 type View =
     | { type: "overview"; linkedThreadId?: string }
     | { type: "lessons" | "agent-comments" | "history" }
-    | { type: "file" | "folder"; path: string };
+    | { type: "file" | "folder"; path: string; linkedThreadId?: string };
 type Language = keyof typeof SOURCE_KEYWORDS | "css" | "xml" | "json" | "yaml" | "markdown";
 type LexicalState = {
     comment?: string | null;
@@ -219,7 +219,8 @@ function onRefreshProgress(event: MessageEvent<string>): void {
 
 function isView(value: unknown): value is View {
     if (!isRecord(value)) return false;
-    if (value.type === "overview") return value.linkedThreadId === undefined || typeof value.linkedThreadId === "string";
+    if (value.linkedThreadId !== undefined && typeof value.linkedThreadId !== "string") return false;
+    if (value.type === "overview") return true;
     if (value.type === "lessons" || value.type === "agent-comments" || value.type === "history") return true;
     return (value.type === "file" || value.type === "folder") && typeof value.path === "string";
 }
@@ -3843,11 +3844,11 @@ function mainHtml(): string {
     if (state.view.type === "file") {
         const file = displayFile(state.view.path);
         if (file) return fileView(file, {}, threadViewContext("file"));
-        if (!focusedPinnedComposer(state.view)) state.view = { type: "overview" };
-    }
-    if (state.view.type === "folder") {
+    } else if (state.view.type === "folder") {
         if (filesUnder(state.view.path).length) return folderView(state.view.path, threadViewContext("folder"));
-        if (!focusedPinnedComposer(state.view)) state.view = { type: "overview" };
+    }
+    if ((state.view.type === "file" || state.view.type === "folder") && !focusedPinnedComposer(state.view)) {
+        state.view = { type: "overview", linkedThreadId: state.view.linkedThreadId };
     }
     if (state.view.type === "history" && !latestCompletion()) state.view = { type: "overview" };
     return state.view.type === "lessons" ? lessonsView() : state.view.type === "agent-comments" ? agentCommentsView()
@@ -5060,10 +5061,13 @@ function jumpToThread(threadId: string): void {
     const inFile = t.kind !== "overview" && isPlaced(t) && fileOf(path);
     const unplacedInFile = t.kind !== "overview" && !isPlaced(t) && fileOf(t.location?.path);
     if ((inFile || unplacedInFile) && path && state.view.type === "folder" && inDir(path, state.view.path)) {
+        state.view.linkedThreadId = threadId;
         state.fileFold.set(path, false);
         render();
     } else {
-        navigate((inFile || unplacedInFile) && path ? { type: "file", path } : { type: "overview", linkedThreadId: threadId });
+        navigate((inFile || unplacedInFile) && path
+            ? { type: "file", path, linkedThreadId: threadId }
+            : { type: "overview", linkedThreadId: threadId });
     }
     state.pendingJump = threadId;
     revealPendingJump();

@@ -27,8 +27,10 @@ function onRefreshProgress(event) {
 function isView(value) {
     if (!isRecord(value))
         return false;
+    if (value.linkedThreadId !== undefined && typeof value.linkedThreadId !== "string")
+        return false;
     if (value.type === "overview")
-        return value.linkedThreadId === undefined || typeof value.linkedThreadId === "string";
+        return true;
     if (value.type === "lessons" || value.type === "agent-comments" || value.type === "history")
         return true;
     return (value.type === "file" || value.type === "folder") && typeof value.path === "string";
@@ -3751,14 +3753,13 @@ function mainHtml() {
         const file = displayFile(state.view.path);
         if (file)
             return fileView(file, {}, threadViewContext("file"));
-        if (!focusedPinnedComposer(state.view))
-            state.view = { type: "overview" };
     }
-    if (state.view.type === "folder") {
+    else if (state.view.type === "folder") {
         if (filesUnder(state.view.path).length)
             return folderView(state.view.path, threadViewContext("folder"));
-        if (!focusedPinnedComposer(state.view))
-            state.view = { type: "overview" };
+    }
+    if ((state.view.type === "file" || state.view.type === "folder") && !focusedPinnedComposer(state.view)) {
+        state.view = { type: "overview", linkedThreadId: state.view.linkedThreadId };
     }
     if (state.view.type === "history" && !latestCompletion())
         state.view = { type: "overview" };
@@ -4949,11 +4950,14 @@ function jumpToThread(threadId) {
     const inFile = t.kind !== "overview" && isPlaced(t) && fileOf(path);
     const unplacedInFile = t.kind !== "overview" && !isPlaced(t) && fileOf(t.location?.path);
     if ((inFile || unplacedInFile) && path && state.view.type === "folder" && inDir(path, state.view.path)) {
+        state.view.linkedThreadId = threadId;
         state.fileFold.set(path, false);
         render();
     }
     else {
-        navigate((inFile || unplacedInFile) && path ? { type: "file", path } : { type: "overview", linkedThreadId: threadId });
+        navigate((inFile || unplacedInFile) && path
+            ? { type: "file", path, linkedThreadId: threadId }
+            : { type: "overview", linkedThreadId: threadId });
     }
     state.pendingJump = threadId;
     revealPendingJump();
