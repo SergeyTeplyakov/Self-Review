@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("e444c692aee4c77cec5e8b5c51de54b8f97750ee58151cb83314b508f72ddab1");
+__selfReviewAssertBuild("f12d269aa3d65838a09861f94039237c5fa184f2a488a12052b253f89deaca94");
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { ReviewError } from "./review-service.mjs";

@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -45,7 +46,7 @@ function required<T>(value: T | null | undefined): T {
     return value;
 }
 
-async function createFixture(t: TestContext) {
+async function createFixture(t: TestContext, manual = false) {
     const tmp = await mkdtemp(path.join(os.tmpdir(), "sr-rule-routing-"));
     t.after(() => rm(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
     const repo = path.join(tmp, "ErrorProne.NET");
@@ -64,8 +65,9 @@ async function createFixture(t: TestContext) {
 
     const store = new Store(path.join(tmp, "data"));
     const settings = new SettingsService({ store });
+    if (manual) await settings.update(repo, { autoSaveLearnedRules: false });
     const service = new ReviewService({
-        store, settings, autoSaveLearnedRules: async (repoRoot) => (await settings.get(repoRoot)).autoSaveLearnedRules,
+        store, settings, autoSaveLearnedRules: root => settings.autoSaveForWrite(root),
     });
     const reviewId = await service.ensureReview({ repoPath: repo, base: "main" });
     const delivery = new Delivery({ service, send: async () => "sm-1", reviewIds: () => [reviewId] });
@@ -116,8 +118,154 @@ async function createFixture(t: TestContext) {
     return { repo, store, settings, service, reviewId, read, write, instructionFiles, lesson, propose, withApi };
 }
 
-test("first use confirms the mapping, creates the exact language file beside existing documentation rules, and survives a provider restart", async (t) => {
+test("an unreadable auto-save setting explains a proposal, an explicit opt-out does not", async t => {
+    const f = await createFixture(t, true);
+    const off = await f.lesson(await f.propose(SOURCES.script, "Keep types explicit."));
+    assert.equal(off.status, "proposed");
+    assert.equal(off.saveError, undefined);
+    await writeFile(f.store.settingsFile(), "{ not json");
+    const failed = await f.lesson(await f.propose(SOURCES.script, "Keep names short."));
+    assert.equal(failed.status, "proposed");
+    assert.match(required(failed.saveError), /could not read auto-save settings: .*invalid JSON/i);
+    assert.deepEqual(await f.instructionFiles(), [DOCUMENTATION]);
+});
+
+test("first /learn saves at the closest root, offers one move and remembers the confirmed mapping", async t => {
     const f = await createFixture(t);
+    const source = `${ANALYZERS}/${GENERAL}`;
+    await f.write(GENERAL, "# Root\n");
+    await f.write(source, "# Local\r\n");
+    const rule = "Validate options before use.";
+    const id = await f.propose(SOURCES.check, rule);
+    const saved = await f.lesson(id);
+    assert.deepEqual([saved.status, saved.savedTo], ["saved", source]);
+    assert.deepEqual(saved.inferredMapping, { pathPrefix: ANALYZERS, instructionRoot: ANALYZERS });
+    assert.equal(await f.read(source), `# Local\r\n\r\n- ${rule}\r\n`);
+    assert.equal(await f.read(GENERAL), "# Root\n");
+    const another = await f.lesson(await f.propose(SOURCES.facts, "Check the input."));
+    assert.equal(another.inferredMapping, undefined);
+    const choice = mapping(ANALYZERS, "", true);
+    await f.withApi(async api => {
+        const preview = await api.preview(id, { mapping: choice });
+        assert.equal(preview.json.savedTo, CSHARP);
+        const move = { rule, mapping: choice, expectedInstructionMappings: [], expectedSavedTo: CSHARP, moveFrom: source };
+        assert.equal((await api.save(id, { ...move, moveFrom: GENERAL })).status, 409);
+        assert.equal((await api.save(id, move)).json.savedTo, CSHARP);
+        assert.deepEqual(await api.settingsMappings(), [choice]);
+    });
+    assert.equal(await f.read(source), "# Local\r\n\r\n- Check the input.\r\n");
+    assert.equal(await f.read(CSHARP), `---\napplyTo: "**/*.cs"\n---\n\n- ${rule}\n`);
+    const next = await f.lesson(await f.propose(SOURCES.facts, "Validate results."));
+    assert.equal(next.savedTo, CSHARP);
+    assert.equal(next.inferredMapping, undefined);
+});
+
+test("inference protects existing guidelines and refuses to remove edited text", async t => {
+    const f = await createFixture(t);
+    await f.write(GENERAL, "- Existing rule.\n");
+    const existing = await f.lesson(await f.propose(SOURCES.script, "Existing rule."));
+    assert.equal(existing.inferredMapping, undefined);
+    const rule = "Keep types explicit.";
+    const id = await f.propose(SOURCES.script, rule);
+    const edited = "- Existing rule.\n- Keep types explicit where useful.\n";
+    await f.write(GENERAL, edited);
+    await f.withApi(async api => {
+        const result = await api.save(id, { rule, moveFrom: GENERAL, expectedSavedTo: `web/${GENERAL}`,
+            mapping: mapping("web", "web", false), expectedInstructionMappings: [] });
+        assert.equal(result.status, 409);
+        assert.deepEqual(await api.settingsMappings(), []);
+    });
+    assert.equal(await f.read(GENERAL), edited);
+    assert.deepEqual(await f.instructionFiles(), sorted(GENERAL, DOCUMENTATION));
+});
+
+test("confirming the inferred file verifies a unique bullet without restoring old wording", async t => {
+    const f = await createFixture(t);
+    const rule = "Keep types explicit.";
+    const id = await f.propose(SOURCES.script, rule);
+    const original = await f.read(GENERAL);
+    const choice = mapping("web", "", false);
+    const confirm = { rule, moveFrom: GENERAL, expectedSavedTo: GENERAL, mapping: choice, expectedInstructionMappings: [] };
+    await f.withApi(async api => {
+        for (const text of ["- Revised wording.\n", "", original + original]) {
+            await f.write(GENERAL, text);
+            assert.equal((await api.save(id, confirm)).status, 409);
+            assert.equal(await f.read(GENERAL), text);
+            assert.deepEqual(await api.settingsMappings(), []);
+        }
+        await f.write(GENERAL, original);
+        assert.equal((await api.save(id, confirm)).status, 200);
+        assert.equal(await f.read(GENERAL), original);
+        assert.deepEqual(await api.settingsMappings(), [choice]);
+    });
+});
+
+test("a shared bullet can be confirmed in place but not removed by one thread", async t => {
+    const f = await createFixture(t);
+    const rule = "Document each change.";
+    const id = await f.propose(SOURCES.script, rule);
+    const other = await f.propose(SOURCES.guide, rule);
+    assert.equal((await f.lesson(other)).savedTo, GENERAL);
+    await f.withApi(async api => {
+        const confirm = { rule, moveFrom: GENERAL, expectedInstructionMappings: [] };
+        const result = await api.save(id, { ...confirm, expectedSavedTo: `web/${GENERAL}`, mapping: mapping("web", "web", false) });
+        assert.equal(result.status, 409);
+        assert.match(required(result.json.error).message, /another saved guideline/i);
+        assert.deepEqual(await api.settingsMappings(), []);
+        assert.deepEqual(await f.instructionFiles(), sorted(GENERAL, DOCUMENTATION));
+        assert.equal((await api.save(id, { ...confirm, expectedSavedTo: GENERAL, mapping: mapping("web", "", false) })).status, 200);
+    });
+    assert.equal(await f.read(GENERAL), `- ${rule}\n`);
+});
+
+test("a saved guideline in another review of this checkout also protects a shared bullet", async t => {
+    const f = await createFixture(t);
+    const rule = "Document each change.";
+    const id = await f.propose(SOURCES.script, rule);
+    const pending = await f.service.ensureReview({ repoPath: f.repo, scope: "pending" });
+    const { thread, message } = await f.service.createThread(pending, { kind: "file", path: SOURCES.guide, body: `/learn ${rule}`, author: "user" });
+    await f.service.addMessage(pending, thread.threadId, {
+        author: "agent", inReplyTo: message.messageId, body: rule, lessons: [{ rule, scope: "repo" }],
+    });
+    await assert.rejects(f.service.saveLesson(f.reviewId, id, {
+        scope: "repo", rule, moveFrom: GENERAL, expectedSavedTo: `web/${GENERAL}`,
+        mapping: mapping("web", "web", false), expectedInstructionMappings: [],
+    }), /another saved guideline/i);
+    assert.equal(await f.read(GENERAL), `- ${rule}\n`);
+});
+
+for (const failure of ["settingsFile", "reviewFile"] as const) {
+    test(`a move interrupted at ${failure} can finish without rewriting either instruction file`, async t => {
+        const f = await createFixture(t);
+        const rule = "Keep types explicit.";
+        const id = await f.propose(SOURCES.script, rule);
+        const target = `web/${GENERAL}`;
+        const choice = mapping("web", "web", false);
+        const move = { rule, moveFrom: GENERAL, expectedSavedTo: target, mapping: choice, expectedInstructionMappings: [] };
+        await f.withApi(async api => {
+            const metadata = failure === "settingsFile" ? f.store.settingsFile() : f.store.reviewFile(f.reviewId);
+            const fault = t.mock.method(f.store, failure, () => existsSync(path.join(f.repo, target)) ? f.store.root : metadata);
+            assert.equal((await api.save(id, move)).status, 500);
+            fault.mock.restore();
+            assert.equal((await f.lesson(id)).savedTo, GENERAL);
+            assert.equal(await f.read(GENERAL), "");
+            const saved = await f.read(target);
+            assert.equal(saved, `- ${rule}\n`);
+            await f.write(target, "- Edited.\n");
+            assert.equal((await api.save(id, move)).status, 409);
+            assert.equal(await f.read(target), "- Edited.\n");
+            await f.write(target, saved);
+            assert.equal((await api.save(id, move)).json.savedTo, target);
+            assert.deepEqual(await api.settingsMappings(), [choice]);
+            assert.equal((await f.lesson(id)).savedTo, target);
+            assert.equal(await f.read(target), saved);
+            assert.equal(await f.read(GENERAL), "");
+        });
+    });
+}
+
+test("manual first use confirms the mapping, creates the exact language file beside existing documentation rules, and survives a provider restart", async (t) => {
+    const f = await createFixture(t, true);
     const analyzers = mapping(ANALYZERS, "", true);
     await f.withApi(async (api) => {
         assert.deepEqual(await api.settingsMappings(), []);
@@ -157,8 +305,8 @@ test("first use confirms the mapping, creates the exact language file beside exi
     assert.deepEqual((await new SettingsService({ store: reopenedStore }).get(f.repo)).instructionMappings, [analyzers]);
 });
 
-test("the longest whole path prefix selects the instruction root and unmapped files are never written anywhere", async (t) => {
-    const f = await createFixture(t);
+test("manual saving selects the longest whole path prefix and holds unmapped files", async (t) => {
+    const f = await createFixture(t, true);
     const mappings = [mapping(ANALYZERS, "", true), mapping(`${ANALYZERS}/Rules`, ANALYZERS, true)];
     await f.withApi(async (api) => {
         assert.deepEqual((await api.post("settings", { instructionMappings: mappings })).json.instructionMappings, mappings);
@@ -191,7 +339,7 @@ test("the longest whole path prefix selects the instruction root and unmapped fi
 });
 
 test("the split setting chooses between the exact language file and an applicable scoped file, and repository-wide rules always use the general file", async (t) => {
-    const f = await createFixture(t);
+    const f = await createFixture(t, true);
     const core = "src/ErrorProne.NET.Core";
     await f.withApi(async (api) => {
         await api.post("settings", { instructionMappings: [mapping(core, "", false)] });
@@ -223,7 +371,7 @@ test("the split setting chooses between the exact language file and an applicabl
     });
 });
 
-test("auto-save writes applicable rules and holds a rule that would create a scoped file until it is confirmed", async (t) => {
+test("auto-save respects a configured split even when the scoped file is new", async (t) => {
     const f = await createFixture(t);
     await f.write(CSHARP, `---\napplyTo: "**/*.cs"\n---\n\n# C#\n`);
     await f.withApi(async (api) => {
@@ -244,13 +392,8 @@ test("auto-save writes applicable rules and holds a rule that would create a sco
         const heldId = await f.propose(SOURCES.script, held);
         const proposal = await f.lesson(heldId);
         const scoped = ".github/instructions/typescript.instructions.md";
-        assert.deepEqual([proposal.status, proposal.savedTo], ["proposed", null]);
-        assert.match(proposal.saveError ?? "", /Confirm creating \.github\/instructions\/typescript\.instructions\.md/);
-        assert.deepEqual(await f.instructionFiles(), sorted(CSHARP, DOCUMENTATION, GENERAL));
-
-        assert.deepEqual((await api.preview(heldId)).json, { savedTo: scoped, needsConfirmation: true });
-        const confirmed = await api.save(heldId, { rule: held, expectedSavedTo: scoped });
-        assert.deepEqual([confirmed.json.status, confirmed.json.savedTo], ["saved", scoped]);
+        assert.deepEqual([proposal.status, proposal.savedTo], ["saved", scoped]);
+        assert.deepEqual(await f.instructionFiles(), sorted(CSHARP, DOCUMENTATION, GENERAL, scoped));
         assert.equal(await f.read(scoped), `---\napplyTo: "**/*.ts"\n---\n\n- ${held}\n`);
     });
 });

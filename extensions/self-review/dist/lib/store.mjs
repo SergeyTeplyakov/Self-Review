@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("e444c692aee4c77cec5e8b5c51de54b8f97750ee58151cb83314b508f72ddab1");
+__selfReviewAssertBuild("f12d269aa3d65838a09861f94039237c5fa184f2a488a12052b253f89deaca94");
 // Durable review storage under ~/.copilot/extension-data/self-review.
 // Writes are atomic (temp file + rename) and serialized per key so concurrent
 // UI posts and agent replies cannot lose each other's updates.
@@ -140,6 +140,16 @@ export class Store {
     }
     settingsFile() {
         return path.join(this.root, "settings.json");
+    }
+    // The review still points to the source if either metadata write fails after the rename.
+    ruleMove(lesson) {
+        const key = createHash("sha256").update(lesson.lessonId).digest("hex");
+        const file = path.join(this.reviewDir(lesson.reviewId), `move-${key}.json`);
+        return {
+            record: (digest) => writeJsonAtomic(file, digest),
+            matches: async (digest) => await readJson(file) === digest,
+            clear: () => withRetry(() => rm(file, { force: true })),
+        };
     }
     // The exclusive file covers the entire transaction across provider processes.
     // Never steal an old lock: a slow or suspended owner may still be writing.

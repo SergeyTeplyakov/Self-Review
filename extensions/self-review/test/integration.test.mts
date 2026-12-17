@@ -1210,7 +1210,7 @@ test("auto-save verifies a personal guideline in the isolated home, not the repo
     await assert.rejects(readFile(path.join(repo, ".github", "copilot-instructions.md")), { code: "ENOENT" });
 });
 
-test("auto-save holds repository rules until a destination mapping is confirmed", async (t) => {
+test("auto-save uses the repository root for an unmapped Overview rule", async () => {
     await settings.update(repo, { instructionMappings: [] });
     const auto = new ReviewService({ store, settings, autoSaveLearnedRules: async () => true });
     const rule = "Keep repository names stable.";
@@ -1220,18 +1220,9 @@ test("auto-save holds repository rules until a destination mapping is confirmed"
         lessons: [{ rule, scope: "repo", destination: { kind: "general" } }],
     });
     const lesson = required((await auto.getReview(reviewId)).lessons.find((item) => item.lessonId === reply.message.lessonIds?.[0]));
-    assert.equal(lesson.status, "proposed");
-    assert.equal(lesson.savedTo, null);
-    assert.match(lesson.saveError ?? "", /Choose an instruction destination/);
-    await assert.rejects(readFile(path.join(repo, ".github", "copilot-instructions.md")), { code: "ENOENT" });
-
-    await auto.saveLesson(reviewId, lesson.lessonId, {
-        rule, scope: "repo", mapping: { pathPrefix: "", instructionRoot: "", splitLanguageSpecific: true },
-        destination: { kind: "general" },
-    });
-    const saved = required((await auto.getReview(reviewId)).lessons.find((item) => item.lessonId === lesson.lessonId));
-    assert.equal(saved.status, "saved");
-    assert.equal(saved.savedTo, ".github/copilot-instructions.md");
+    assert.equal(lesson.status, "saved");
+    assert.equal(lesson.savedTo, ".github/copilot-instructions.md");
+    assert.ok((await readFile(path.join(repo, lesson.savedTo), "utf8")).includes(rule));
 });
 
 test("a failed auto-save settings lookup preserves the reply and its proposal", async () => {

@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("e444c692aee4c77cec5e8b5c51de54b8f97750ee58151cb83314b508f72ddab1");
+__selfReviewAssertBuild("f12d269aa3d65838a09861f94039237c5fa184f2a488a12052b253f89deaca94");
 // @ts-check
 // Per-repository user settings, kept in the extension's user-local data and never written into the repository.
 import path from "node:path";
@@ -16,6 +16,9 @@ function storedAutoSave(entry) {
     if (entry?.learning === "off" || entry?.learning === "suggest")
         return false;
     return undefined;
+}
+function autoSaveEnabled(entry) {
+    return storedAutoSave(entry) ?? (entry?.autoSaveLearnedRules === undefined && entry?.learning === undefined);
 }
 function storedInstructionMappings(entry) {
     const value = entry?.instructionMappings;
@@ -332,16 +335,24 @@ export class SettingsService {
     async get(repoRoot) {
         return this.read(await this.identity(repoRoot));
     }
+    async autoSaveForWrite(repoRoot) {
+        return (await this.read(await this.identity(repoRoot), "write")).autoSaveLearnedRules;
+    }
     identity(repoRoot) {
         return resolveRepoIdentity(repoRoot, this.git, this.localIdentities);
     }
-    async read(identity) {
+    async read(identity, purpose = "display") {
         let entry = null;
         let settings = null;
         try {
             settings = await this.store.readSettings();
         }
         catch (err) {
+            if (purpose === "write") {
+                if (err instanceof SyntaxError)
+                    throw new Error("settings.json contains invalid JSON.");
+                throw err;
+            }
             this.log(`settings unreadable: ${err instanceof Error ? err.message : String(err)}`);
         }
         if (settings)
@@ -350,7 +361,7 @@ export class SettingsService {
         const instructionMappings = storedInstructionMappings(entry);
         return {
             repoName: identity.name,
-            autoSaveLearnedRules: autoSave ?? false,
+            autoSaveLearnedRules: settings !== null && autoSaveEnabled(entry),
             delivery: isDeliveryMode(entry?.delivery) ? entry.delivery : DEFAULT_DELIVERY,
             instructionMappings,
             ...(instructionMappings.length ? { pathCaseSensitive: pathCaseSensitive() } : {}),
@@ -407,5 +418,24 @@ export class SettingsService {
     }
     async withInstructionMappings(repoRoot, action) {
         return this.store.lock("settings", async () => action((await this.get(repoRoot)).instructionMappings));
+    }
+    async autoSaveRepositoryRule(repoRoot, action) {
+        const identity = await this.identity(repoRoot);
+        return this.store.updateSettings(async (settings) => {
+            const { key, existingKey } = await settingsKey(settings, identity, this.log);
+            const entry = { ...settings.repos[existingKey] };
+            if (!autoSaveEnabled(entry))
+                return false;
+            const offered = new Set(Array.isArray(entry.offeredInstructionPrefixes)
+                ? entry.offeredInstructionPrefixes.filter((p) => typeof p === "string") : []);
+            const count = offered.size;
+            const saved = await action(storedInstructionMappings(entry), offered);
+            if (saved && offered.size !== count) {
+                settings.repos[key] = { ...entry, name: identity.name, offeredInstructionPrefixes: [...offered], updatedAt: new Date().toISOString() };
+                if (existingKey !== key)
+                    delete settings.repos[existingKey];
+            }
+            return saved;
+        });
     }
 }

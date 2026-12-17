@@ -12,7 +12,7 @@ import { IMAGE_SIDE_LABELS, imageFailureView, type ImageEntry } from "./image-di
 import { comparisonView, emptyFilters, fileTreeView, isFileHistory, isHeadPaths, lastCompletedReview } from "./file-tree-view.mjs";
 import {
     categoryLabel, discussionCountView, lessonStatus, lessonStatusTitle, lineDraftRows, lineLabel, locationLabel as locLabel,
-    sidebarCounts, sumDiscussionCounts, threadView,
+    navigationCounts, sidebarCounts, sumDiscussionCounts, threadView,
 } from "./thread-view.mjs";
 import { closingCodeRun, closingInlineDelimiter, MD_RENDER_DESTINATION, MD_RENDER_TOKENS } from "./markdown-inline.mjs";
 import type { DeliveryNoticeView, DiscussionCounts, MessageView, ThreadView, ThreadViewContext } from "./thread-view.mjs";
@@ -25,8 +25,9 @@ import type {
 } from "../../types/review.js";
 
 type View =
-    | { type: "overview" | "lessons" | "agent-comments" | "history" }
-    | { type: "file" | "folder"; path: string };
+    | { type: "overview"; linkedThreadId?: string }
+    | { type: "lessons" | "agent-comments" | "history" }
+    | { type: "file" | "folder"; path: string; linkedThreadId?: string };
 type Language = keyof typeof SOURCE_KEYWORDS | "css" | "xml" | "json" | "yaml" | "markdown";
 type LexicalState = {
     comment?: string | null;
@@ -218,7 +219,9 @@ function onRefreshProgress(event: MessageEvent<string>): void {
 
 function isView(value: unknown): value is View {
     if (!isRecord(value)) return false;
-    if (value.type === "overview" || value.type === "lessons" || value.type === "agent-comments" || value.type === "history") return true;
+    if (value.linkedThreadId !== undefined && typeof value.linkedThreadId !== "string") return false;
+    if (value.type === "overview") return true;
+    if (value.type === "lessons" || value.type === "agent-comments" || value.type === "history") return true;
     return (value.type === "file" || value.type === "folder") && typeof value.path === "string";
 }
 
@@ -346,6 +349,8 @@ function isThread(value: unknown): value is ReviewThread {
 function isLesson(value: unknown): value is Lesson {
     return isRecord(value)
         && typeof value.lessonId === "string" && typeof value.scope === "string"
+        && (value.inferredMapping === undefined || (isRecord(value.inferredMapping)
+            && typeof value.inferredMapping.pathPrefix === "string" && typeof value.inferredMapping.instructionRoot === "string"))
         && (value.sourceMessageId === undefined || typeof value.sourceMessageId === "string")
         && (value.status === undefined || typeof value.status === "string")
         && typeof value.rule === "string" && isOptionalString(value.savedTo)
@@ -1708,6 +1713,7 @@ function threadViewContext(viewType: View["type"] = state.view.type): ThreadView
         const key = replyKey(thread.threadId);
         const pending = state.pending.get(key);
         return [thread.threadId, {
+            focused: document.activeElement instanceof HTMLTextAreaElement && document.activeElement.dataset.composer === key,
             draft: getDraft(key),
             imageIds: getDraftImages(key),
             open: state.open.has(key),
@@ -2455,9 +2461,9 @@ function renderTop(background = false) {
 function learningBannerHtml(): string {
     const s = state.settings;
     if (!s || s.configured || s.dismissed) return "";
-    return `<div class="banner-row"><span class="banner-text"><strong>Auto-save learned rules in ${esc(s.repoName)}?</strong> Copilot proposes reusable guidelines from your feedback. By default, you choose which guidelines to save.</span>`
-        + `<span class="banner-actions"><button data-action="learning-set" data-enabled="false" class="primary">Keep manual saving</button><button data-action="learning-set" data-enabled="true">Enable auto-save</button>`
-        + `<button class="link" data-action="learning-dismiss" title="Hide this notice without enabling auto-save.">Not now</button></span></div>`;
+    return `<div class="banner-row"><span class="banner-text"><strong>Auto-save learned rules is ${s.autoSaveLearnedRules ? "on" : "off"} for ${esc(s.repoName)}.</strong> When enabled, Self-Review writes reusable rules to instruction files and shows where each was saved.</span>`
+        + `<span class="banner-actions"><button data-action="learning-set" data-enabled="true" class="primary">${s.autoSaveLearnedRules ? "Keep auto-save on" : "Enable auto-save"}</button><button data-action="learning-set" data-enabled="false">Save manually</button>`
+        + `<button class="link" data-action="learning-dismiss" title="Hide this notice without changing the setting.">Dismiss</button></span></div>`;
 }
 
 // Shown while an ask-mode review is undecided; until then the server holds new comments as drafts.
@@ -3562,7 +3568,8 @@ function discussionCountsHtml(counts: DiscussionCounts | undefined): string {
 }
 
 function navLabelHtml(name: string, counts: DiscussionCounts | undefined): string {
-    return `<span class="nav-label"><span class="name">${esc(name)}</span>${discussionCountsHtml(counts)}</span>`;
+    const visible = navigationCounts(counts, state.snapshot?.files.length);
+    return `<span class="nav-label"><span class="name">${esc(name)}</span>${discussionCountsHtml(visible)}</span>`;
 }
 
 const CHEVRON = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
@@ -3642,9 +3649,6 @@ function descriptionHtml(view: ReturnType<typeof overviewViewModel>): string {
     if (!d) return "";
     const content = `<div class="muted">${esc(d.metadata)}</div>`
         + (d.body !== undefined ? md(d.body) : `<div class="empty">No saved description. Descriptions are not generated automatically. Ask Copilot below to describe the purpose, behavior, scope, verification, and risks.</div>`);
-    if (d.historyKey) {
-        return `<details class="card description" data-history-key="${esc(d.historyKey)}"><summary>${esc(d.heading)}</summary>${content}</details>`;
-    }
     return `<div class="section-head"><h2>${esc(d.heading)}</h2><span class="spacer"></span>`
         + (view.empty ? "" : `<button data-action="discuss-description">Discuss / request edits</button>`)
         + `</div><div class="card description">${content}</div>`;
@@ -3840,11 +3844,11 @@ function mainHtml(): string {
     if (state.view.type === "file") {
         const file = displayFile(state.view.path);
         if (file) return fileView(file, {}, threadViewContext("file"));
-        if (!focusedPinnedComposer(state.view)) state.view = { type: "overview" };
-    }
-    if (state.view.type === "folder") {
+    } else if (state.view.type === "folder") {
         if (filesUnder(state.view.path).length) return folderView(state.view.path, threadViewContext("folder"));
-        if (!focusedPinnedComposer(state.view)) state.view = { type: "overview" };
+    }
+    if ((state.view.type === "file" || state.view.type === "folder") && !focusedPinnedComposer(state.view)) {
+        state.view = { type: "overview", linkedThreadId: state.view.linkedThreadId };
     }
     if (state.view.type === "history" && !latestCompletion()) state.view = { type: "overview" };
     return state.view.type === "lessons" ? lessonsView() : state.view.type === "agent-comments" ? agentCommentsView()
@@ -4029,6 +4033,12 @@ function pinComposers(): void {
     // Row indices belong to the previous snapshot, never to the refreshed diff.
     state.selection = null;
     persistPinnedComposers();
+}
+
+function hasComposerWork(key: string): boolean {
+    const active = document.activeElement;
+    return Boolean(getDraft(key) || getDraftImages(key).length || imageUploads.has(key) || state.pending.has(key)
+        || (active instanceof HTMLTextAreaElement && active.dataset.composer === key));
 }
 
 function composerHtml(key: string, {
@@ -4249,6 +4259,7 @@ function lessonDestinationForm(lesson: Lesson, messageId: string): string {
     const mapping = reviewedPath !== undefined ? mappingForPath(reviewedPath) : undefined;
     const parent = reviewedPath?.replace(/\\/g, "/").split("/").slice(0, -1).join("/") ?? "";
     const suggestion = suggestedDestination(lesson, reviewedPath);
+    const inferred = lesson.inferredMapping;
     const signature = lessonDestinationSignature(lesson, reviewedPath);
     const draftKey = destinationFormDraftKey(lesson.lessonId, messageId);
     const previousDraft = destinationFormDrafts.get(draftKey);
@@ -4257,11 +4268,12 @@ function lessonDestinationForm(lesson: Lesson, messageId: string): string {
     const editedDraft = draft?.edited ? draft : undefined;
     const destination = editedDraft
         ? { kind: editedDraft.destinationKind, language: editedDraft.language, applyTo: editedDraft.applyTo }
-        : suggestion;
-    const prefix = editedDraft?.pathPrefix ?? mapping?.pathPrefix ?? destination.pathPrefix ?? parent;
-    const root = editedDraft?.instructionRoot ?? mapping?.instructionRoot ?? destination.instructionRoot ?? parent;
-    const splitLanguageSpecific = editedDraft?.splitLanguageSpecific ?? mapping?.splitLanguageSpecific ?? true;
-    return `<details class="lesson-destination"${draft?.detailsOpen ? " open" : ""}><summary>Confirm repository destination</summary>`
+        : inferred && !mapping ? { ...suggestion, kind: "general" } : suggestion;
+    const prefix = editedDraft?.pathPrefix ?? mapping?.pathPrefix ?? inferred?.pathPrefix ?? destination.pathPrefix ?? parent;
+    const root = editedDraft?.instructionRoot ?? mapping?.instructionRoot ?? inferred?.instructionRoot ?? destination.instructionRoot ?? parent;
+    const splitLanguageSpecific = editedDraft?.splitLanguageSpecific ?? mapping?.splitLanguageSpecific ?? !inferred;
+    return `<details class="lesson-destination"${draft?.detailsOpen ? " open" : ""}><summary>${inferred ? "Suggest a different mapping if needed" : "Confirm repository destination"}</summary>`
+        + (inferred ? `<p>Confirm this mapping for future rules, or change the destination to move this rule and remember the new mapping.</p>` : "")
         + `<p class="muted">Reviewed file: <code>${esc(reviewedPath ?? "path unavailable")}</code>. This per-user mapping is shared by clones and worktrees of the same repository.</p>`
         + `<label>Path prefix <input name="pathPrefix" value="${esc(prefix)}" placeholder="(repository root)"></label>`
         + `<label>Instruction root <input name="instructionRoot" value="${esc(root)}" placeholder="(repository root)"></label>`
@@ -4270,7 +4282,7 @@ function lessonDestinationForm(lesson: Lesson, messageId: string): string {
         + `<label>Language <input name="language" value="${esc(destination.language ?? "")}" placeholder="csharp"></label>`
         + `<label>applyTo <input name="applyTo" value="${esc(destination.applyTo ?? "")}" placeholder="**/*.cs"></label>`
         + `<p class="muted">Actual destination: <code data-destination-preview>Resolving actual destination…</code></p>`
-        + `<button data-action="save-lesson" data-lesson="${esc(lesson.lessonId)}">Confirm destination and save guideline</button>`
+        + `<button data-action="save-lesson" data-lesson="${esc(lesson.lessonId)}">${inferred ? "Apply mapping and move if needed" : "Confirm destination and save guideline"}</button>`
         + `</details>`;
 }
 
@@ -4283,7 +4295,8 @@ function saveLessonButton(l: Lesson, messageId: string, canSave: boolean): strin
         const draft = destinationFormDrafts.get(draftKey);
         const edited = draft?.signature === signature && draft.edited;
         const expectedMappings = edited ? draft.expectedMappings : currentMappingsSnapshot();
-        return ` <span data-lesson-form="${esc(l.lessonId)}" data-lesson-message="${esc(messageId)}" data-lesson-signature="${esc(signature)}"${edited ? ' data-destination-edited="true"' : ""} data-expected-mappings="${esc(expectedMappings)}" data-rule="${esc(l.rule)}" data-scope="${esc(l.scope)}">`
+        const move = l.inferredMapping && l.savedTo ? ` data-move-from="${esc(l.savedTo)}"` : "";
+        return ` <span data-lesson-form="${esc(l.lessonId)}" data-lesson-message="${esc(messageId)}" data-lesson-signature="${esc(signature)}"${edited ? ' data-destination-edited="true"' : ""} data-expected-mappings="${esc(expectedMappings)}" data-rule="${esc(l.rule)}" data-scope="${esc(l.scope)}"${move}>`
             + `${lessonDestinationForm(l, messageId)}${l.saveError ? ` <span role="status">${esc(l.saveError)}</span>` : ""}</span>`;
     }
     return ` <button data-action="save-lesson" data-lesson="${esc(l.lessonId)}" data-proposal="${esc(JSON.stringify({ rule: l.rule, scope: l.scope }))}">Save guideline</button>`
@@ -4306,8 +4319,8 @@ function messageHtml(view: MessageView): string {
         + (view.verification ? `<div class="verification">Verification: ${inline(view.verification)}</div>` : "")
         + (view.lessons.length ? `<div class="lessons">Guidelines:<ul>${view.lessons.map((lesson) => {
             const l = lesson.lesson;
-            return `<li><span class="badge">${esc(l.scope)}</span> ${messageLessonBadge(lesson)} ${inline(l.rule)}`
-                + (l.savedTo ? ` <span class="muted mono">→ ${esc(l.savedTo)}</span>` : "")
+            return `<li><span class="badge">${esc(l.scope)}</span> ${messageLessonBadge(lesson)} ${l.savedTo ? "<strong>Generalization:</strong> " : ""}${inline(l.rule)}`
+                + (l.savedTo ? ` <span class="muted">Saved to <code>${esc(l.savedTo)}</code></span>` : "")
                 + `${saveLessonButton(l, m.messageId, lesson.canSave)}</li>`;
         }).join("")}</ul></div>` : "")
         + `</div>${findingEvidenceHtml(view.findingEvidence, m.messageId)}`;
@@ -4582,15 +4595,14 @@ function historyView(): string {
 function overviewView(context: ThreadViewContext = threadViewContext("overview")): string {
     const r = state.review;
     if (!r) return "";
-    const view = overviewViewModel(r, state.snapshot?.files.length);
-    // Older runs' simplification reports are shown with their run under Agent reviews.
-    const reports = currentAgentReviews()?.reportThreadIds;
-    const threads = r.threads.filter((t) => !reports?.has(t.threadId));
-    const overall = threads.filter((t) => t.kind === "overview" && t.status === "active");
-    const unplaced = threads.filter((t) => t.kind !== "overview" && t.status === "active" && !isPlaced(t));
-    const others = threads.filter((t) => t.kind !== "overview");
-    const active = others.filter((t) => t.status === "active");
-    const done = threads.filter((t) => t.status !== "active");
+    const view = overviewViewModel(r, {
+        fileCount: state.snapshot?.files.length,
+        reportThreadIds: currentAgentReviews()?.reportThreadIds,
+        linkedThreadId: state.view.type === "overview" ? state.view.linkedThreadId : undefined,
+        hasOverviewDraft: hasComposerWork("overview:new"),
+        context,
+    });
+    const { overall, unplaced, active, done } = view;
     const listRow = (t: ReviewThread) => {
         const last = t.messages[t.messages.length - 1];
         const lastUser = [...t.messages].reverse().find((m) => m.author === "user");
@@ -4605,11 +4617,11 @@ function overviewView(context: ThreadViewContext = threadViewContext("overview")
     };
     return emptyDiffHtml()
         + descriptionHtml(view)
-        + `<h2>Overall discussion</h2>`
-        + (overall.length ? overall.map((t) => threadHtml(t, context)).join("") : `<div class="empty">No overall comments yet.</div>`)
-        + `<div class="thread">${composerHtml("overview:new", { kind: "overview", label: view.discussionLabel, placeholder: view.placeholder, alwaysOpen: true })}</div>`
+        + (view.showDiscussion ? `<h2>Overall discussion</h2>` : "")
+        + (view.showNoComments ? `<div class="empty">No overall comments yet.</div>` : overall.map((t) => threadHtml(t, context)).join(""))
+        + (view.showComposer ? `<div class="thread">${composerHtml("overview:new", { kind: "overview", label: view.discussionLabel, placeholder: view.placeholder, alwaysOpen: true })}</div>` : "")
         + (unplaced.length ? `<h2>Comments outside the current diff (${unplaced.length})</h2>${unplaced.map((t) => threadHtml(t, context)).join("")}` : "")
-        + `<h2>Active threads (${active.length})</h2><div class="card">${active.length ? active.map(listRow).join("") : `<div class="empty">${esc(view.noThreads)}</div>`}</div>`
+        + (active ? `<h2>Active threads (${active.length})</h2><div class="card">${active.length ? active.map(listRow).join("") : `<div class="empty">No active threads. Select lines in a file to comment.</div>`}</div>` : "")
         + (done.length ? `<h2>Closed threads (${done.length})</h2>${done.map((t) => threadHtml(t, context)).join("")}` : "");
 }
 
@@ -4905,10 +4917,7 @@ function fileView(
     const sel = state.selection?.path === file.path ? state.selection : null;
     const selRange = sel ? selectionRange(file, sel) : null;
     const lineKey = selRange ? lineComposerKey(file.path, selRange) : "";
-    const active = document.activeElement;
-    const drafts = lineDraftRows(file.path, lineKey, composerContexts, key =>
-        Boolean(getDraft(key) || getDraftImages(key).length || imageUploads.has(key) || state.pending.has(key)
-            || (active instanceof HTMLTextAreaElement && active.dataset.composer === key)));
+    const drafts = lineDraftRows(file.path, lineKey, composerContexts, hasComposerWork);
     const syntax = highlightFile(file);
     html.push(`<div class="diff${file.full ? " full" : ""}">`);
     file.hunks.forEach((hunk: DiffHunk, h: number) => {
@@ -5052,10 +5061,13 @@ function jumpToThread(threadId: string): void {
     const inFile = t.kind !== "overview" && isPlaced(t) && fileOf(path);
     const unplacedInFile = t.kind !== "overview" && !isPlaced(t) && fileOf(t.location?.path);
     if ((inFile || unplacedInFile) && path && state.view.type === "folder" && inDir(path, state.view.path)) {
+        state.view.linkedThreadId = threadId;
         state.fileFold.set(path, false);
         render();
     } else {
-        navigate((inFile || unplacedInFile) && path ? { type: "file", path } : { type: "overview" });
+        navigate((inFile || unplacedInFile) && path
+            ? { type: "file", path, linkedThreadId: threadId }
+            : { type: "overview", linkedThreadId: threadId });
     }
     state.pendingJump = threadId;
     revealPendingJump();
@@ -5595,6 +5607,7 @@ async function onClick(e: MouseEvent): Promise<void> {
                         proposal = {
                             ...renderedProposal, ...destinationFormProposal(form),
                             expectedSavedTo: resolved.savedTo,
+                            ...(form.dataset.moveFrom ? { moveFrom: form.dataset.moveFrom } : {}),
                             ...(form.dataset.expectedMappings ? { expectedInstructionMappings: JSON.parse(form.dataset.expectedMappings) as unknown } : {}),
                         };
                     } else {

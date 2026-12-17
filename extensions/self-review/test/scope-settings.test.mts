@@ -521,14 +521,14 @@ test("auto-save holds the settings lock until its mapped write is complete", asy
     }
 });
 
-test("auto-save uses the current mapping when removal wins the settings lock", async (t) => {
+test("auto-save infers a fresh destination when mapping removal wins the settings lock", async (t) => {
     const { store } = fresh();
     const settings = new SettingsService({ store });
     const otherSettings = new SettingsService({ store: new Store(store.root) });
     const service = new ReviewService({ store, settings, autoSaveLearnedRules: async (root) => (await settings.get(root)).autoSaveLearnedRules });
     await settings.update(repo, {
         autoSaveLearnedRules: true,
-        instructionMappings: [{ pathPrefix: "", instructionRoot: "", splitLanguageSpecific: false }],
+        instructionMappings: [{ pathPrefix: "", instructionRoot: "old", splitLanguageSpecific: false }],
     });
     const { reviewId, thread, message } = await commentThread(service);
     const file = path.join(repo, ".github", "copilot-instructions.md");
@@ -553,10 +553,10 @@ test("auto-save uses the current mapping when removal wins the settings lock", a
         release();
         await save;
     }
-    await assert.rejects(readFile(file), { code: "ENOENT" });
+    assert.match(await readFile(file, "utf8"), /Keep error paths explicit/);
     const lesson = required((await service.getReview(reviewId)).lessons[0]);
-    assert.equal(lesson.status, "proposed");
-    assert.match(lesson.saveError ?? "", /Choose an instruction destination/);
+    assert.equal(lesson.status, "saved");
+    assert.equal(lesson.inferredMapping?.instructionRoot, "");
 });
 
 test("case-equivalent mapping confirmation replaces the existing entry on case-insensitive hosts",
@@ -1117,20 +1117,20 @@ test("local-only bare repository worktrees use the repository name without chang
     assert.deepEqual((await settings.get(worktree)).instructionMappings, [mapping]);
 });
 
-test("SettingsService defaults learned-rule auto-save off and stores the boolean per repository", async () => {
+test("SettingsService defaults learned-rule auto-save on and stores the boolean per repository", async () => {
     const { store } = fresh();
     const settings = new SettingsService({ store });
     const other = path.join(tmp, "other-repo");
     await runGit(tmp, ["init", "-q", "-b", "main", other]);
 
-    const initial = { repoName: "proj", autoSaveLearnedRules: false, delivery: "immediate", instructionMappings: [], configured: false, dismissed: false };
+    const initial = { repoName: "proj", autoSaveLearnedRules: true, delivery: "immediate", instructionMappings: [], configured: false, dismissed: false };
     assert.deepEqual(await settings.get(repo), initial);
-    assert.deepEqual(await settings.update(repo, { dismissed: true }), { ...initial, dismissed: true }, "dismissing the prompt does not enable auto-save");
+    assert.deepEqual(await settings.update(repo, { dismissed: true }), { ...initial, dismissed: true }, "dismissal keeps the default");
     assert.deepEqual(await settings.update(repo, { autoSaveLearnedRules: true }), { ...initial, autoSaveLearnedRules: true, configured: true, dismissed: true });
     assert.deepEqual(await new SettingsService({ store }).get(repo), { ...initial, autoSaveLearnedRules: true, configured: true, dismissed: true }, "the choice is stored, not cached");
     assert.deepEqual(await settings.update(repo, { dismissed: false }), { ...initial, autoSaveLearnedRules: true, configured: true }, "the prompt flag does not touch auto-save");
-    assert.deepEqual(await settings.update(repo, { autoSaveLearnedRules: false }), { ...initial, configured: true }, "false is an explicit choice, not the unset state");
-    assert.deepEqual(await settings.get(other), { repoName: "other-repo", autoSaveLearnedRules: false, delivery: "immediate", instructionMappings: [], configured: false, dismissed: false }, "other repositories are unaffected");
+    assert.deepEqual(await settings.update(repo, { autoSaveLearnedRules: false }), { ...initial, autoSaveLearnedRules: false, configured: true }, "false is an explicit choice, not the unset state");
+    assert.deepEqual(await settings.get(other), { ...initial, repoName: "other-repo" }, "other repositories are unaffected");
     assert.deepEqual(await settings.update(other, { autoSaveLearnedRules: true }), { repoName: "other-repo", autoSaveLearnedRules: true, delivery: "immediate", instructionMappings: [], configured: true, dismissed: false });
     assert.equal((await settings.get(repo)).autoSaveLearnedRules, false);
 
@@ -1275,7 +1275,7 @@ test("SettingsService rejects invalid updates without writing anything", async (
     for (const patch of [undefined, {}, { learning: "auto" }, { expectedInstructionMappings: [] }, { autoSaveLearnedRules: "yes" }, { autoSaveLearnedRules: null }, { dismissed: "yes" }, { dismissed: 1 }, { dismissed: null }, { autoSaveLearnedRules: true, dismissed: "no" }, { delivery: "later" }, { delivery: null }, { delivery: 1 }, { autoSaveLearnedRules: true, delivery: "later" }]) {
         await assert.rejects(() => settings.update(repo, patch), (error) => errorHasCode(error, "invalid_input"), JSON.stringify(patch));
     }
-    assert.deepEqual(await settings.get(repo), { repoName: "proj", autoSaveLearnedRules: false, delivery: "immediate", instructionMappings: [], configured: false, dismissed: false });
+    assert.deepEqual(await settings.get(repo), { repoName: "proj", autoSaveLearnedRules: true, delivery: "immediate", instructionMappings: [], configured: false, dismissed: false });
     await assert.rejects(() => access(store.settingsFile()), { code: "ENOENT" });
 });
 
@@ -1358,7 +1358,7 @@ test("the settings API stores the auto-save boolean per repository and the next 
 
     await withServer({ instanceId: "inst-settings", getReviewId: () => reviewId, service, delivery, settings }, async ({ headers, state, post }) => {
         const initial = await state();
-        assert.deepEqual(initial.settings, { repoName: "proj", autoSaveLearnedRules: false, delivery: "immediate", instructionMappings: [], configured: false, dismissed: false });
+        assert.deepEqual(initial.settings, { repoName: "proj", autoSaveLearnedRules: true, delivery: "immediate", instructionMappings: [], configured: false, dismissed: false });
         assert.equal(required(initial.review).scope, "all");
 
         const chosen = await post("/api/settings", { autoSaveLearnedRules: false });

@@ -15,4 +15,4 @@ Answer the comment's question; without a question, explain what changed, why it 
 
 ## Guardrails
 
-This command is read-only. Do not edit code, instructions, or the review description, implement a suggestion, or report lessons. Reply in this same thread.
+Answer in this thread. Leave code, instructions, and the review description unchanged. Do not implement a suggestion or report lessons for `/explain`.

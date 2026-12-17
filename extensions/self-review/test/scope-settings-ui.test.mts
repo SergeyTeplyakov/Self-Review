@@ -607,33 +607,140 @@ test("missing and older descriptions are not presented as pending generation or 
     assert.match(app.run("overviewView()"), /Earlier diff: description has not been updated for the current revision/);
 });
 
-test("an empty diff folds only the earlier overview, not the discussion or a current description", async () => {
+test("an empty Overview hides earlier work and idle counters until files return in either scope", async () => {
     const app = await loadApp();
     const description = { version: 12, revisionId: "r426", body: "Earlier work" };
-    app.state.review = reviewFixture({ currentRevisionId: "r614", description });
-    app.state.snapshot = { revisionId: "r614", files: [] };
-    const html = app.run("overviewView()");
-    assert.match(html, /No changes to review\./);
-    assert.doesNotMatch(html, /Change overview|Discuss \/ request edits|Select lines in a file|Ask to revise the description/);
-    assert.match(html, /<details [^>]*data-history-key="[^"]+"><summary>Previous overview · r426<\/summary>[\s\S]*?Earlier work[\s\S]*?<\/details>[\s\S]*?Overall discussion/);
-    assert.doesNotMatch(html, /<details[^>]*\bopen\b[^>]*><summary>Previous overview/);
+    const threads = Array.from({ length: 6 }, (_, i) => ({
+        threadId: `old-${i}`, status: "resolved", kind: "line",
+        agentReview: { runId: "old", revisionId: "r426", model: "reviewer", category: "bug", severity: "required" },
+        messages: [{ messageId: `m${i}`, author: "agent", body: "Old discussion", createdAt: "2026-01-01T00:00:00Z" }],
+    }));
+    for (const scope of ["all", "pending"]) {
+        app.state.review = reviewFixture({ scope, currentRevisionId: "r624", description, threads });
+        app.state.snapshot = { revisionId: "r624", files: [] };
+        const empty = app.run("overviewView()");
+        assert.match(empty, scope === "all" ? /No changes to review/ : /Switch to All changes/);
+        assert.equal(empty, app.run("emptyDiffHtml()"));
+        app.run("renderSide()");
+        assert.doesNotMatch(app.node("#side").innerHTML, /discussion-total/);
 
-    app.state.review = reviewFixture({ currentRevisionId: "r614", description: { ...description, revisionId: "r614" } });
-    const current = app.run("overviewView()");
-    assert.doesNotMatch(current, /Change overview|Previous overview|Earlier diff/);
-    assert.match(current, /Saved overview[\s\S]*Earlier work/);
-    app.state.review = reviewFixture();
-    assert.doesNotMatch(app.run("overviewView()"), /Change overview|No saved description|Discuss \/ request edits/);
+        app.state.snapshot = { revisionId: "r625", files: [{ path: "new.ts", status: "added", hunks: [], additions: 0, deletions: 0 }] };
+        app.state.review.currentRevisionId = "r625";
+        app.run(`fileFilters.query = "no-match"; renderSide()`);
+        const side = app.node("#side").innerHTML;
+        assert.match(side, /No matching files/);
+        assert.equal(side.match(/0\/6 discussions/g)?.length, 2);
+        assert.match(app.run("overviewView()"), /Closed threads \(6\)/);
+        app.run(`fileFilters.query = ""`);
+    }
 });
 
-test("a stale overview stays expanded while loading and when a file has no text changes", async () => {
+test("an empty Overview keeps only a description saved for this revision", async () => {
     const app = await loadApp();
-    app.state.review = reviewFixture({ description: { version: 2, revisionId: "r0", body: "File rename" } });
-    assert.doesNotMatch(app.run("overviewView()"), /Previous overview/);
-    app.state.snapshot = { files: [{ path: "renamed", hunks: [], additions: 0, deletions: 0 }] };
+    app.state.snapshot = { revisionId: "r614", files: [] };
+    app.state.review = reviewFixture({ currentRevisionId: "r614", description: { version: 12, revisionId: "r614", body: "Current note" } });
+    const current = app.run("overviewView()");
+    assert.doesNotMatch(current, /Change overview|Previous overview|Earlier diff|Overall discussion|textarea/);
+    assert.match(current, /Saved overview[\s\S]*Current note/);
+    app.state.review = reviewFixture({ currentRevisionId: "r614" });
+    assert.equal(app.run("overviewView()"), app.run("emptyDiffHtml()"));
+});
+
+test("an empty Overview retains active discussions, drafts, attachments and delivery recovery, not unrelated history", async () => {
+    const app = await loadApp();
+    const thread = (threadId: string, delivery = "replied", status = "closed", kind = "overview") => ({
+        threadId, kind, status,
+        messages: [{ messageId: threadId, author: "user", body: threadId, delivery: { state: delivery }, createdAt: "2026-01-01" }],
+    });
+    app.state.review = reviewFixture({ threads: [
+        thread("question", "queued", "active"), thread("outside", "replied", "active", "line"),
+        thread("reply"), thread("image"), thread("failed", "failed"), thread("held", "draft"),
+        thread("queued", "queued"), thread("silent", "no-reply"), thread("history"),
+    ] });
+    app.state.snapshot = { files: [] };
+    app.run(`setDraft("reply:reply", "Keep editing"); setDraftImages("reply:image", ["my-image"]); renderSide()`);
+    assert.match(app.node("#side").innerHTML, /1\/9 discussions/);
     const html = app.run("overviewView()");
-    assert.doesNotMatch(html, /Previous overview/);
-    assert.match(html, /Change overview[\s\S]*Earlier diff:[\s\S]*File rename/);
+    assert.match(html, /Overall discussion[\s\S]*data-thread-id="question"/);
+    assert.match(html, /Comments outside the current diff \(1\)[\s\S]*data-thread-id="outside"/);
+    assert.match(html, /Keep editing[\s\S]*data-image="my-image"/);
+    assert.match(html, /data-action="retry" data-message="failed"/);
+    assert.match(html, /data-action="send-draft" data-message="held"/);
+    assert.match(html, /data-thread-id="queued"[\s\S]*Queued for Copilot/);
+    assert.match(html, /data-action="retry" data-message="silent"/);
+    assert.doesNotMatch(html, /data-thread-id="history"|overview:new|Active threads/);
+    app.run(`setDraftImages("overview:new", ["new-image"])`);
+    assert.match(app.run("overviewView()"), /data-composer="overview:new"[\s\S]*data-image="new-image"/);
+    app.run(`setDraftImages("overview:new", []); state.pending.set("overview:new", { error: "Save failed" })`);
+    assert.match(app.run("overviewView()"), /Save failed/);
+});
+
+test("an empty refresh preserves focus on a blank reply in a manually expanded discussion", async () => {
+    const app = await loadApp();
+    app.state.review = reviewFixture({ threads: [{ threadId: "old", kind: "overview", status: "resolved", messages: [] }] });
+    app.state.snapshot = { files: [{ path: "a.ts", hunks: [], additions: 0, deletions: 0 }] };
+    app.run(`renderRuler = () => {}; globalThis.CSS = { escape: (value) => value }; state.expanded.add("old"); render()`);
+    app.document.activeElement = Object.assign(Object.create(MockElement.prototype) as MockElement, {
+        tagName: "TEXTAREA", dataset: { composer: "reply:old" }, value: "", selectionStart: 0, selectionEnd: 0,
+    });
+    app.state.snapshot = { files: [] };
+    app.run("render()");
+    assert.match(app.node("#main").innerHTML, /textarea data-composer="reply:old"/);
+    assert.ok(app.focused.includes('textarea[data-composer="reply:old"]'));
+    app.document.activeElement = null;
+    assert.equal(app.run("overviewView()"), app.run("emptyDiffHtml()"));
+});
+
+test("a linked discussion survives the last file leaving the diff", async () => {
+    const app = await loadApp();
+    app.state.review = reviewFixture({ threads: ["linked", "other"].map(threadId => ({
+        threadId, kind: "overview", status: "resolved", messages: [],
+    })) });
+    app.state.snapshot = { files: [{ path: "new.ts", hunks: [], additions: 0, deletions: 0 }] };
+    app.run(`renderRuler = () => {}; revealPendingJump = () => {}; jumpToThread("linked")`);
+    assert.match(app.node("#main").innerHTML, /data-thread-id="other"/);
+    app.state.snapshot = { files: [] };
+    app.run("render()");
+    assert.match(app.node("#main").innerHTML, /data-thread-id="linked"/);
+    assert.doesNotMatch(app.node("#main").innerHTML, /data-thread-id="other"/);
+});
+
+test("a linked file discussion survives file and folder fallback until navigation", async () => {
+    for (const start of ["overview", "folder"]) {
+        const app = await loadApp();
+        const path = "src/new.ts";
+        app.state.review = reviewFixture({ threads: ["linked", "other"].map(threadId => ({
+            threadId, kind: "file", location: { path, state: "current" }, status: "resolved", messages: [],
+        })) });
+        app.state.snapshot = { files: [{ path, hunks: [], additions: 0, deletions: 0 }] };
+        if (start === "folder") app.run(`state.view = { type: "folder", path: "src" }`);
+        app.run(`renderRuler = () => {}; revealPendingJump = () => {}; jumpToThread("linked"); state.pendingJump = null`);
+        assert.equal(app.read("state.view.type"), start === "folder" ? "folder" : "file");
+        app.state.snapshot = { files: [] };
+        app.run("render()");
+        assert.match(app.node("#main").innerHTML, /data-thread-id="linked"/);
+        assert.doesNotMatch(app.node("#main").innerHTML, /data-thread-id="other"/);
+        app.run(`navigate({ type: "overview" })`);
+        assert.equal(app.node("#main").innerHTML, app.run("emptyDiffHtml()"));
+    }
+});
+
+test("following a link to a closed discussion on an empty diff reveals only that thread", async () => {
+    const app = await loadApp();
+    app.state.review = reviewFixture({ threads: ["linked", "other"].map(threadId => ({
+        threadId, kind: "overview", status: "resolved", messages: [{ author: "agent", body: threadId, createdAt: "2026-01-01" }],
+    })) });
+    app.state.snapshot = { files: [] };
+    app.run(`renderRuler = () => {}; revealPendingJump = () => {}; jumpToThread("linked")`);
+    assert.match(app.node("#main").innerHTML, /data-thread-id="linked"/);
+    await clicker(app)("toggle", { thread: "linked" });
+    assert.match(app.node("#main").innerHTML, /data-thread="linked" aria-expanded="false">Show/);
+    assert.doesNotMatch(app.node("#main").innerHTML, /data-thread-id="other"/);
+    await clicker(app)("toggle", { thread: "linked" });
+    assert.match(app.node("#main").innerHTML, /data-thread="linked" aria-expanded="true">Hide/);
+    assert.doesNotMatch(app.node("#main").innerHTML, /data-thread-id="other"/);
+    app.run(`navigate({ type: "overview" })`);
+    assert.equal(app.node("#main").innerHTML, app.run("emptyDiffHtml()"));
 });
 
 const clicker = (app: LoadedApp) => (action: string, dataset: Record<string, string> = {}) => {
@@ -3259,16 +3366,16 @@ test("the first-use banner offers manual saving or auto-save, with the old dismi
     assert.equal(banner(settingsFixture({ dismissed: true })).hidden, true);
     assert.equal(app.node("#banner").innerHTML, "");
 
-    const shown = banner(settingsFixture({ repoName: "<img src=x>" }));
+    const shown = banner(settingsFixture({ repoName: "<img src=x>", autoSaveLearnedRules: true }));
     assert.equal(shown.hidden, false);
-    assert.match(shown.innerHTML, /Auto-save learned rules in &lt;img src=x&gt;\?/);
+    assert.match(shown.innerHTML, /Auto-save learned rules is on for &lt;img src=x&gt;/);
     assert.doesNotMatch(shown.innerHTML, /<img/);
-    assert.match(shown.innerHTML, /data-action="learning-set" data-enabled="false" class="primary"[^>]*>Keep manual saving</);
-    assert.match(shown.innerHTML, /data-action="learning-set" data-enabled="true"(?! class="primary")[^>]*>Enable auto-save</);
-    assert.match(shown.innerHTML, /data-action="learning-dismiss"[^>]*>Not now</);
+    assert.match(shown.innerHTML, /data-action="learning-set" data-enabled="false">Save manually</);
+    assert.match(shown.innerHTML, /data-action="learning-set" data-enabled="true" class="primary">Keep auto-save on</);
+    assert.match(shown.innerHTML, /data-action="learning-dismiss"[^>]*>Dismiss</);
 });
 
-test("the Configure dialog is an accessible modal with auto-save off by default and locks while saving", async () => {
+test("the Configure dialog is an accessible modal respecting an opt-out and locks while saving", async () => {
     const app = await loadApp();
     assert.equal(app.run("dialogHtml()"), "", "closed by default");
     app.state.settings = settingsFixture({ repoName: "Org/Repo <x>", configured: true });
@@ -3303,6 +3410,24 @@ test("the Configure dialog is an accessible modal with auto-save off by default 
 
     app.state.settings = settingsFixture({ repoName: undefined });
     assert.match(app.run("dialogHtml()"), /Settings for this repository\./);
+});
+
+test("a verified inferred rule shows its actual destination and an optional mapping change", async () => {
+    const app = await loadApp();
+    app.state.settings = settingsFixture({ autoSaveLearnedRules: true });
+    app.state.review = reviewFixture({ lessons: [{
+        lessonId: "l", threadId: "t", messageId: "m", scope: "repo", rule: "Guard inputs.", status: "saved",
+        reviewedPath: "src/core/Rules.cs", savedTo: "src/.github/copilot-instructions.md",
+        destination: { kind: "language", language: "csharp", applyTo: "**/*.cs", instructionRoot: "unverified" },
+        inferredMapping: { pathPrefix: "src", instructionRoot: "src" }, createdAt: "2026-01-01T00:00:00Z",
+    }] });
+    const html = renderMessage(app, { messageId: "m", author: "agent", body: "Done", createdAt: "2026-01-02T00:00:00Z", lessonIds: ["l"] });
+    assert.match(html, /Generalization:.*Guard inputs\..*Saved to <code>src\/\.github\/copilot-instructions\.md/);
+    assert.match(html, /data-move-from="src\/\.github\/copilot-instructions\.md"/);
+    assert.match(html, /Suggest a different mapping if needed/);
+    assert.match(html, /name="instructionRoot" value="src"/);
+    assert.match(html, /value="general" selected/);
+    assert.doesNotMatch(html, /unverified|Confirm destination and save guideline/);
 });
 
 test("repository guideline proposals show an editable mapping and destination preview", async () => {
@@ -4062,7 +4187,7 @@ test("the Configure dialog opens on the saved mode, keeps the page inert behind 
     assert.equal(app.state.dialog, null, "there is nothing to configure until the server reports the settings");
     app.state.settings = settingsFixture({ configured: true });
     app.run("openConfigure()");
-    assert.equal(dialog(app).autoSaveLearnedRules, false, "auto-save defaults to off");
+    assert.equal(dialog(app).autoSaveLearnedRules, false, "the explicit opt-out is preserved");
     assert.doesNotMatch(app.node("#dialog").innerHTML, /name="autoSaveLearnedRules" checked/);
     await clicker(app)("dialog-cancel");
 
@@ -4153,7 +4278,7 @@ test("the banner, Configure checkbox, and dismissal persist auto-save settings a
     await click("learning-dismiss");
     assert.deepEqual(posts.at(-1), ["POST", "/api/settings", { dismissed: true }]);
     assert.equal(app.node("#banner").hidden, true);
-    assert.equal(app.state.settings.configured, false, "Not now leaves the auto-save setting at its default");
+    assert.equal(app.state.settings.configured, false, "Dismiss leaves the auto-save setting at its default");
     assert.equal(app.state.settings.autoSaveLearnedRules, false);
 
     await click("configure");
@@ -4231,7 +4356,7 @@ test("lessons show their status next to each rule in the thread and in the Lesso
     const message = (lessonIds: string[]) => renderMessage(app, { messageId: "m", author: "agent", body: "Done", outcome: "fixed", createdAt: "2026-01-02T00:00:00Z", lessonIds });
 
     const html = message(["l-1", "l-2", "missing"]);
-    assert.match(html, /<li><span class="badge">repo<\/span> <span class="badge lesson-saved"[^>]*>saved<\/span> Prefer <code>ILogger<\/code> <span class="muted mono">→ AGENTS\.md<\/span><\/li>/, "a lesson recorded before statuses existed was saved");
+    assert.match(html, /lesson-saved"[^>]*>saved<\/span> <strong>Generalization:<\/strong> Prefer <code>ILogger<\/code> <span class="muted">Saved to <code>AGENTS\.md<\/code><\/span><\/li>/, "a lesson recorded before statuses existed was saved");
     assert.match(html, /<li><span class="badge">personal<\/span> <span class="badge lesson-proposed"[^>]*>proposed<\/span> Keep &lt;b&gt;short&lt;\/b&gt;/, "a proposed lesson is not saved anywhere yet");
     assert.match(html, /data-action="save-lesson" data-lesson="l-2" data-proposal="[^"]*">Save guideline<\/button> <span role="status">Automatic save failed: offline<\/span>/, "an auto-save failure leaves the proposal and its manual save action visible");
 

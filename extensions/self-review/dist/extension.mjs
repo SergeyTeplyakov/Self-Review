@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "./web/provider-build.mjs";
-__selfReviewAssertBuild("e444c692aee4c77cec5e8b5c51de54b8f97750ee58151cb83314b508f72ddab1");
+__selfReviewAssertBuild("f12d269aa3d65838a09861f94039237c5fa184f2a488a12052b253f89deaca94");
 // Extension: self-review
 // PR-style inline review of local git changes. Comments are delivered to the agent as
 // conversation messages; the agent answers in-thread with the `reply` action and, depending on the
@@ -48,7 +48,7 @@ const log = (message, level = "info") => {
 const store = new Store();
 const settings = new SettingsService({ store, log });
 const autoSaveLearnedRules = async (repoRoot) => (await settings.get(repoRoot)).autoSaveLearnedRules;
-const service = new ReviewService({ store, settings, log, autoSaveLearnedRules });
+const service = new ReviewService({ store, settings, log, autoSaveLearnedRules: root => settings.autoSaveForWrite(root) });
 // instanceId -> { reviewId, server, ready }
 const instances = new Map();
 const openReviewIds = () => new Set([...instances.values()].map((entry) => entry.reviewId));
@@ -285,7 +285,7 @@ const LINE_ESTIMATE_SCHEMA = { type: "object", properties: {
     }, required: ["ranges", "replacementLines"], additionalProperties: false };
 const lessonDestination = {
     type: "object",
-    description: "Suggested repository instruction destination; the reviewer confirms or edits it before saving.",
+    description: "Suggested repository instruction destination. Self-Review resolves the actual path and verifies saves.",
     properties: {
         kind: { type: "string", enum: ["general", "language"] },
         pathPrefix: { type: "string" },
@@ -295,6 +295,22 @@ const lessonDestination = {
     },
     required: ["kind"],
     additionalProperties: false,
+};
+const replyLessons = {
+    type: "array",
+    description: "Reusable guideline proposals. Self-Review handles saving and verification.",
+    items: {
+        type: "object",
+        properties: {
+            lessonId: { type: "string", description: "A guideline already listed for this thread; use it to record the reviewer's decision on it." },
+            sourceMessageId: { type: "string", description: "For a new guideline, the messageId of the originating comment answered by this reply. Required for /learn in a mixed batch. Omit when refining an existing lesson by lessonId." },
+            scope: { type: "string", enum: ["repo", "personal"] },
+            rule: { type: "string", description: "The guideline text. Required unless lessonId is given." },
+            status: { type: "string", enum: LESSON_STATUSES, description: "proposed (default), or declined if the reviewer rejects a proposal." },
+            destination: lessonDestination,
+        },
+        additionalProperties: false,
+    },
 };
 const actions = [
     ...settingsActions({
@@ -641,7 +657,7 @@ const actions = [
     },
     {
         name: "take_comment_workers",
-        description: "Take the next wave of read-only analysis jobs in the reviewed checkout, or a single edit for the coordinator. Only the coordinator writes, and only for an explicit edit request.",
+        description: "Take the next comment jobs or a single coordinator edit. Check edit even when jobs is empty. Only the coordinator applies explicitly requested changes.",
         inputSchema: {
             type: "object", properties: { runId: { type: "string" } }, required: ["runId"], additionalProperties: false,
         },
@@ -649,21 +665,14 @@ const actions = [
     },
     {
         name: "finish_comment_worker",
-        description: "Submit an analysis result (proposed queues a plan without replying) or a verified coordinator edit. Terminal results reply to the original comment.",
+        description: "For an edit request submit proposed, then take_comment_workers. Report changed with verification only after applying the assigned edit. For /learn use answered with lessons. Correct invalid_input on the same job.",
         inputSchema: {
             type: "object",
             properties: {
                 runId: { type: "string" }, jobId: { type: "string" }, body: { type: "string" },
-                outcome: { type: "string", enum: [...OUTCOMES, "proposed"] }, verification: { type: "string" },
-                lessons: {
-                    type: "array", items: {
-                        type: "object", properties: {
-                            lessonId: { type: "string" }, scope: { type: "string", enum: ["repo", "personal"] },
-                            rule: { type: "string" }, status: { type: "string", enum: LESSON_STATUSES },
-                            destination: lessonDestination,
-                        }, additionalProperties: false,
-                    },
-                },
+                outcome: { type: "string", enum: [...OUTCOMES, "proposed"] },
+                verification: { type: "string", description: "Coordinator evidence for changed or a blocker confirmed during analysis. A worker's lack of write access is not a blocker." },
+                lessons: replyLessons,
             },
             required: ["runId", "jobId", "body", "outcome"], additionalProperties: false,
         },
@@ -688,22 +697,7 @@ const actions = [
                 body: { type: "string", description: "Markdown. What changed (files/lines) or the answer." },
                 outcome: { type: "string", enum: OUTCOMES },
                 verification: { type: "string", description: "How the change or current-code recheck was verified. Nonempty evidence is required for automatic completion." },
-                lessons: {
-                    type: "array",
-                    description: "Reusable guideline proposals. Self-Review handles saving and verification.",
-                    items: {
-                        type: "object",
-                        properties: {
-                            lessonId: { type: "string", description: "A guideline already listed for this thread; use it to record the reviewer's decision on it." },
-                            sourceMessageId: { type: "string", description: "For a new guideline, the messageId of the originating comment answered by this reply. Required for /learn in a mixed batch. Omit when refining an existing lesson by lessonId." },
-                            scope: { type: "string", enum: ["repo", "personal"] },
-                            rule: { type: "string", description: "The guideline text. Required unless lessonId is given." },
-                            status: { type: "string", enum: LESSON_STATUSES, description: "proposed (default), or declined if the reviewer rejects a proposal." },
-                            destination: lessonDestination,
-                        },
-                        additionalProperties: false,
-                    },
-                },
+                lessons: replyLessons,
                 refresh: { type: "boolean", description: "Re-capture the diff after replying (default true)." },
             },
             required: ["threadId", "body", "outcome"],

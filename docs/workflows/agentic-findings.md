@@ -88,7 +88,7 @@ proof that a caller or dependency is unchanged. Otherwise the UI offers a
 current-code recheck. An anchor marked **Original code changed** is a location
 warning, not a semantic conclusion.
 
-In parallel comment mode, the approved request is analyzed read-only and enters
+In parallel comment mode, the approved request is analyzed and enters
 the coordinator's single-writer slot. Unlike ordinary stale comments, the exact
 approval message survives revision/anchor changes and is rechecked there.
 Check the requirement, affected method/module, callers, contracts, and
@@ -136,7 +136,8 @@ threads once, including fixed, resolved, closed, ignored, and stale history.
 Fixing the last active issue changes **1/23** to **0/23**; reopening it restores
 **1/23**, without adding a discussion. There is no separate badge repeating the
 active count. Standalone run reports are not discussions, and unpublished
-model candidates are not counted.
+model candidates are not counted. On an empty diff the sidebar hides counts
+with no work requiring action; the underlying totals are unchanged.
 
 An unapproved finding from a superseded run, one with an outdated anchor, a
 skipped finding, or one rated not useful is not outstanding work. An approved

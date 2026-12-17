@@ -116,7 +116,7 @@ test("legacy learning modes migrate to auto-save booleans without losing deliver
         repoName: "repo", autoSaveLearnedRules: false, delivery: "immediate", instructionMappings: [], configured: false, dismissed: false,
     }, "unknown legacy values default off");
     await writeFile(store.settingsFile(), JSON.stringify({ version: 1, repos: {} }));
-    assert.equal((await settings.get("repo")).autoSaveLearnedRules, false, "missing settings default off");
+    assert.equal((await settings.get("repo")).autoSaveLearnedRules, true, "missing settings default on");
 });
 
 test("checked HTTP and browser settings boundaries round-trip persisted choices", async (t) => {

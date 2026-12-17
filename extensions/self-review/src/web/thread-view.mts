@@ -30,6 +30,7 @@ export interface ThreadApproval {
 }
 
 export interface ReplyComposerState {
+    focused?: boolean;
     draft: string;
     imageIds: readonly string[];
     open: boolean;
@@ -222,6 +223,10 @@ export function discussionCountView({ total, toAddress }: DiscussionCounts) {
     };
 }
 
+export function navigationCounts(counts: DiscussionCounts | undefined, fileCount: number | undefined) {
+    return fileCount === 0 && !counts?.toAddress ? undefined : counts;
+}
+
 export function sumDiscussionCounts(counts: Iterable<DiscussionCounts | undefined>): DiscussionCounts {
     const result = { total: 0, toAddress: 0 };
     for (const count of counts) {
@@ -330,7 +335,9 @@ function messageLessonView(message: ReviewMessage, lessons: readonly Lesson[]): 
             lesson,
             status,
             statusTitle: lessonStatusTitle(status),
-            canSave: status === "proposed" && (lesson.scope === "repo" || lesson.scope === "personal"),
+            canSave: (status === "proposed" && (lesson.scope === "repo" || lesson.scope === "personal"))
+                || (status === "saved" && lesson.scope === "repo" && Boolean(lesson.savedTo && lesson.inferredMapping)
+                    && lesson.messageId === message.messageId),
         }];
     });
 }

@@ -200,10 +200,10 @@ test("the review command prefix offers only built-ins and does not intercept ord
     assert.deepEqual(parseReviewCommand(" /learn\nPrefer required properties."), { name: "learn", argument: "Prefer required properties." });
 });
 
-test("command delivery uses read-only explanation and mode-specific persistence guidance", () => {
+test("command delivery separates explanations from edits and gives mode-specific persistence guidance", () => {
     const fixture = learningFixture();
     const explain = buildPrompt({ ...fixture, message: { ...fixture.message, body: "/explain Please change this?" }, autoSaveLearnedRules: true }).prompt;
-    assert.match(explain, /This command is read-only/);
+    assert.match(explain, /Leave code, instructions, and the review description unchanged/);
     assert.match(explain, /actionName: "reply"/);
     assert.doesNotMatch(explain, /Auto-save learned rules is on|make the smallest complete change/);
 
@@ -212,7 +212,7 @@ test("command delivery uses read-only explanation and mode-specific persistence 
     const auto = buildPrompt({ ...fixture, message, autoSaveLearnedRules: true }).prompt;
     assert.match(off, /Always post the reusable rule and its scope as a proposal/);
     assert.match(off, /Save guideline/);
-    assert.match(auto, /Self-Review saves only when a configured path mapping and a safe destination exist/);
+    assert.match(auto, /Self-Review saves immediately using the configured mapping or an inferred destination/);
     for (const prompt of [off, auto]) {
         assert.match(prompt, /narrowest reusable scope/);
         assert.match(prompt, /ask in-thread; do not invent a preference/);
