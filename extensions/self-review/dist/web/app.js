@@ -536,7 +536,7 @@ function sourceTokens(delimiters) {
     return new RegExp(`${delimiters.source}|${words.source}`, `g${delimiters.flags}`);
 }
 const DEFAULT_TOKENS = sourceTokens(/\/\*|\/\/|#|--|@"(?:""|[^"])*"|\$?"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/);
-const POWERSHELL_TOKENS = sourceTokens(/`.|<#|#|"(?:`.|""|[^"`])*"|'(?:''|[^'])*'/);
+const POWERSHELL_TOKENS = sourceTokens(/`.|<#|#|@["'][ \t]*$|"(?:`.|""|[^"`])*"|'(?:''|[^'])*'/);
 // Backslashes escape unquoted characters and ANSI-C quotes, but are literal inside ordinary single quotes.
 const SHELL_TOKENS = sourceTokens(/\\.|[#()]|\$'(?:\\.|[^'\\])*'|'[^']*'|"(?:\\.|[^"\\])*"/);
 const GO_TOKENS = sourceTokens(/\/\*|\/\/|`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/);
@@ -586,9 +586,14 @@ function highlightLine(text, language, lexical = {}) {
     while (offset < text.length) {
         const delimiter = lexical.string?.end ?? lexical.comment;
         if (delimiter) {
-            let end = language === "rust" && lexical.comment
-                ? rustCommentEnd(text, offset, lexical) : text.indexOf(delimiter, offset);
-            while (lexical.string && !lexical.string.raw && end >= 0 && isEscaped(text, end, "\\")) {
+            let end;
+            if (lexical.string?.mode === "lineStart")
+                end = text.startsWith(delimiter) ? 0 : -1;
+            else if (language === "rust" && lexical.comment)
+                end = rustCommentEnd(text, offset, lexical);
+            else
+                end = text.indexOf(delimiter, offset);
+            while (lexical.string?.mode === "escaped" && end >= 0 && isEscaped(text, end, "\\")) {
                 end = text.indexOf(delimiter, end + 1);
             }
             const next = end < 0 ? text.length : end + delimiter.length;
@@ -637,13 +642,17 @@ function highlightLine(text, language, lexical = {}) {
             emit(text.slice(match.index), "comment");
             break;
         }
-        if (match.groups?.rawHashes !== undefined) {
-            lexical.string = { end: '"' + match.groups.rawHashes, raw: true };
+        if (language === "powershell" && token.startsWith("@")) {
+            lexical.string = { end: token[1] + "@", mode: "lineStart" };
+            emit(token, "string");
+        }
+        else if (match.groups?.rawHashes !== undefined) {
+            lexical.string = { end: '"' + match.groups.rawHashes, mode: "raw" };
             emit(token, "string");
         }
         else if ((language === "go" && token === "`") || (language === "rust" && token === '"')
             || (language === "python" && (token === '"""' || token === "'''"))) {
-            lexical.string = { end: token, raw: language === "go" };
+            lexical.string = { end: token, mode: language === "go" ? "raw" : "escaped" };
             emit(token, "string");
         }
         else if (token === blockComment) {

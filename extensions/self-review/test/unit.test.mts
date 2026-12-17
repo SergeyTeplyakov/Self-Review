@@ -732,6 +732,18 @@ test("multiline strings keep comment markers literal across diff rows and Markdo
     ]);
     assert.match(shell[0], /syn-comment"># real comment/);
     assert.match(shell[1], /#word; .*syn-keyword">if/);
+    for (const quote of ["'", '"']) {
+        const lines = [`$text = @${quote}  `, "<# not a comment", `inside ${quote}@`, `${quote}@; return # end`, "function Next {}"];
+        for (const path of ["script.ps1", "README.md"]) {
+            const fenced = path === "README.md";
+            const source = fenced ? ["```pwsh", ...lines, "```"] : lines;
+            const rows = render(path, source.map((s, i) => ({ n: i + 1, s }))).slice(fenced ? 1 : 0);
+            assert.match(rows[4], /syn-keyword">function/);
+            assert.match(rows[1], /syn-string">&lt;# not a comment/);
+            assert.match(rows[2], /syn-string">inside/);
+            assert.match(rows[3], /syn-keyword">return.*syn-comment"># end/);
+        }
+    }
     const rust = render("sample.rs", [
         { n: 1, s: 'let pattern = r#"a " /*"#;' },
         { n: 2, s: "fn next() {}" },
