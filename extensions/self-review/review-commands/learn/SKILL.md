@@ -1,13 +1,13 @@
 ---
 name: learn
-description: Turn settled feedback into a reusable guideline.
+description: Apply feedback across the current change, then remember the rule.
 ---
 
 # /learn
 
 ## Purpose
 
-Distill the reviewer's settled feedback in this comment or earlier in this thread into one concise, actionable rule.
+Treat `/learn` as a request to fix the reviewer's settled feedback in this comment or earlier in this thread, then remember one concise, actionable rule.
 
 ## When to use
 
@@ -15,7 +15,11 @@ Use the reviewed location and existing instructions to infer the narrowest reusa
 
 ## Guardrails
 
-Read existing instructions before choosing a rule and destination. Refine equivalent guidance instead of duplicating it. If the intent or applicability is unclear, ask in-thread; do not invent a preference. Suggest the closest applicable instruction root, without asking for a mapping first. Do not implement the local code change or edit the review description as part of `/learn`.
+Read existing instructions and check the current code. If the intent or applicability is unclear, ask in-thread; do not invent a preference. Honor explicit limits such as "remember only" or a request to refine just the rule.
+
+Check the reviewed file and the other changed files in the review for the same issue. Fix the reported occurrence and equivalent cases touched by this change, respecting the review scope and exclusions. Preserve unrelated edits and leave unrelated code alone. Run the narrowest relevant check before reporting the rule. In parallel analysis, only propose these steps; the coordinator makes and verifies the edits. Do not commit, push, publish, or edit the review description.
+
+Refine equivalent guidance instead of duplicating it. Suggest the closest applicable instruction root, without asking for a mapping first.
 
 State the rule's applicability in the wording itself. Repository rules use the configured destination for the reviewed file; never assume a fixed repository instruction file or write directly to one. For each repository rule, include a destination suggestion in `lessons`: `pathPrefix` and `instructionRoot` inferred from the reviewed file and existing instructions, plus `kind: "general"` for repository-wide guidance or `kind: "language"`, `language`, and `applyTo` for language-specific guidance. Personal rules go to `{{personalFile}}`; choose personal scope only when the reviewer clearly intends it to apply across repositories.
 
@@ -29,6 +33,8 @@ Always post the reusable rule and its scope. Self-Review saves immediately using
 
 ## Reporting
 
-For a parallel worker result, report `answered` with `lessons`. The guideline's status can be `proposed`; the reply outcome is not an edit proposal. If the same comment also requests a file change, explain that the reviewer can request it in a separate comment without `/learn`. If the rule is unclear, use `needs-input` and ask a specific question.
+In parallel analysis, return `proposed` with the affected locations, plan and check when a fix is needed. Only the coordinator applies the assigned edit.
+
+After fixing, report `changed` with `verification` and `lessons`. Say what changed and where else you checked. If no edit is needed, report `answered` with `lessons` and explain why in `verification`. If blocked or unclear, report `blocked` with evidence or `needs-input` with a specific question, without a lesson.
 
 For a new proposal, include the exact rule, scope, and sourceMessageId: {{messageId}} in `lessons`. To refine an existing proposal, use its `lessonId` and omit `sourceMessageId` so it stays linked to the original comment. Do not write instruction files or supply `savedTo`; Self-Review owns persistence.

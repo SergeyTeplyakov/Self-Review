@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("f12d269aa3d65838a09861f94039237c5fa184f2a488a12052b253f89deaca94");
+__selfReviewAssertBuild("3a46095e71d3a724d6873c564ffbe866c7261a93d7cd30b37640fd587d059986");
 // Builds the message delivered to the agent for each review comment.
 import os from "node:os";
 import path from "node:path";
@@ -98,6 +98,10 @@ function reviewLines(review, revision) {
         lines.push(`- branch: ${review.branch ?? "?"} @ ${head} vs ${review.base} (merge-base ${(review.baseCommit ?? "").slice(0, 10)})`);
         lines.push(`- revision: ${revision} (diff = working tree, including uncommitted changes, vs merge-base)`);
     }
+    if (review.paths?.length)
+        lines.push(`- review paths: ${JSON.stringify(review.paths)}`);
+    if (review.exclude?.length)
+        lines.push(`- exclusions: ${JSON.stringify(review.exclude)}`);
     return lines;
 }
 function threadFacts(thread) {

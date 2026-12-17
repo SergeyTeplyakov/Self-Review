@@ -127,6 +127,8 @@ function reviewLines(review: Review, revision: string | null | undefined) {
         lines.push(`- branch: ${review.branch ?? "?"} @ ${head} vs ${review.base} (merge-base ${(review.baseCommit ?? "").slice(0, 10)})`);
         lines.push(`- revision: ${revision} (diff = working tree, including uncommitted changes, vs merge-base)`);
     }
+    if (review.paths?.length) lines.push(`- review paths: ${JSON.stringify(review.paths)}`);
+    if (review.exclude?.length) lines.push(`- exclusions: ${JSON.stringify(review.exclude)}`);
     return lines;
 }
 

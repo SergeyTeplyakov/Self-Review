@@ -1049,9 +1049,13 @@ test("saving a refined batched /learn proposal requires the displayed wording an
         author: "agent", inReplyTo: explain.messageId, body: "Wrong source.",
         lessons: [{ sourceMessageId: explain.messageId, rule, status: "proposed" }],
     }), /delivered learning comment/);
-    const { message: proposal } = await service.addMessage(reviewId, thread.threadId, {
-        author: "agent", inReplyTo: explain.messageId, body: "Proposed for approval.",
+    const report = {
+        author: "agent", inReplyTo: explain.messageId, body: "Applied the layout and proposed the rule.", outcome: "changed",
         lessons: [{ sourceMessageId: learn.messageId, rule, status: "proposed" }],
+    };
+    await assert.rejects(service.addMessage(reviewId, thread.threadId, report), /verification/);
+    const { message: proposal } = await service.addMessage(reviewId, thread.threadId, {
+        ...report, verification: "Checked member order in all changed classes.",
     });
     assert.equal(await deliveryState(learn.messageId), "replied");
     const lessonId = required(proposal.lessonIds?.[0]);

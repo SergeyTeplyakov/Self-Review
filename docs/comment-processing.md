@@ -73,14 +73,14 @@ still requires the coordinator to take work.
 [immediate wake-up](../extensions/self-review/test/parallel-comments.test.mts#L143);
 [busy-host acceptance test](../extensions/self-review/test/parallel-comments-provider.test.mts).
 
-**R2 — Analysis outcome.** A nonempty proposal for a non-command comment
-becomes ready without a reply. `/explain` asks for an answer instead of
-accepting an edit report. `/learn`
-returns `answered` with `lessons`, not an edit. If a worker labels a guideline
-`proposed` or `changed`, the provider keeps the structured lessons, drops
-unverified edit claims, and directs file changes to a separate comment.
-Without a structured lesson, that edit report is rejected so the coordinator
-can correct the same job or ask for clarification with `needs-input`.
+**R2 — Analysis outcome.** A nonempty edit proposal becomes ready without a
+reply. `/explain` accepts answers, not edits. `/learn` requests a fix in the
+reviewed file and equivalent cases touched by the current change, followed by
+a reusable rule. A `proposed` report can carry `lessons`; the provider holds
+them on that attempt until a verified `changed` report, which can supply
+revised lessons. Reanalysis discards the old proposal and its rules. When no
+edit is needed, report `answered` with `lessons` and the reason in
+`verification`. Ask for clarification with `needs-input` if intent is unclear.
 Workers propose only explicitly requested edits; the provider
 does not independently determine whether an ordinary comment authorizes an
 edit or enforce the worker's filesystem permissions.

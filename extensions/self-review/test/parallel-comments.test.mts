@@ -300,7 +300,7 @@ test("a repository guideline stays proposed while another provider edits the che
     await learner.deliver(reviewId, thread.threadId, message.messageId, "learner");
     const learnRun = dispatchId(dispatch);
     const [job] = (await learner.parallel.take(learnRun)).jobs;
-    await learner.parallel.finish(learnRun, job.jobId, { ...answered, lessons: [{ rule, scope: "repo" }] });
+    await learner.parallel.finish(learnRun, job.jobId, { ...answered, verification: "The diff preserves all existing instructions.", lessons: [{ rule, scope: "repo" }] });
     assert.equal((await learner.parallel.take(learnRun)).done, true);
     const [lesson] = (await other.getReview(reviewId)).lessons;
     assert.equal(lesson.status, "proposed");
@@ -421,44 +421,68 @@ for (const approveBeforeEdit of [true, false]) {
     });
 }
 
-test("default parallel /learn keeps the guideline but never queues or claims an edit for a mixed request", async t => {
+test("default parallel /learn verifies the fix across the change before saving the guideline", async t => {
     const f = await fixture(t, null);
     const rule = "Put the summary first in text reports.";
-    for (const outcome of ["proposed", "changed"]) {
-        const comment = await f.service.createThread(f.reviewId, {
-            kind: "file", path: "a.txt", body: "/learn This should be on top. Plus we need to add an .editorconfig rule.",
-        });
-        await f.send(comment);
-        const run = f.runId();
-        const [job] = (await f.delivery.parallel.take(run)).jobs;
-        const result = await f.delivery.parallel.finish(run, job.jobId, {
-            outcome, body: "I edited .editorconfig.", verification: "Claimed verification",
-            lessons: [{ scope: "repo", rule, sourceMessageId: comment.message.messageId, status: "proposed" }],
-        });
-        assert.equal(result.outcome, "answered");
-        assert.deepEqual(await f.delivery.parallel.take(run), { done: true, jobs: [] });
-        const review = await f.service.getReview(f.reviewId);
-        const thread = review.threads.find(entry => entry.threadId === comment.thread.threadId)!;
-        assert.equal(thread.status, "active");
-        assert.equal(thread.messages.length, 2);
-        const reply = thread.messages[1];
-        assert.equal(reply.inReplyTo, comment.message.messageId);
-        assert.match(reply.body, /separate comment without `\/learn`/);
-        assert.doesNotMatch(reply.body, /I edited/);
-        assert.ok(!reply.verification);
-        const lesson = review.lessons.find(entry => entry.lessonId === reply.lessonIds?.[0]);
-        assert.deepEqual([lesson?.rule, lesson?.sourceMessageId, lesson?.status, lesson?.savedTo],
-            [rule, comment.message.messageId, "saved", ".github/copilot-instructions.md"]);
-    }
+    const comment = await f.service.createThread(f.reviewId, {
+        kind: "file", path: "a.txt", body: `/learn ${rule}`,
+    });
+    await f.send(comment);
+    const run = f.runId();
+    const take = () => f.delivery.parallel.take(run);
+    const [job] = (await take()).jobs;
+    const lessons = [{ scope: "repo", rule, sourceMessageId: comment.message.messageId }];
+    const finish = (report: Parameters<typeof f.delivery.parallel.finish>[2]) => f.delivery.parallel.finish(run, job.jobId, report);
+    await assert.rejects(finish({ ...changed, lessons }), /proposed.*take_comment_workers/);
+    await assert.rejects(finish({ ...answered, lessons }), /verification/);
+    assert.equal((await finish({ outcome: "proposed", body: "Move the summary in a.txt and untracked.txt.", lessons })).outcome, "proposed");
+    assert.match(job.prompt, /other changed files/);
+    assert.doesNotMatch(job.prompt, /not a file-edit plan|separate comment/);
+    const { edit } = await take();
+    assert.ok(edit);
+    assert.equal(edit.jobId, job.jobId);
+    assert.match(edit.prompt, /other changed files/);
+    assert.equal((await f.service.getReview(f.reviewId)).lessons.length, 0);
+    await assert.rejects(f.read(".github/copilot-instructions.md"), { code: "ENOENT" });
+    await f.write("a.txt", "Summary\nuser uncommitted");
+    await f.write("untracked.txt", "Summary\nuser untracked");
+    await assert.rejects(finish({ ...changed, verification: "" }), /verification/);
+    const verification = "Checked both changed reports.";
+    assert.equal((await finish({ ...changed, verification })).outcome, "changed");
+    assert.deepEqual(await take(), { done: true, jobs: [] });
+    const { threads: [thread], lessons: [lesson] } = await f.service.getReview(f.reviewId);
+    assert.equal(thread.status, "resolved");
+    assert.equal(thread.messages.length, 2);
+    const reply = thread.messages[1];
+    assert.equal(reply.inReplyTo, comment.message.messageId);
+    assert.equal(reply.verification, verification);
+    assert.deepEqual(reply.lessonIds, [lesson.lessonId]);
+    assert.deepEqual([lesson.rule, lesson.sourceMessageId, lesson.status, lesson.savedTo],
+        [rule, comment.message.messageId, "saved", ".github/copilot-instructions.md"]);
+    assert.ok((await f.read(".github/copilot-instructions.md")).includes(rule));
 });
 
-test("a /learn edit report without a rule can be corrected on the same job without inventing a lesson", async t => {
+test("an unverified /learn edit cannot save a rule or resolve the thread", async t => {
+    const f = await fixture(t, null);
+    await f.send(await f.newThread("/learn Move the summary to the top."));
+    const run = f.runId();
+    const [job] = (await f.delivery.parallel.take(run)).jobs;
+    await f.delivery.parallel.finish(run, job.jobId, proposed);
+    assert.equal((await f.delivery.parallel.take(run)).edit?.jobId, job.jobId);
+    const result = await f.delivery.parallel.finish(run, job.jobId, { ...changed, lessons: [{ rule: "Summary first." }] });
+    assert.equal(result.outcome, "blocked");
+    const review = await f.service.getReview(f.reviewId);
+    assert.equal(review.threads[0].status, "active");
+    assert.equal(review.lessons.length, 0);
+});
+
+test("an unclear /learn request can ask for clarification without inventing a lesson", async t => {
     const f = await fixture(t, null);
     const comment = await f.newThread("/learn Move this to the top.");
     await f.send(comment);
     const run = f.runId();
     const [job] = (await f.delivery.parallel.take(run)).jobs;
-    await assert.rejects(f.delivery.parallel.finish(run, job.jobId, proposed), /\/learn.*answered.*lessons.*needs-input/);
+    await assert.rejects(f.delivery.parallel.finish(run, job.jobId, { ...answered, verification: "Already done." }), /lessons/);
     const result = await f.delivery.parallel.finish(run, job.jobId, { outcome: "needs-input", body: "Which declaration should come first?" });
     assert.equal(result.outcome, "needs-input");
     const review = await f.service.getReview(f.reviewId);

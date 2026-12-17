@@ -13,7 +13,7 @@ Mappings and their split setting are stored per user in Self-Review's existing s
 
 ## First use and saving
 
-**Auto-save learned rules** is on by default. A previous opt-out stays in effect. With auto-save off, the thread shows a proposal. Confirm or edit the destination before saving. With auto-save on, `/learn` and other settled guidelines are saved immediately. Self-Review reads the rule back before reporting its location. If the write is unsafe or fails, the proposal shows the reason.
+**Auto-save learned rules** is on by default. A previous opt-out stays in effect. `/learn` applies and verifies the recommendation across the current change before reporting the rule, regardless of this setting. With auto-save off, the thread shows a proposal. Confirm or edit the destination before saving. With auto-save on, Self-Review saves the reported rule and reads it back before reporting its location. If the write is unsafe or fails, the proposal shows the reason.
 
 Without a matching mapping, Self-Review looks up from the reviewed file for the nearest `.github/copilot-instructions.md`. If none exists, it accepts a suggested ancestor with an existing `.github/instructions` directory, otherwise it uses the repository root. It saves to the general file first, even for a language rule. The first new rule per inferred prefix offers a different mapping. A suggestion is not a binding mapping: a nested instruction file can still win on the next save.
 

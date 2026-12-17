@@ -666,7 +666,7 @@ const actions: CanvasAction[] = [
     },
     {
         name: "finish_comment_worker",
-        description: "For an edit request submit proposed, then take_comment_workers. Report changed with verification only after applying the assigned edit. For /learn use answered with lessons. Correct invalid_input on the same job.",
+        description: "For edits including /learn submit proposed, then take_comment_workers. Report changed with verification only after applying the assigned edit. Include lessons for /learn; use answered with verification and lessons only if no edit is needed. Correct invalid_input on the same job.",
         inputSchema: {
             type: "object",
             properties: {

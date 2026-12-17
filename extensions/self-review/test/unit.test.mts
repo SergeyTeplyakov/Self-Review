@@ -214,6 +214,9 @@ test("command delivery separates explanations from edits and gives mode-specific
     assert.match(off, /Save guideline/);
     assert.match(auto, /Self-Review saves immediately using the configured mapping or an inferred destination/);
     for (const prompt of [off, auto]) {
+        assert.match(prompt, /reviewed file.*other changed files/);
+        assert.match(prompt, /`changed` with `verification` and `lessons`/);
+        assert.doesNotMatch(prompt, /Do not implement the local code change|separate comment without/);
         assert.match(prompt, /narrowest reusable scope/);
         assert.match(prompt, /ask in-thread; do not invent a preference/);
         assert.ok(prompt.includes(`sourceMessageId: "${message.messageId}"`));
@@ -229,6 +232,7 @@ test("a mixed batch preserves one reply per thread and identifies each command's
     const { prompt } = buildBatchPrompt({ review, instanceId, autoSaveLearnedRules: true,
         groups: [{ thread, messages: [learn, explain, ordinary], selected: null, excerpt: null }] });
     assert.match(prompt, /sourceMessageId: "learn-first"/);
+    assert.match(prompt, /reviewed file.*other changed files/);
     assert.match(prompt, /built-in review skill \/explain for user comment "explain-second"/i);
     assert.match(prompt, /generic guidance only to comments without a built-in review skill/);
     assert.match(prompt, /inReplyTo `ordinary-last`/);

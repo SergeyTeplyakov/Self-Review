@@ -276,10 +276,14 @@ the rest.
 
 ## Learn from review feedback
 
-**Auto-save learned rules** is a per-repository setting, off by default. In
-either setting, report reusable rules as structured proposals in `lessons`.
-Follow the delivered command guidance for `/learn`. Self-Review saves rules
-automatically when enabled, or when the reviewer clicks **Save guideline**.
+`/learn` requests a fix as well as a rule. Follow the delivered command
+guidance: apply the recommendation to the reviewed occurrence and equivalent
+cases in the current change, verify the result, then report the rule in
+`lessons`. If no edit is needed, explain why in `verification`.
+
+**Auto-save learned rules** is on by default per repository. It controls
+whether Self-Review saves the rule immediately or waits for **Save guideline**,
+not whether to fix the code.
 
 When proposing a rule:
 

@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("f12d269aa3d65838a09861f94039237c5fa184f2a488a12052b253f89deaca94");
+__selfReviewAssertBuild("3a46095e71d3a724d6873c564ffbe866c7261a93d7cd30b37640fd587d059986");
 // Review lifecycle: snapshots/revisions, threads, messages, delivery state, lessons.
 // Pure persistence + domain logic; agent delivery and HTTP live elsewhere.
 import { EventEmitter } from "node:events";
@@ -1259,6 +1259,18 @@ export class ReviewService extends EventEmitter {
                 const batchId = input.parallelAttemptId ? undefined : requestedBatch ?? target?.delivery?.batchId;
                 const answered = batchId ? thread.messages.filter((m) => m.author === "user" && (m.delivery?.submittedBatchId ?? m.delivery?.batchId) === batchId)
                     : target?.author === "user" ? [target] : [];
+                const hasLearn = answered.some((m) => parseReviewCommand(m.body)?.name === "learn");
+                if (hasLearn) {
+                    if (message.outcome === "changed" || message.outcome === "answered") {
+                        if (!message.verification?.trim())
+                            throw invalid("For /learn, include verification of the fix or why no edit is needed.");
+                        if (!lessonsInput.length)
+                            throw invalid("For /learn, include the rule in lessons or ask for clarification with needs-input.");
+                    }
+                    else if (answered.length === 1 && lessonsInput.length && ["blocked", "needs-input", "disagreed"].includes(message.outcome ?? "")) {
+                        throw invalid("Retry without lessons until the /learn request is settled.");
+                    }
+                }
                 if (target?.delivery) {
                     const repliedAt = nowIso();
                     // One reply answers every comment the same submitted review added to this thread.
@@ -1276,7 +1288,7 @@ export class ReviewService extends EventEmitter {
                 message.lessonIds = [];
                 const sourceComment = answered.length === 1 ? answered[0] : undefined;
                 const explainOnly = answered.length > 0 && answered.every((m) => parseReviewCommand(m.body)?.name === "explain");
-                const needsLearnSource = answered.length > 1 && answered.some((m) => parseReviewCommand(m.body)?.name === "learn");
+                const needsLearnSource = answered.length > 1 && hasLearn;
                 for (const l of lessonsInput) {
                     if (explainOnly)
                         throw invalid("/explain cannot record a guideline.");

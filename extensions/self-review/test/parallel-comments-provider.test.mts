@@ -119,7 +119,8 @@ test("a busy canvas delivers a second independent reply while the first worker i
             });
             const third = await startComment("/learn Keep repository-wide instructions concise.", "Rules.cs");
             await invoke("finish_comment_worker", {
-                runId: third.runId, jobId: third.jobId, outcome: "answered", body: "Recorded.",
+                runId: third.runId, jobId: third.jobId, outcome: "answered", body: "No edits needed.",
+                verification: "Neither changed file contains repository instructions.",
                 lessons: [{ scope: "repo", sourceMessageId: third.messageId, rule: "Keep repository-wide instructions concise.", destination: { kind: "general" } }],
             });
             const lesson = (await state()).review.lessons.find(item => item.rule === "Keep repository-wide instructions concise.");

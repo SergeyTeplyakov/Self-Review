@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "./web/provider-build.mjs";
-__selfReviewAssertBuild("f12d269aa3d65838a09861f94039237c5fa184f2a488a12052b253f89deaca94");
+__selfReviewAssertBuild("3a46095e71d3a724d6873c564ffbe866c7261a93d7cd30b37640fd587d059986");
 // Extension: self-review
 // PR-style inline review of local git changes. Comments are delivered to the agent as
 // conversation messages; the agent answers in-thread with the `reply` action and, depending on the
@@ -665,7 +665,7 @@ const actions = [
     },
     {
         name: "finish_comment_worker",
-        description: "For an edit request submit proposed, then take_comment_workers. Report changed with verification only after applying the assigned edit. For /learn use answered with lessons. Correct invalid_input on the same job.",
+        description: "For edits including /learn submit proposed, then take_comment_workers. Report changed with verification only after applying the assigned edit. Include lessons for /learn; use answered with verification and lessons only if no edit is needed. Correct invalid_input on the same job.",
         inputSchema: {
             type: "object",
             properties: {
