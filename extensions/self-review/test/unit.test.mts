@@ -665,6 +665,11 @@ test("source files and Markdown fences use the same language-specific keywords a
         const escaped = literal.replaceAll('"', "&quot;").replaceAll("'", "&#39;");
         assert.equal(html, `Write-Output <span class="syn-string">${escaped}</span>; <span class="syn-keyword">Return</span> <span class="syn-comment"># end</span>`);
     }
+    for (const ticks of ["`", "```"]) {
+        assert.match(highlight(`Write-Output ${ticks}#literal; return # end`, "powershell"),
+            /#literal; <span class="syn-keyword">return<\/span> <span class="syn-comment"># end/);
+    }
+    assert.match(highlight("Write-Output ``# comment; return", "powershell"), /syn-comment"># comment; return<\/span>$/);
     for (const separator of [";", "&&", "|", "(", "<"]) {
         assert.match(highlight(`echo ok${separator}# if then`, "shell"), /syn-comment"># if then<\/span>$/);
     }
@@ -693,6 +698,17 @@ test("multiline strings keep comment markers literal across diff rows and Markdo
     await loadApp(context);
     const render = (path: string, rows: { s: string; o?: number; n?: number }[]): string[] =>
         vm.runInContext(`highlightFile(${JSON.stringify({ path, hunks: [{ rows }] })})[0]`, context);
+    const rust = render("sample.rs", [
+        { n: 1, s: 'let pattern = r#"a " /*"#;' },
+        { n: 2, s: "fn next() {}" },
+        { n: 3, s: 'let bytes = br##"start "#' },
+        { n: 4, s: '/* still raw "##; let x = 1; // done' },
+    ]);
+    assert.doesNotMatch(rust[0], /syn-comment/);
+    assert.match(rust[1], /syn-keyword">fn/);
+    assert.match(rust[3], /syn-string">\/\* still raw &quot;##<\/span>; .*syn-keyword">let.*syn-comment">\/\/ done/);
+    const rawFence = render("README.md", ["```rust", 'let path = r"dir\\', '/*"; return;', "```"].map((s, i) => ({ n: i + 1, s })));
+    assert.match(rawFence[2], /syn-string">\/\*&quot;<\/span>; .*syn-keyword">return/);
     const go = render("main.go", [
         { n: 1, s: "const patterns = `assets/*" },
         { o: 1, s: "func old() {}" },

@@ -29,7 +29,7 @@ type View =
 type Language = keyof typeof SOURCE_KEYWORDS | "css" | "xml" | "json" | "yaml" | "markdown";
 type LexicalState = {
     comment?: string | null;
-    stringDelimiter?: "`" | '"""' | "'''";
+    stringDelimiter?: string;
     tag?: boolean;
     fence?: { marker: string; language: Language | null; lexical: LexicalState } | null;
 };
@@ -699,14 +699,14 @@ function syntaxLanguage(filePath: string): Language | null {
     return null;
 }
 
-function backslashEscaped(text: string, index: number): boolean {
+function isEscaped(text: string, index: number, escape: "\\" | "`"): boolean {
     let start = index;
-    while (text[start - 1] === "\\") start--;
+    while (text[start - 1] === escape) start--;
     return (index - start) % 2 !== 0;
 }
 
 function shellWordStart(text: string, index: number): boolean {
-    return index === 0 || (/[\s;&|()<>]/.test(text[index - 1]) && !backslashEscaped(text, index - 1));
+    return index === 0 || (/[\s;&|()<>]/.test(text[index - 1]) && !isEscaped(text, index - 1, "\\"));
 }
 
 function sourceTokens(delimiters: RegExp): RegExp {
@@ -719,7 +719,7 @@ const POWERSHELL_TOKENS = sourceTokens(/<#|#|"(?:`.|""|[^"`])*"|'(?:''|[^'])*'/)
 const GO_TOKENS = sourceTokens(/\/\*|\/\/|`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/);
 const PYTHON_TOKENS = sourceTokens(/#|"""|'''|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/);
 // Rust lifetime markers are not opening quotes. Only consume a complete character literal.
-const RUST_TOKENS = sourceTokens(/\/\*|\/\/|"(?:\\.|[^"\\])*"|'(?:[^'\\\r\n\t]|\\(?:[nrt0'"\\]|x[\da-fA-F]{2}|u\{[\da-fA-F][\da-fA-F_]*\}))'/u);
+const RUST_TOKENS = sourceTokens(/\/\*|\/\/|\b[bc]?r(?<rawHashes>#{0,255})"|"(?:\\.|[^"\\])*"|'(?:[^'\\\r\n\t]|\\(?:[nrt0'"\\]|x[\da-fA-F]{2}|u\{[\da-fA-F][\da-fA-F_]*\}))'/u);
 
 // Lexical highlighting only: escape every source fragment and preserve its exact text.
 function highlightLine(text: string, language: Language | null, lexical: LexicalState = {}): string {
@@ -747,7 +747,7 @@ function highlightLine(text: string, language: Language | null, lexical: Lexical
         const delimiter = lexical.stringDelimiter ?? lexical.comment;
         if (delimiter) {
             let end = text.indexOf(delimiter, offset);
-            while (language === "python" && end >= 0 && backslashEscaped(text, end)) {
+            while (language === "python" && end >= 0 && isEscaped(text, end, "\\")) {
                 end = text.indexOf(delimiter, end + 1);
             }
             const next = end < 0 ? text.length : end + delimiter.length;
@@ -770,6 +770,7 @@ function highlightLine(text: string, language: Language | null, lexical: Lexical
         if (token === lineComment || (language === "php" && token === "#" && text[offset] !== "[")) {
             // Keep embedded hashes such as shell's $# and YAML URL fragments in the source token stream.
             if ((language === "shell" && !shellWordStart(text, match.index))
+                || (language === "powershell" && isEscaped(text, match.index, "`"))
                 || (language === "yaml" && match.index > 0 && !/\s/.test(text[match.index - 1]))) {
                 emit(token);
                 continue;
@@ -777,7 +778,10 @@ function highlightLine(text: string, language: Language | null, lexical: Lexical
             emit(text.slice(match.index), "comment");
             break;
         }
-        if ((language === "go" && token === "`") || (language === "python" && (token === '"""' || token === "'''"))) {
+        if (match.groups?.rawHashes !== undefined) {
+            lexical.stringDelimiter = '"' + match.groups.rawHashes;
+            emit(token, "string");
+        } else if ((language === "go" && token === "`") || (language === "python" && (token === '"""' || token === "'''"))) {
             lexical.stringDelimiter = token;
             emit(token, "string");
         } else if (token === blockComment) {
