@@ -30,6 +30,7 @@ type Language = keyof typeof SOURCE_KEYWORDS | "css" | "xml" | "json" | "yaml" |
 type LexicalState = {
     comment?: string | null;
     stringDelimiter?: string;
+    shellParens?: ("substitution" | "group")[];
     tag?: boolean;
     fence?: { marker: string; language: Language | null; lexical: LexicalState } | null;
 };
@@ -729,7 +730,7 @@ function sourceTokens(delimiters: RegExp): RegExp {
 const DEFAULT_TOKENS = sourceTokens(/\/\*|\/\/|#|--|@"(?:""|[^"])*"|\$?"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/);
 const POWERSHELL_TOKENS = sourceTokens(/`.|<#|#|"(?:`.|""|[^"`])*"|'(?:''|[^'])*'/);
 // Backslashes escape unquoted characters and ANSI-C quotes, but are literal inside ordinary single quotes.
-const SHELL_TOKENS = sourceTokens(/\\.|#|\$'(?:\\.|[^'\\])*'|'[^']*'|"(?:\\.|[^"\\])*"/);
+const SHELL_TOKENS = sourceTokens(/\\.|[#()]|\$'(?:\\.|[^'\\])*'|'[^']*'|"(?:\\.|[^"\\])*"/);
 const GO_TOKENS = sourceTokens(/\/\*|\/\/|`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/);
 const PYTHON_TOKENS = sourceTokens(/#|"""|'''|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/);
 // Rust lifetime markers are not opening quotes. Only consume a complete character literal.
@@ -757,6 +758,7 @@ function highlightLine(text: string, language: Language | null, lexical: Lexical
         : language === "python" ? PYTHON_TOKENS
         : language === "rust" ? RUST_TOKENS : DEFAULT_TOKENS;
     let cssPosition: "start" | "value" | "selector" = "start";
+    let shellSubstitutionEnd = -1;
     let offset = 0;
     while (offset < text.length) {
         const delimiter = lexical.stringDelimiter ?? lexical.comment;
@@ -782,6 +784,18 @@ function highlightLine(text: string, language: Language | null, lexical: Lexical
         emit(text.slice(offset, match.index));
         const token = match[0];
         offset = tokens.lastIndex;
+        if (language === "shell" && (token === "(" || token === ")")) {
+            // A substitution continues its surrounding word; a subshell ends at an operator.
+            if (token === "(") {
+                const prefix = match.index - 1;
+                const substitution = /[$<>]/.test(text[prefix]) && !isEscaped(text, prefix, "\\");
+                (lexical.shellParens ??= []).push(substitution ? "substitution" : "group");
+            } else if (lexical.shellParens?.pop() === "substitution") {
+                shellSubstitutionEnd = offset;
+            }
+            emit(token);
+            continue;
+        }
         if (language === "powershell" && (token.startsWith("`")
             || ((token === "#" || token === "<#") && !powershellCommentStart(text, match.index)))) {
             emit(token);
@@ -789,7 +803,7 @@ function highlightLine(text: string, language: Language | null, lexical: Lexical
         }
         if (token === lineComment || (language === "php" && token === "#" && text[offset] !== "[")) {
             // Keep embedded hashes such as shell's $# and YAML URL fragments in the source token stream.
-            if ((language === "shell" && !shellWordStart(text, match.index))
+            if ((language === "shell" && (match.index === shellSubstitutionEnd || !shellWordStart(text, match.index)))
                 || (language === "yaml" && match.index > 0 && !/\s/.test(text[match.index - 1]))) {
                 emit(token);
                 continue;

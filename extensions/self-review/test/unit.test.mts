@@ -676,10 +676,14 @@ test("source files and Markdown fences use the same language-specific keywords a
         assert.match(highlight(`echo ok${separator}# if then`, "shell"), /syn-comment"># if then<\/span>$/);
     }
     assert.doesNotMatch(highlight("echo $# ${name#pattern} word#part ';#' a\\;#b", "shell"), /syn-comment/);
-    for (const args of [String.raw`\" "x # y"`, String.raw`\' 'x # y'`, String.raw`'path\'`, String.raw`$'it\'s # literal'`]) {
+    for (const args of [
+        String.raw`\" "x # y"`, String.raw`\' 'x # y'`, String.raw`'path\'`, String.raw`$'it\'s # literal'`,
+        "$(printf x)#word", "$((1+1))#word", "$(echo $(printf ')'))#word",
+    ]) {
         const html = highlight(`echo ${args}; if true; then echo 'ok'; fi # end`, "shell");
         assert.match(html, /syn-keyword">if.*syn-keyword">fi.*syn-comment"># end<\/span>$/, args);
     }
+    assert.match(highlight("(echo $(printf x))# end", "shell"), /syn-comment"># end<\/span>$/);
     assert.doesNotMatch(highlight("key: value;#part", "yaml"), /syn-comment/);
     const signature = "fn join<'a, 'b>(x: &'a str, y: &'b str) {}";
     assert.doesNotMatch(highlight(signature, "rust"), /syn-string/);
@@ -722,6 +726,12 @@ test("multiline strings keep comment markers literal across diff rows and Markdo
     await loadApp(context);
     const render = (path: string, rows: { s: string; o?: number; n?: number }[]): string[] =>
         vm.runInContext(`highlightFile(${JSON.stringify({ path, hunks: [{ rows }] })})[0]`, context);
+    const shell = render("example.sh", [
+        { n: 1, s: "echo $(printf x;# real comment" },
+        { n: 2, s: "echo y)#word; if true; then echo ok; fi" },
+    ]);
+    assert.match(shell[0], /syn-comment"># real comment/);
+    assert.match(shell[1], /#word; .*syn-keyword">if/);
     const rust = render("sample.rs", [
         { n: 1, s: 'let pattern = r#"a " /*"#;' },
         { n: 2, s: "fn next() {}" },
