@@ -609,6 +609,202 @@ test("syntax highlighting escapes source, preserves text, and recognizes code an
     assert.equal(vm.runInContext('syntaxLanguage("notes.txt")', context), null);
 });
 
+test("TypeScript and JavaScript module diffs highlight both deleted and added code", async () => {
+    const context = vm.createContext({
+        URLSearchParams, location: { search: "" },
+        document: { addEventListener() {}, querySelector: () => ({}) },
+        localStorage: { getItem: () => null }, setInterval() {},
+    });
+    await loadApp(context);
+    for (const ext of ["ts", "tsx", "mts", "cts", "d.MTS", "js", "mjs", "cjs", "jsx"]) {
+        const file = { path: `src/example.${ext}`, hunks: [{ rows: [
+            { t: "del", o: 1, n: null, s: "export const before = 1;" },
+            { t: "add", o: null, n: 1, s: 'export const after = "<new>"; // note' },
+        ] }] };
+        const [[oldRow, newRow]] = vm.runInContext(`highlightFile(${JSON.stringify(file)})`, context);
+        assert.match(oldRow, /syn-keyword">const/, file.path);
+        assert.match(newRow, /syn-string">&quot;&lt;new&gt;&quot;/, file.path);
+        assert.match(newRow, /syn-comment">\/\/ note/, file.path);
+    }
+    const typed = vm.runInContext('highlightLine("type Key = keyof Data;", syntaxLanguage("types.d.cts"))', context);
+    assert.match(typed, /syn-keyword">type</);
+    assert.match(typed, /syn-keyword">keyof</);
+});
+
+test("source files and Markdown fences use the same language-specific keywords and comments", async () => {
+    const context = vm.createContext({
+        URLSearchParams, location: { search: "" },
+        document: { addEventListener() {}, querySelector: () => ({}) },
+        localStorage: { getItem: () => null }, setInterval() {},
+    });
+    await loadApp(context);
+    for (const [ext, fence, keyword, rest, comment] of [
+        ["mts", "typescript", "satisfies", " Options", "// note"],
+        ["py", "python", "def", " halve(x): return x // 2", "# note"],
+        ["PS1", "powershell", "Function", " Read-File {}", "# note"],
+        ["go", "go", "func", " main() {}", "// note"],
+        ["rs", "rust", "fn", " main() {}", "// note"],
+        ["rb", "ruby", "unless", " valid", "# note"],
+        ["php", "php", "function", " read() {}", "// note"],
+        ["sh", "bash", "then", " echo $# '#'", "# note"],
+        ["sql", "sql", "SELECT", " '--' FROM items", "-- note"],
+        ["cc", "c++", "class", " Example {};", "// note"],
+    ]) {
+        const source = `${keyword}${rest} ${comment}`;
+        const line = (language: string): string => vm.runInContext(`highlightLine(${JSON.stringify(source)}, ${language})`, context);
+        const html = line(`syntaxLanguage("example.${ext}")`);
+        assert.ok(html.includes(`class="syn-keyword">${keyword}</span>`), ext);
+        assert.ok(html.endsWith(`<span class="syn-comment">${comment}</span>`), ext);
+        assert.equal(line(`fenceLanguage("${fence}")`), html, fence);
+        assert.equal(html.replace(/<\/?span\b[^>]*>/g, ""), source.replaceAll("'", "&#39;"), ext);
+    }
+    const highlight = (source: string, language: string): string =>
+        vm.runInContext(`highlightLine(${JSON.stringify(source)}, ${JSON.stringify(language)})`, context);
+    for (const literal of ['"hello `"# still string"', '"C:\\#cache\\"', "'C:\\#cache\\'", "'it''s # here'"]) {
+        const html = highlight(`Write-Output ${literal}; Return # end`, "powershell");
+        const escaped = literal.replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+        assert.equal(html, `Write-Output <span class="syn-string">${escaped}</span>; <span class="syn-keyword">Return</span> <span class="syn-comment"># end</span>`);
+    }
+    for (const quote of ['"', "'"]) {
+        for (const ticks of ["`", "```"]) {
+            const html = highlight(`Write-Output ${ticks}${quote} ${quote}x#y${quote}; return`, "powershell");
+            assert.match(html, /syn-string">(?:&quot;|&#39;)x#y.*syn-keyword">return/);
+        }
+        assert.match(highlight(`Write-Output \`\`${quote}x#y${quote}; return`, "powershell"), /syn-string">.*x#y.*syn-keyword">return/);
+    }
+    for (const separator of [";", "&&", "|", "(", "<"]) {
+        assert.match(highlight(`echo ok${separator}# if then`, "shell"), /syn-comment"># if then<\/span>$/);
+    }
+    assert.doesNotMatch(highlight("echo $# ${name#pattern} word#part ';#' a\\;#b", "shell"), /syn-comment/);
+    for (const args of [
+        String.raw`\" "x # y"`, String.raw`\' 'x # y'`, String.raw`'path\'`, String.raw`$'it\'s # literal'`,
+        "$(printf x)#word", "$((1+1))#word", "$(echo $(printf ')'))#word",
+    ]) {
+        const html = highlight(`echo ${args}; if true; then echo 'ok'; fi # end`, "shell");
+        assert.match(html, /syn-keyword">if.*syn-keyword">fi.*syn-comment"># end<\/span>$/, args);
+    }
+    assert.match(highlight("(echo $(printf x))# end", "shell"), /syn-comment"># end<\/span>$/);
+    assert.doesNotMatch(highlight("key: value;#part", "yaml"), /syn-comment/);
+    const signature = "fn join<'a, 'b>(x: &'a str, y: &'b str) {}";
+    assert.doesNotMatch(highlight(signature, "rust"), /syn-string/);
+    for (const char of ["a", "\u{1f980}", "\\n", "\\x41", "\\u{1F980}", "\\'"]) {
+        assert.equal(highlight(`'${char}'`, "rust"), `<span class="syn-string">&#39;${char.replaceAll("'", "&#39;")}&#39;</span>`);
+    }
+    const css = highlight("button:hover, #abc { color: #abc; } /* note */", "css");
+    assert.doesNotMatch(css.split("{")[0], /syn-(property|number)/);
+    assert.doesNotMatch(highlight("button:hover, #abc", "css"), /syn-(property|number)/);
+    assert.match(highlight("  color: #abc;", "css"), /syn-property">color.*syn-number">#abc/);
+    assert.match(css, /syn-property">color</);
+    assert.match(css, /syn-number">#abc</);
+    assert.match(css, /syn-comment/);
+});
+
+test("PowerShell hashes start comments at token boundaries, not inside arguments", async () => {
+    const context = vm.createContext({
+        URLSearchParams, location: { search: "" },
+        document: { addEventListener() {}, querySelector: () => ({}) },
+        localStorage: { getItem: () => null }, setInterval() {},
+    });
+    await loadApp(context);
+    const highlight = (source: string): string =>
+        vm.runInContext(`highlightLine(${JSON.stringify(source)}, fenceLanguage("pwsh"))`, context);
+    for (const arg of ["foo#bar", "`#literal", "``#literal", "```#literal", "https://host/#part", "a` #b", "a<#b#>"]) {
+        assert.match(highlight(`Write-Output ${arg}; return # end`),
+            /; <span class="syn-keyword">return<\/span> <span class="syn-comment"># end/);
+    }
+    for (const prefix of ["Write-Output `` ", "Write-Output 'text'", "return;", "$x=1", "$x = $true"]) {
+        assert.match(highlight(`${prefix}# comment; return`), /syn-comment"># comment; return<\/span>$/);
+    }
+});
+
+test("multiline strings keep comment markers literal across diff rows and Markdown fences", async () => {
+    const context = vm.createContext({
+        URLSearchParams, location: { search: "" },
+        document: { addEventListener() {}, querySelector: () => ({}) },
+        localStorage: { getItem: () => null }, setInterval() {},
+    });
+    await loadApp(context);
+    const render = (path: string, rows: { s: string; o?: number; n?: number }[]): string[] =>
+        vm.runInContext(`highlightFile(${JSON.stringify({ path, hunks: [{ rows }] })})[0]`, context);
+    const shell = render("example.sh", [
+        { n: 1, s: "echo $(printf x;# real comment" },
+        { n: 2, s: "echo y)#word; if true; then echo ok; fi" },
+    ]);
+    assert.match(shell[0], /syn-comment"># real comment/);
+    assert.match(shell[1], /#word; .*syn-keyword">if/);
+    for (const quote of ["'", '"']) {
+        const lines = [`$text = @${quote}  `, "<# not a comment", `inside ${quote}@`, `${quote}@; return # end`, "function Next {}"];
+        const continued = [`$text = ${quote}first`, `inside ${quote}${quote} <# literal`, `last${quote}; return # end`, "function Next {}"];
+        for (const path of ["script.ps1", "README.md"]) {
+            const script = (body: string[]) => {
+                const fenced = path === "README.md";
+                const source = fenced ? ["```pwsh", ...body, "```"] : body;
+                return render(path, source.map((s, i) => ({ n: i + 1, s }))).slice(fenced ? 1 : 0);
+            };
+            const rows = script(lines);
+            assert.match(rows[4], /syn-keyword">function/);
+            assert.match(rows[1], /syn-string">&lt;# not a comment/);
+            assert.match(rows[2], /syn-string">inside/);
+            assert.match(rows[3], /syn-keyword">return.*syn-comment"># end/);
+            const ordinary = script(continued);
+            assert.match(ordinary[3], /syn-keyword">function/);
+            assert.match(ordinary[1], /syn-string">inside .*&lt;# literal/);
+            assert.match(ordinary[2], /syn-keyword">return.*syn-comment"># end/);
+        }
+    }
+    const rust = render("sample.rs", [
+        { n: 1, s: 'let pattern = r#"a " /*"#;' },
+        { n: 2, s: "fn next() {}" },
+        { n: 3, s: 'let bytes = br##"start "#' },
+        { n: 4, s: '/* still raw "##; let x = 1; // done' },
+    ]);
+    assert.doesNotMatch(rust[0], /syn-comment/);
+    assert.match(rust[1], /syn-keyword">fn/);
+    assert.match(rust[3], /syn-string">\/\* still raw &quot;##<\/span>; .*syn-keyword">let.*syn-comment">\/\/ done/);
+    const rawFence = render("README.md", ["```rust", 'let path = r"dir\\', '/*"; return;', "```"].map((s, i) => ({ n: i + 1, s })));
+    assert.match(rawFence[2], /syn-string">\/\*&quot;<\/span>; .*syn-keyword">return/);
+    const quoted = render("sample.rs", [
+        { n: 1, s: 'let value = "first' },
+        { n: 2, s: 'not \\" closed /*' },
+        { n: 3, s: 'end"; return; // real' },
+        { n: 4, s: "fn next() {}" },
+    ]);
+    assert.match(quoted[1], /syn-string">not .*closed \/\*<\/span>$/);
+    assert.match(quoted[2], /syn-keyword">return.*syn-comment">\/\/ real/);
+    assert.match(quoted[3], /syn-keyword">fn/);
+    const nested = render("README.md", ["```rust", "/* outer /* inner", "*/ fn hidden() {}", "*/ fn visible() {}", "```"]
+        .map((s, i) => ({ n: i + 1, s })));
+    assert.match(nested[2], /syn-comment">\*\/ fn hidden/);
+    assert.match(nested[3], /syn-comment">\*\/<\/span> .*syn-keyword">fn/);
+    const go = render("main.go", [
+        { n: 1, s: "const patterns = `assets/*" },
+        { o: 1, s: "func old() {}" },
+        { n: 2, s: "images/*\\`; var x = 1" },
+        { n: 3, s: "func main() {}" },
+        { n: 4, s: "const more = `" },
+        { n: 20, s: "func end() {}" },
+    ]);
+    assert.doesNotMatch(go.join(""), /syn-comment/);
+    assert.match(go[2], /syn-string">images.*syn-keyword">var/);
+    for (const i of [1, 3, 5]) assert.match(go[i], /syn-keyword">func/);
+    const fence = render("README.md", ["```go", "var x = `", "/*` // ok", "```"].map((s, i) => ({ n: i + 1, s })));
+    assert.match(fence[2], /syn-string">\/\*`<\/span> <span class="syn-comment">\/\/ ok/);
+    for (const quote of ['"""', "'''"]) {
+        const python = render("sample.py", [
+            { n: 1, s: `doc = ${quote}start` },
+            { n: 2, s: `\\${quote} if True` },
+            { n: 3, s: "# not a comment <&>" },
+            { n: 4, s: `end\\\\${quote}; pass # done` },
+            { n: 5, s: quote },
+            { n: 10, s: "return True" },
+        ]);
+        assert.equal(python[2], '<span class="syn-string"># not a comment &lt;&amp;&gt;</span>');
+        assert.doesNotMatch(python[1], /syn-keyword/);
+        assert.match(python[3], /syn-string">end.*syn-keyword">pass.*syn-comment"># done/);
+        assert.match(python[5], /syn-keyword">return/);
+    }
+});
+
 test("multiline syntax state stays separate for old and new sides and resets over missing context", async () => {
     const context = vm.createContext({
         URLSearchParams, location: { search: "" },
