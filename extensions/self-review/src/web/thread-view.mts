@@ -335,7 +335,9 @@ function messageLessonView(message: ReviewMessage, lessons: readonly Lesson[]): 
             lesson,
             status,
             statusTitle: lessonStatusTitle(status),
-            canSave: status === "proposed" && (lesson.scope === "repo" || lesson.scope === "personal"),
+            canSave: (status === "proposed" && (lesson.scope === "repo" || lesson.scope === "personal"))
+                || (status === "saved" && lesson.scope === "repo" && Boolean(lesson.savedTo && lesson.inferredMapping)
+                    && lesson.messageId === message.messageId),
         }];
     });
 }

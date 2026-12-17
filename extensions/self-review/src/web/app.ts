@@ -348,6 +348,8 @@ function isThread(value: unknown): value is ReviewThread {
 function isLesson(value: unknown): value is Lesson {
     return isRecord(value)
         && typeof value.lessonId === "string" && typeof value.scope === "string"
+        && (value.inferredMapping === undefined || (isRecord(value.inferredMapping)
+            && typeof value.inferredMapping.pathPrefix === "string" && typeof value.inferredMapping.instructionRoot === "string"))
         && (value.sourceMessageId === undefined || typeof value.sourceMessageId === "string")
         && (value.status === undefined || typeof value.status === "string")
         && typeof value.rule === "string" && isOptionalString(value.savedTo)
@@ -2458,9 +2460,9 @@ function renderTop(background = false) {
 function learningBannerHtml(): string {
     const s = state.settings;
     if (!s || s.configured || s.dismissed) return "";
-    return `<div class="banner-row"><span class="banner-text"><strong>Auto-save learned rules in ${esc(s.repoName)}?</strong> Copilot proposes reusable guidelines from your feedback. By default, you choose which guidelines to save.</span>`
-        + `<span class="banner-actions"><button data-action="learning-set" data-enabled="false" class="primary">Keep manual saving</button><button data-action="learning-set" data-enabled="true">Enable auto-save</button>`
-        + `<button class="link" data-action="learning-dismiss" title="Hide this notice without enabling auto-save.">Not now</button></span></div>`;
+    return `<div class="banner-row"><span class="banner-text"><strong>Auto-save learned rules is ${s.autoSaveLearnedRules ? "on" : "off"} for ${esc(s.repoName)}.</strong> When enabled, Self-Review writes reusable rules to instruction files and shows where each was saved.</span>`
+        + `<span class="banner-actions"><button data-action="learning-set" data-enabled="true" class="primary">${s.autoSaveLearnedRules ? "Keep auto-save on" : "Enable auto-save"}</button><button data-action="learning-set" data-enabled="false">Save manually</button>`
+        + `<button class="link" data-action="learning-dismiss" title="Hide this notice without changing the setting.">Dismiss</button></span></div>`;
 }
 
 // Shown while an ask-mode review is undecided; until then the server holds new comments as drafts.
@@ -4256,6 +4258,7 @@ function lessonDestinationForm(lesson: Lesson, messageId: string): string {
     const mapping = reviewedPath !== undefined ? mappingForPath(reviewedPath) : undefined;
     const parent = reviewedPath?.replace(/\\/g, "/").split("/").slice(0, -1).join("/") ?? "";
     const suggestion = suggestedDestination(lesson, reviewedPath);
+    const inferred = lesson.inferredMapping;
     const signature = lessonDestinationSignature(lesson, reviewedPath);
     const draftKey = destinationFormDraftKey(lesson.lessonId, messageId);
     const previousDraft = destinationFormDrafts.get(draftKey);
@@ -4264,11 +4267,12 @@ function lessonDestinationForm(lesson: Lesson, messageId: string): string {
     const editedDraft = draft?.edited ? draft : undefined;
     const destination = editedDraft
         ? { kind: editedDraft.destinationKind, language: editedDraft.language, applyTo: editedDraft.applyTo }
-        : suggestion;
-    const prefix = editedDraft?.pathPrefix ?? mapping?.pathPrefix ?? destination.pathPrefix ?? parent;
-    const root = editedDraft?.instructionRoot ?? mapping?.instructionRoot ?? destination.instructionRoot ?? parent;
-    const splitLanguageSpecific = editedDraft?.splitLanguageSpecific ?? mapping?.splitLanguageSpecific ?? true;
-    return `<details class="lesson-destination"${draft?.detailsOpen ? " open" : ""}><summary>Confirm repository destination</summary>`
+        : inferred && !mapping ? { ...suggestion, kind: "general" } : suggestion;
+    const prefix = editedDraft?.pathPrefix ?? mapping?.pathPrefix ?? inferred?.pathPrefix ?? destination.pathPrefix ?? parent;
+    const root = editedDraft?.instructionRoot ?? mapping?.instructionRoot ?? inferred?.instructionRoot ?? destination.instructionRoot ?? parent;
+    const splitLanguageSpecific = editedDraft?.splitLanguageSpecific ?? mapping?.splitLanguageSpecific ?? !inferred;
+    return `<details class="lesson-destination"${draft?.detailsOpen ? " open" : ""}><summary>${inferred ? "Suggest a different mapping if needed" : "Confirm repository destination"}</summary>`
+        + (inferred ? `<p>Confirm this mapping for future rules, or change the destination to move this rule and remember the new mapping.</p>` : "")
         + `<p class="muted">Reviewed file: <code>${esc(reviewedPath ?? "path unavailable")}</code>. This per-user mapping is shared by clones and worktrees of the same repository.</p>`
         + `<label>Path prefix <input name="pathPrefix" value="${esc(prefix)}" placeholder="(repository root)"></label>`
         + `<label>Instruction root <input name="instructionRoot" value="${esc(root)}" placeholder="(repository root)"></label>`
@@ -4277,7 +4281,7 @@ function lessonDestinationForm(lesson: Lesson, messageId: string): string {
         + `<label>Language <input name="language" value="${esc(destination.language ?? "")}" placeholder="csharp"></label>`
         + `<label>applyTo <input name="applyTo" value="${esc(destination.applyTo ?? "")}" placeholder="**/*.cs"></label>`
         + `<p class="muted">Actual destination: <code data-destination-preview>Resolving actual destination…</code></p>`
-        + `<button data-action="save-lesson" data-lesson="${esc(lesson.lessonId)}">Confirm destination and save guideline</button>`
+        + `<button data-action="save-lesson" data-lesson="${esc(lesson.lessonId)}">${inferred ? "Apply mapping and move if needed" : "Confirm destination and save guideline"}</button>`
         + `</details>`;
 }
 
@@ -4290,7 +4294,8 @@ function saveLessonButton(l: Lesson, messageId: string, canSave: boolean): strin
         const draft = destinationFormDrafts.get(draftKey);
         const edited = draft?.signature === signature && draft.edited;
         const expectedMappings = edited ? draft.expectedMappings : currentMappingsSnapshot();
-        return ` <span data-lesson-form="${esc(l.lessonId)}" data-lesson-message="${esc(messageId)}" data-lesson-signature="${esc(signature)}"${edited ? ' data-destination-edited="true"' : ""} data-expected-mappings="${esc(expectedMappings)}" data-rule="${esc(l.rule)}" data-scope="${esc(l.scope)}">`
+        const move = l.inferredMapping && l.savedTo ? ` data-move-from="${esc(l.savedTo)}"` : "";
+        return ` <span data-lesson-form="${esc(l.lessonId)}" data-lesson-message="${esc(messageId)}" data-lesson-signature="${esc(signature)}"${edited ? ' data-destination-edited="true"' : ""} data-expected-mappings="${esc(expectedMappings)}" data-rule="${esc(l.rule)}" data-scope="${esc(l.scope)}"${move}>`
             + `${lessonDestinationForm(l, messageId)}${l.saveError ? ` <span role="status">${esc(l.saveError)}</span>` : ""}</span>`;
     }
     return ` <button data-action="save-lesson" data-lesson="${esc(l.lessonId)}" data-proposal="${esc(JSON.stringify({ rule: l.rule, scope: l.scope }))}">Save guideline</button>`
@@ -4313,8 +4318,8 @@ function messageHtml(view: MessageView): string {
         + (view.verification ? `<div class="verification">Verification: ${inline(view.verification)}</div>` : "")
         + (view.lessons.length ? `<div class="lessons">Guidelines:<ul>${view.lessons.map((lesson) => {
             const l = lesson.lesson;
-            return `<li><span class="badge">${esc(l.scope)}</span> ${messageLessonBadge(lesson)} ${inline(l.rule)}`
-                + (l.savedTo ? ` <span class="muted mono">→ ${esc(l.savedTo)}</span>` : "")
+            return `<li><span class="badge">${esc(l.scope)}</span> ${messageLessonBadge(lesson)} ${l.savedTo ? "<strong>Generalization:</strong> " : ""}${inline(l.rule)}`
+                + (l.savedTo ? ` <span class="muted">Saved to <code>${esc(l.savedTo)}</code></span>` : "")
                 + `${saveLessonButton(l, m.messageId, lesson.canSave)}</li>`;
         }).join("")}</ul></div>` : "")
         + `</div>${findingEvidenceHtml(view.findingEvidence, m.messageId)}`;
@@ -5598,6 +5603,7 @@ async function onClick(e: MouseEvent): Promise<void> {
                         proposal = {
                             ...renderedProposal, ...destinationFormProposal(form),
                             expectedSavedTo: resolved.savedTo,
+                            ...(form.dataset.moveFrom ? { moveFrom: form.dataset.moveFrom } : {}),
                             ...(form.dataset.expectedMappings ? { expectedInstructionMappings: JSON.parse(form.dataset.expectedMappings) as unknown } : {}),
                         };
                     } else {

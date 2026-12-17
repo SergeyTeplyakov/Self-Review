@@ -3346,16 +3346,16 @@ test("the first-use banner offers manual saving or auto-save, with the old dismi
     assert.equal(banner(settingsFixture({ dismissed: true })).hidden, true);
     assert.equal(app.node("#banner").innerHTML, "");
 
-    const shown = banner(settingsFixture({ repoName: "<img src=x>" }));
+    const shown = banner(settingsFixture({ repoName: "<img src=x>", autoSaveLearnedRules: true }));
     assert.equal(shown.hidden, false);
-    assert.match(shown.innerHTML, /Auto-save learned rules in &lt;img src=x&gt;\?/);
+    assert.match(shown.innerHTML, /Auto-save learned rules is on for &lt;img src=x&gt;/);
     assert.doesNotMatch(shown.innerHTML, /<img/);
-    assert.match(shown.innerHTML, /data-action="learning-set" data-enabled="false" class="primary"[^>]*>Keep manual saving</);
-    assert.match(shown.innerHTML, /data-action="learning-set" data-enabled="true"(?! class="primary")[^>]*>Enable auto-save</);
-    assert.match(shown.innerHTML, /data-action="learning-dismiss"[^>]*>Not now</);
+    assert.match(shown.innerHTML, /data-action="learning-set" data-enabled="false">Save manually</);
+    assert.match(shown.innerHTML, /data-action="learning-set" data-enabled="true" class="primary">Keep auto-save on</);
+    assert.match(shown.innerHTML, /data-action="learning-dismiss"[^>]*>Dismiss</);
 });
 
-test("the Configure dialog is an accessible modal with auto-save off by default and locks while saving", async () => {
+test("the Configure dialog is an accessible modal respecting an opt-out and locks while saving", async () => {
     const app = await loadApp();
     assert.equal(app.run("dialogHtml()"), "", "closed by default");
     app.state.settings = settingsFixture({ repoName: "Org/Repo <x>", configured: true });
@@ -3390,6 +3390,24 @@ test("the Configure dialog is an accessible modal with auto-save off by default 
 
     app.state.settings = settingsFixture({ repoName: undefined });
     assert.match(app.run("dialogHtml()"), /Settings for this repository\./);
+});
+
+test("a verified inferred rule shows its actual destination and an optional mapping change", async () => {
+    const app = await loadApp();
+    app.state.settings = settingsFixture({ autoSaveLearnedRules: true });
+    app.state.review = reviewFixture({ lessons: [{
+        lessonId: "l", threadId: "t", messageId: "m", scope: "repo", rule: "Guard inputs.", status: "saved",
+        reviewedPath: "src/core/Rules.cs", savedTo: "src/.github/copilot-instructions.md",
+        destination: { kind: "language", language: "csharp", applyTo: "**/*.cs", instructionRoot: "unverified" },
+        inferredMapping: { pathPrefix: "src", instructionRoot: "src" }, createdAt: "2026-01-01T00:00:00Z",
+    }] });
+    const html = renderMessage(app, { messageId: "m", author: "agent", body: "Done", createdAt: "2026-01-02T00:00:00Z", lessonIds: ["l"] });
+    assert.match(html, /Generalization:.*Guard inputs\..*Saved to <code>src\/\.github\/copilot-instructions\.md/);
+    assert.match(html, /data-move-from="src\/\.github\/copilot-instructions\.md"/);
+    assert.match(html, /Suggest a different mapping if needed/);
+    assert.match(html, /name="instructionRoot" value="src"/);
+    assert.match(html, /value="general" selected/);
+    assert.doesNotMatch(html, /unverified|Confirm destination and save guideline/);
 });
 
 test("repository guideline proposals show an editable mapping and destination preview", async () => {
@@ -4149,7 +4167,7 @@ test("the Configure dialog opens on the saved mode, keeps the page inert behind 
     assert.equal(app.state.dialog, null, "there is nothing to configure until the server reports the settings");
     app.state.settings = settingsFixture({ configured: true });
     app.run("openConfigure()");
-    assert.equal(dialog(app).autoSaveLearnedRules, false, "auto-save defaults to off");
+    assert.equal(dialog(app).autoSaveLearnedRules, false, "the explicit opt-out is preserved");
     assert.doesNotMatch(app.node("#dialog").innerHTML, /name="autoSaveLearnedRules" checked/);
     await clicker(app)("dialog-cancel");
 
@@ -4240,7 +4258,7 @@ test("the banner, Configure checkbox, and dismissal persist auto-save settings a
     await click("learning-dismiss");
     assert.deepEqual(posts.at(-1), ["POST", "/api/settings", { dismissed: true }]);
     assert.equal(app.node("#banner").hidden, true);
-    assert.equal(app.state.settings.configured, false, "Not now leaves the auto-save setting at its default");
+    assert.equal(app.state.settings.configured, false, "Dismiss leaves the auto-save setting at its default");
     assert.equal(app.state.settings.autoSaveLearnedRules, false);
 
     await click("configure");
@@ -4318,7 +4336,7 @@ test("lessons show their status next to each rule in the thread and in the Lesso
     const message = (lessonIds: string[]) => renderMessage(app, { messageId: "m", author: "agent", body: "Done", outcome: "fixed", createdAt: "2026-01-02T00:00:00Z", lessonIds });
 
     const html = message(["l-1", "l-2", "missing"]);
-    assert.match(html, /<li><span class="badge">repo<\/span> <span class="badge lesson-saved"[^>]*>saved<\/span> Prefer <code>ILogger<\/code> <span class="muted mono">→ AGENTS\.md<\/span><\/li>/, "a lesson recorded before statuses existed was saved");
+    assert.match(html, /lesson-saved"[^>]*>saved<\/span> <strong>Generalization:<\/strong> Prefer <code>ILogger<\/code> <span class="muted">Saved to <code>AGENTS\.md<\/code><\/span><\/li>/, "a lesson recorded before statuses existed was saved");
     assert.match(html, /<li><span class="badge">personal<\/span> <span class="badge lesson-proposed"[^>]*>proposed<\/span> Keep &lt;b&gt;short&lt;\/b&gt;/, "a proposed lesson is not saved anywhere yet");
     assert.match(html, /data-action="save-lesson" data-lesson="l-2" data-proposal="[^"]*">Save guideline<\/button> <span role="status">Automatic save failed: offline<\/span>/, "an auto-save failure leaves the proposal and its manual save action visible");
 
