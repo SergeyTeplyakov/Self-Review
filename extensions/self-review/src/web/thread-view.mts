@@ -30,6 +30,7 @@ export interface ThreadApproval {
 }
 
 export interface ReplyComposerState {
+    focused?: boolean;
     draft: string;
     imageIds: readonly string[];
     open: boolean;

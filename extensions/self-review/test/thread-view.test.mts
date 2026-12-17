@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import type { FindingMetadata, Lesson, ReviewThread } from "../types/review.js";
-import { lessonStatus, lessonStatusTitle, lineLabel, locationLabel, threadView } from "./modules.mjs";
+import type { FindingMetadata, Lesson, Review, ReviewThread } from "../types/review.js";
+import { lessonStatus, lessonStatusTitle, lineLabel, locationLabel, overviewViewModel, threadView } from "./modules.mjs";
 import type { ReplyComposerState, ThreadApproval, ThreadViewContext } from "../src/web/thread-view.mjs";
 
 const emptyComposer: ReplyComposerState = {
@@ -41,6 +41,36 @@ function thread(overrides: Partial<ReviewThread> = {}): ReviewThread {
         ...overrides,
     };
 }
+
+test("Overview separates current work from history only on a known empty diff", () => {
+    const overall = thread({ threadId: "overall", kind: "overview", location: null });
+    const outside = thread({ threadId: "outside" });
+    const closed = thread({ threadId: "closed", status: "resolved" });
+    const description = { body: "Note", revisionId: "r1", version: 1, updatedAt: overall.createdAt };
+    const review: Review = {
+        schema: 1, reviewId: "review", repoRoot: "C:\\repo", branch: "feature", title: "feature",
+        base: "main", paths: [], exclude: [], includeUntracked: false, contextLines: 3,
+        scope: "pending", currentRevisionId: "r2", revisions: [], threads: [overall, outside, closed],
+        lessons: [], git: null, createdAt: overall.createdAt, description,
+    };
+    const state = { context: context(), hasOverviewDraft: false, fileCount: 0 };
+    const empty = overviewViewModel(review, state);
+    assert.equal(empty.description, null);
+    assert.deepEqual(empty.overall, [overall]);
+    assert.deepEqual(empty.unplaced, [outside]);
+    assert.equal(empty.active, null);
+    assert.deepEqual(empty.done, []);
+    assert.equal(empty.showComposer, false);
+    for (const fileCount of [undefined, 1]) {
+        const visible = overviewViewModel(review, { ...state, fileCount });
+        assert.equal(visible.description?.body, description.body);
+        assert.deepEqual(visible.active, [outside]);
+        assert.deepEqual(visible.done, [closed]);
+    }
+    const current = overviewViewModel({ ...review, threads: [], currentRevisionId: "r1" }, { ...state, hasOverviewDraft: true });
+    assert.equal(current.description?.body, description.body);
+    assert.ok(current.showDiscussion && current.showComposer);
+});
 
 function lesson(overrides: Partial<Lesson> = {}): Lesson {
     return {

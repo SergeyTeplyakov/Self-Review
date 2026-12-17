@@ -12,10 +12,10 @@ export function overviewViewModel(review, state) {
     const done = threads.filter(t => {
         if (t.status === "active")
             return false;
-        if (!empty || (t.threadId === linkedThreadId && context.expandedThreadIds.includes(t.threadId)))
+        if (!empty || t.threadId === linkedThreadId)
             return true;
         const reply = context.replyComposers[t.threadId];
-        return Boolean(reply?.draft || reply?.imageIds.length || reply?.pending || reply?.uploading)
+        return Boolean(reply?.focused || reply?.draft || reply?.imageIds.length || reply?.pending || reply?.uploading)
             || t.messages.some(m => m.delivery && m.delivery.state !== "replied");
     });
     return {

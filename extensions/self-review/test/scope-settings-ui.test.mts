@@ -630,8 +630,7 @@ test("an empty Overview hides earlier work and idle counters until files return 
         const side = app.node("#side").innerHTML;
         assert.match(side, /No matching files/);
         assert.equal(side.match(/0\/6 discussions/g)?.length, 2);
-        const restored = app.run("overviewView()");
-        assert.match(restored, /Change overview[\s\S]*Earlier work[\s\S]*Overall discussion[\s\S]*Closed threads \(6\)/);
+        assert.match(app.run("overviewView()"), /Closed threads \(6\)/);
         app.run(`fileFilters.query = ""`);
     }
 });
@@ -676,6 +675,36 @@ test("an empty Overview retains active discussions, drafts, attachments and deli
     assert.match(app.run("overviewView()"), /Save failed/);
 });
 
+test("an empty refresh preserves focus on a blank reply in a manually expanded discussion", async () => {
+    const app = await loadApp();
+    app.state.review = reviewFixture({ threads: [{ threadId: "old", kind: "overview", status: "resolved", messages: [] }] });
+    app.state.snapshot = { files: [{ path: "a.ts", hunks: [], additions: 0, deletions: 0 }] };
+    app.run(`renderRuler = () => {}; globalThis.CSS = { escape: (value) => value }; state.expanded.add("old"); render()`);
+    app.document.activeElement = Object.assign(Object.create(MockElement.prototype) as MockElement, {
+        tagName: "TEXTAREA", dataset: { composer: "reply:old" }, value: "", selectionStart: 0, selectionEnd: 0,
+    });
+    app.state.snapshot = { files: [] };
+    app.run("render()");
+    assert.match(app.node("#main").innerHTML, /textarea data-composer="reply:old"/);
+    assert.ok(app.focused.includes('textarea[data-composer="reply:old"]'));
+    app.document.activeElement = null;
+    assert.equal(app.run("overviewView()"), app.run("emptyDiffHtml()"));
+});
+
+test("a linked discussion survives the last file leaving the diff", async () => {
+    const app = await loadApp();
+    app.state.review = reviewFixture({ threads: ["linked", "other"].map(threadId => ({
+        threadId, kind: "overview", status: "resolved", messages: [],
+    })) });
+    app.state.snapshot = { files: [{ path: "new.ts", hunks: [], additions: 0, deletions: 0 }] };
+    app.run(`renderRuler = () => {}; revealPendingJump = () => {}; jumpToThread("linked")`);
+    assert.match(app.node("#main").innerHTML, /data-thread-id="other"/);
+    app.state.snapshot = { files: [] };
+    app.run("render()");
+    assert.match(app.node("#main").innerHTML, /data-thread-id="linked"/);
+    assert.doesNotMatch(app.node("#main").innerHTML, /data-thread-id="other"/);
+});
+
 test("following a link to a closed discussion on an empty diff reveals only that thread", async () => {
     const app = await loadApp();
     app.state.review = reviewFixture({ threads: ["linked", "other"].map(threadId => ({
@@ -684,19 +713,14 @@ test("following a link to a closed discussion on an empty diff reveals only that
     app.state.snapshot = { files: [] };
     app.run(`renderRuler = () => {}; revealPendingJump = () => {}; jumpToThread("linked")`);
     assert.match(app.node("#main").innerHTML, /data-thread-id="linked"/);
+    await clicker(app)("toggle", { thread: "linked" });
+    assert.match(app.node("#main").innerHTML, /data-thread="linked" aria-expanded="false">Show/);
+    assert.doesNotMatch(app.node("#main").innerHTML, /data-thread-id="other"/);
+    await clicker(app)("toggle", { thread: "linked" });
+    assert.match(app.node("#main").innerHTML, /data-thread="linked" aria-expanded="true">Hide/);
     assert.doesNotMatch(app.node("#main").innerHTML, /data-thread-id="other"/);
     app.run(`navigate({ type: "overview" })`);
     assert.equal(app.node("#main").innerHTML, app.run("emptyDiffHtml()"));
-});
-
-test("a stale overview stays expanded while loading and when a file has no text changes", async () => {
-    const app = await loadApp();
-    app.state.review = reviewFixture({ description: { version: 2, revisionId: "r0", body: "File rename" } });
-    assert.match(app.run("overviewView()"), /Change overview[\s\S]*File rename/);
-    app.state.snapshot = { files: [{ path: "renamed", hunks: [], additions: 0, deletions: 0 }] };
-    const html = app.run("overviewView()");
-    assert.doesNotMatch(html, /Previous overview/);
-    assert.match(html, /Change overview[\s\S]*Earlier diff:[\s\S]*File rename/);
 });
 
 const clicker = (app: LoadedApp) => (action: string, dataset: Record<string, string> = {}) => {

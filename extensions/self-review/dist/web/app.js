@@ -1605,6 +1605,7 @@ function threadViewContext(viewType = state.view.type) {
         const key = replyKey(thread.threadId);
         const pending = state.pending.get(key);
         return [thread.threadId, {
+                focused: document.activeElement instanceof HTMLTextAreaElement && document.activeElement.dataset.composer === key,
                 draft: getDraft(key),
                 imageIds: getDraftImages(key),
                 open: state.open.has(key),
@@ -4946,12 +4947,8 @@ function jumpToThread(threadId) {
         state.fileFold.set(path, false);
         render();
     }
-    else if (state.snapshot?.files.length === 0 && t.status !== "active") {
-        // A direct link (for example, from a lesson) should still reveal its discussion.
-        navigate({ type: "overview", linkedThreadId: threadId });
-    }
     else {
-        navigate((inFile || unplacedInFile) && path ? { type: "file", path } : { type: "overview" });
+        navigate((inFile || unplacedInFile) && path ? { type: "file", path } : { type: "overview", linkedThreadId: threadId });
     }
     state.pendingJump = threadId;
     revealPendingJump();
