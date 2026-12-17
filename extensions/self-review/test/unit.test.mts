@@ -665,11 +665,13 @@ test("source files and Markdown fences use the same language-specific keywords a
         const escaped = literal.replaceAll('"', "&quot;").replaceAll("'", "&#39;");
         assert.equal(html, `Write-Output <span class="syn-string">${escaped}</span>; <span class="syn-keyword">Return</span> <span class="syn-comment"># end</span>`);
     }
-    for (const ticks of ["`", "```"]) {
-        assert.match(highlight(`Write-Output ${ticks}#literal; return # end`, "powershell"),
-            /#literal; <span class="syn-keyword">return<\/span> <span class="syn-comment"># end/);
+    for (const quote of ['"', "'"]) {
+        for (const ticks of ["`", "```"]) {
+            const html = highlight(`Write-Output ${ticks}${quote} ${quote}x#y${quote}; return`, "powershell");
+            assert.match(html, /syn-string">(?:&quot;|&#39;)x#y.*syn-keyword">return/);
+        }
+        assert.match(highlight(`Write-Output \`\`${quote}x#y${quote}; return`, "powershell"), /syn-string">.*x#y.*syn-keyword">return/);
     }
-    assert.match(highlight("Write-Output ``# comment; return", "powershell"), /syn-comment"># comment; return<\/span>$/);
     for (const separator of [";", "&&", "|", "(", "<"]) {
         assert.match(highlight(`echo ok${separator}# if then`, "shell"), /syn-comment"># if then<\/span>$/);
     }
@@ -687,6 +689,24 @@ test("source files and Markdown fences use the same language-specific keywords a
     assert.match(css, /syn-property">color</);
     assert.match(css, /syn-number">#abc</);
     assert.match(css, /syn-comment/);
+});
+
+test("PowerShell hashes start comments at token boundaries, not inside arguments", async () => {
+    const context = vm.createContext({
+        URLSearchParams, location: { search: "" },
+        document: { addEventListener() {}, querySelector: () => ({}) },
+        localStorage: { getItem: () => null }, setInterval() {},
+    });
+    await loadApp(context);
+    const highlight = (source: string): string =>
+        vm.runInContext(`highlightLine(${JSON.stringify(source)}, fenceLanguage("pwsh"))`, context);
+    for (const arg of ["foo#bar", "`#literal", "``#literal", "```#literal", "https://host/#part", "a` #b", "a<#b#>"]) {
+        assert.match(highlight(`Write-Output ${arg}; return # end`),
+            /; <span class="syn-keyword">return<\/span> <span class="syn-comment"># end/);
+    }
+    for (const prefix of ["Write-Output `` ", "Write-Output 'text'", "return;", "$x=1", "$x = $true"]) {
+        assert.match(highlight(`${prefix}# comment; return`), /syn-comment"># comment; return<\/span>$/);
+    }
 });
 
 test("multiline strings keep comment markers literal across diff rows and Markdown fences", async () => {

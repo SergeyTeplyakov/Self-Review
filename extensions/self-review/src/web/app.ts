@@ -709,13 +709,25 @@ function shellWordStart(text: string, index: number): boolean {
     return index === 0 || (/[\s;&|()<>]/.test(text[index - 1]) && !isEscaped(text, index - 1, "\\"));
 }
 
+function powershellCommentStart(text: string, index: number): boolean {
+    if (index === 0) return true;
+    if (/[\s;,|&(){}'"]/.test(text[index - 1])) return !isEscaped(text, index - 1, "`");
+    // A number or variable in an expression can end immediately before a comment.
+    // In a bare argument the same characters (including a literal backtick) stay in the word.
+    let start = index;
+    while (start > 0 && /[\w$.]/.test(text[start - 1])) start--;
+    if (!/^(?:\$\w+|\d+(?:\.\d+)?)$/.test(text.slice(start, index))) return false;
+    while (start > 0 && /\s/.test(text[start - 1])) start--;
+    return start === 0 || /[=;({,]/.test(text[start - 1]) || /\breturn$/i.test(text.slice(0, start));
+}
+
 function sourceTokens(delimiters: RegExp): RegExp {
     const words = /\b(?:0[xX][\da-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b|[A-Za-z_$][\w$]*/;
     return new RegExp(`${delimiters.source}|${words.source}`, `g${delimiters.flags}`);
 }
 
 const DEFAULT_TOKENS = sourceTokens(/\/\*|\/\/|#|--|@"(?:""|[^"])*"|\$?"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/);
-const POWERSHELL_TOKENS = sourceTokens(/<#|#|"(?:`.|""|[^"`])*"|'(?:''|[^'])*'/);
+const POWERSHELL_TOKENS = sourceTokens(/`.|<#|#|"(?:`.|""|[^"`])*"|'(?:''|[^'])*'/);
 const GO_TOKENS = sourceTokens(/\/\*|\/\/|`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/);
 const PYTHON_TOKENS = sourceTokens(/#|"""|'''|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/);
 // Rust lifetime markers are not opening quotes. Only consume a complete character literal.
@@ -767,10 +779,14 @@ function highlightLine(text: string, language: Language | null, lexical: Lexical
         emit(text.slice(offset, match.index));
         const token = match[0];
         offset = tokens.lastIndex;
+        if (language === "powershell" && (token.startsWith("`")
+            || ((token === "#" || token === "<#") && !powershellCommentStart(text, match.index)))) {
+            emit(token);
+            continue;
+        }
         if (token === lineComment || (language === "php" && token === "#" && text[offset] !== "[")) {
             // Keep embedded hashes such as shell's $# and YAML URL fragments in the source token stream.
             if ((language === "shell" && !shellWordStart(text, match.index))
-                || (language === "powershell" && isEscaped(text, match.index, "`"))
                 || (language === "yaml" && match.index > 0 && !/\s/.test(text[match.index - 1]))) {
                 emit(token);
                 continue;
