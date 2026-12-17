@@ -21,8 +21,9 @@ messages, but the queue and worker tasks are not restored from the store.
 
 The owning conversation is the coordinator. The provider sends immediate
 dispatch and wake-up prompts; the conversation calls `take_comment_workers`,
-starts the returned read-only background tasks, reports results with
-`finish_comment_worker`, and applies requested edits itself. Worker behavior
+starts background analyses, reports results with `finish_comment_worker`,
+and applies requested edits itself. If background tasks are unavailable, the
+coordinator can analyze the jobs itself using the same actions. Worker behavior
 and actual host concurrency depend on the conversation and host following
 those prompts; the provider does not directly observe the background tasks.
 The reviewed checkout is shared, not copied. The configured limit is a ceiling
@@ -73,19 +74,26 @@ still requires the coordinator to take work.
 [busy-host acceptance test](../extensions/self-review/test/parallel-comments-provider.test.mts).
 
 **R2 — Analysis outcome.** A nonempty proposal for a non-command comment
-becomes ready without a reply. A proposal for a recognized read-only command
-is replied to as blocked. Other reports become replies. Prompts ask workers
-to analyze read-only and propose only explicitly requested edits; the provider
+becomes ready without a reply. `/explain` asks for an answer instead of
+accepting an edit report. `/learn`
+returns `answered` with `lessons`, not an edit. If a worker labels a guideline
+`proposed` or `changed`, the provider keeps the structured lessons, drops
+unverified edit claims, and directs file changes to a separate comment.
+Without a structured lesson, that edit report is rejected so the coordinator
+can correct the same job or ask for clarification with `needs-input`.
+Workers propose only explicitly requested edits; the provider
 does not independently determine whether an ordinary comment authorizes an
 edit or enforce the worker's filesystem permissions.
 [Proposal and answers](../extensions/self-review/test/parallel-comments.test.mts#L80);
-[read-only command](../extensions/self-review/test/parallel-comments.test.mts#L245).
+[/explain and /learn](../extensions/self-review/test/parallel-comments.test.mts).
 
 **R3 — Edits.** The coordinator is instructed to be the only writer. A take
 admits eligible queued analyses before choosing a ready proposal; an edit
 starts only once the current review has no unfinished analyses. While that
 edit is applying, takes do not admit more work. Ready jobs are selected in
-active-job insertion order, not necessarily proposal completion order.
+active-job insertion order, not necessarily proposal completion order. An
+`edit` assignment comes with empty `jobs`; the coordinator handles the edit
+before deciding to wait for a running worker.
 [Admission and edit serialization](../extensions/self-review/test/parallel-comments.test.mts#L80).
 
 Providers sharing a data directory reserve one parallel comment edit per
@@ -124,9 +132,12 @@ findings. Neither path requires another full agentic review.
 [Approved-finding rechecks and ordinary follow-up rejection](../extensions/self-review/test/parallel-comments.test.mts#L194).
 The branch and HEAD rejection paths are **not directly tested** there.
 
-**R5 — Verification.** A `changed` report is blocked unless the job is
-applying, the report includes nonempty verification, and refresh observes a
-different review revision from the edit's admission, not its earlier analysis.
+**R5 — Verification.** For ordinary edits, reporting `changed` before edit
+admission or omitting verification returns `invalid_input` without posting a
+reply or consuming the job. Submit `proposed` if not already queued and take
+the edit, or supply the missing evidence for an applied edit without repeating
+the write. A verified report still gets a `blocked` reply if refresh observes
+no change from the review revision at edit admission.
 An unrelated change before admission cannot stand in for the coordinator's
 edit. Finding recheck outcomes require nonempty current-code evidence.
 A verified `changed`, `already-fixed`, or `no-longer-applies` reply resolves
@@ -137,8 +148,8 @@ thread. The provider checks for reported evidence, not whether the check was
 actually run.
 [Successful changed report](../extensions/self-review/test/parallel-comments.test.mts#L80).
 The unchanged-revision rejection after an approved finding is re-admitted is
-covered by the approved-finding test above. The missing-verification rejection
-for `changed` is **not directly tested** in the parallel-comment tests.
+covered by the approved-finding test above.
+[Same-job correction through the canvas](../extensions/self-review/test/parallel-comments-provider.test.mts).
 
 **R6 — One reply per attempt.** A terminal report replies to its specific
 comment and removes the active job; a duplicate result for that job is
@@ -152,7 +163,10 @@ none. Results for an inactive run are rejected as an error.
 `no-reply` with the send error; preparation or edit recheck errors also mark
 the affected job `no-reply`. If an admitted run goes idle before its results,
 remaining active and waiting jobs become `no-reply` with a resend reason.
-The coordinator is instructed to report worker blockers; there is no direct
+An analysis worker's lack of write access is not a blocker. The coordinator
+checks the obstacle itself and must include nonempty `verification` to report
+`blocked` before edit admission. Otherwise the action asks for a correction
+on the same job. The provider checks for evidence, not its accuracy. There is no direct
 worker-failure event or automatic observation of worker errors. There is no
 silent serial fallback.
 [Interrupted host turn and retry](../extensions/self-review/test/parallel-comments.test.mts#L193).

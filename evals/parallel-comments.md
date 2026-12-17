@@ -6,7 +6,7 @@ is a manual smoke test, not a quality score or a performance comparison.
 
 **Mechanics.** From this checkout, run `npm run eval:parallel-comments` after
 installing the locked dependencies. It runs locally or in CI without credentials.
-It checks the per-repository parallel default, an explicit serial choice, read-only analysis in a shared checkout,
+It checks the per-repository parallel default, an explicit serial choice, parallel analysis in a shared checkout,
 same-thread ordering, one coordinator edit at a time, and stale proposals. These
 are fixture workers, not an assessment of Copilot's answers.
 
@@ -16,7 +16,9 @@ a busy turn, the test posts two independent comments through the canvas HTTP
 API. It takes the first assignment and leaves it unfinished. The second must
 wake the coordinator immediately, receive a free slot, and reply in its own
 thread while the first still shows **processing**. Both threads must end with
-exactly one reply. Only the host and its workers are simulated: this catches
+exactly one reply. An ordinary edit must also survive a premature change
+report, an unconfirmed blocker and missing verification on the same job,
+ending in a single verified reply. Only the host and its workers are simulated: this catches
 provider wiring or scheduling regressions, not delays inside the desktop app.
 
 **Live quality check.** Use a provider build containing the feature. Create a

@@ -29,4 +29,6 @@ Always post the reusable rule and its scope. Self-Review saves only when a confi
 
 ## Reporting
 
+For a parallel worker result, report `answered` with `lessons`. The guideline's status can be `proposed`; the reply outcome is not an edit proposal. If the same comment also requests a file change, explain that the reviewer can request it in a separate comment without `/learn`. If the rule is unclear, use `needs-input` and ask a specific question.
+
 For a new proposal, include the exact rule, scope, and sourceMessageId: {{messageId}} in `lessons`. To refine an existing proposal, use its `lessonId` and omit `sourceMessageId` so it stays linked to the original comment. Do not write instruction files or supply `savedTo`; Self-Review owns persistence.

@@ -7,7 +7,7 @@ visible status as one state machine.
 |---|---|
 | [Agentic findings](agentic-findings.md) | Publication, fix policy, approval, relevance checks, completion, reopening, usefulness, or discussion/action counts. |
 | [Agentic review runs](agentic-review.md) | Pinned reviews, root/reviewer/consensus creation, discussion and voting, Stop, failure draining, or recovery. |
-| [Comment processing](../comment-processing.md) | Delivery attempts, parallel read-only analyses, the single-writer edit slot, or resend. Its future-design section is not the current contract. |
+| [Comment processing](../comment-processing.md) | Delivery attempts, parallel analyses, the single-writer edit slot, or resend. Its future-design section is not the current contract. |
 | [Completed reviews](../../README.md#how-it-works) | A merged PR's delivered diff, archived discussions, or held follow-up drafts. |
 
 A **run** can be stored as completed while its **findings** still need work;

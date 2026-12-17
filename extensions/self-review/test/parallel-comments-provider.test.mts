@@ -83,15 +83,35 @@ test("a busy canvas delivers a second independent reply while the first worker i
             checkThread(end.review, second, "The second line is two.");
             assert.deepEqual(await invoke("take_comment_workers", { runId: first.runId }), { done: true, jobs: [] });
 
+            const edit = await startComment("Replace two with three in notes.txt.", "notes.txt");
+            const report = (outcome: string, body: string, verification?: string) =>
+                invoke("finish_comment_worker", { runId: edit.runId, jobId: edit.jobId, outcome, body, verification });
+            await assert.rejects(report("changed", "Done.", "Worker checked."), /proposed.*take_comment_workers/);
+            await assert.rejects(report("blocked", "My analysis task cannot write."), /coordinator.*proposed/i);
+            checkThread((await state()).review, edit);
+            await report("proposed", "Change line two and read it back.");
+            const assignment = await invoke<{ edit: { jobId: string } }>("take_comment_workers", { runId: edit.runId });
+            assert.equal(assignment.edit.jobId, edit.jobId);
+            await writeFile(path.join(repo, "notes.txt"), "one\nthree\n");
+            await assert.rejects(report("changed", "Updated notes.txt.", " "), /verification/);
+            checkThread((await state()).review, edit);
+            assert.equal(await readFile(path.join(repo, "notes.txt"), "utf8"), "one\nthree\n");
+            await report("changed", "Updated notes.txt.", "Read back one and three.");
+            const edited = (await state()).review;
+            checkThread(edited, edit, "Updated notes.txt.");
+            assert.equal(edited.threads.find(thread => thread.threadId === edit.threadId)?.status, "resolved");
+            assert.deepEqual(await invoke("take_comment_workers", { runId: edit.runId }), { done: true, jobs: [] });
+
             const action = canvas.actions.find(item => item.name === "finish_comment_worker");
             assert.ok(action);
             const schema = action.inputSchema as {
-                properties: { lessons: { items: { additionalProperties: boolean; properties: { destination?: unknown } } } };
+                properties: { lessons: { items: { additionalProperties: boolean; properties: { destination?: unknown; sourceMessageId?: unknown } } } };
             };
             assert.equal(schema.properties.lessons.items.additionalProperties, false);
-            assert.deepEqual(schema.properties.lessons.items.properties.destination,
-                (canvas.actions.find(item => item.name === "reply")?.inputSchema as typeof schema).properties.lessons.items.properties.destination);
+            assert.deepEqual(schema.properties.lessons.items,
+                (canvas.actions.find(item => item.name === "reply")?.inputSchema as typeof schema).properties.lessons.items);
             assert.ok(schema.properties.lessons.items.properties.destination);
+            assert.ok(schema.properties.lessons.items.properties.sourceMessageId);
             await api("settings", {
                 autoSaveLearnedRules: true,
                 instructionMappings: [{ pathPrefix: "", instructionRoot: "", splitLanguageSpecific: true }],
@@ -99,7 +119,7 @@ test("a busy canvas delivers a second independent reply while the first worker i
             const third = await startComment("/learn Keep repository-wide instructions concise.", "Rules.cs");
             await invoke("finish_comment_worker", {
                 runId: third.runId, jobId: third.jobId, outcome: "answered", body: "Recorded.",
-                lessons: [{ scope: "repo", rule: "Keep repository-wide instructions concise.", destination: { kind: "general" } }],
+                lessons: [{ scope: "repo", sourceMessageId: third.messageId, rule: "Keep repository-wide instructions concise.", destination: { kind: "general" } }],
             });
             const lesson = (await state()).review.lessons.find(item => item.rule === "Keep repository-wide instructions concise.");
             assert.deepEqual([lesson?.status, lesson?.destination, lesson?.savedTo],

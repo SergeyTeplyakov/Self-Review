@@ -127,7 +127,9 @@ test("parallel processing starts newly eligible work while earlier workers are s
         assert.equal((await f.service.findMessage(f.reviewId, entry.message.messageId)).message.delivery?.state, "queued");
     }
     for (const { prompt } of wave.jobs) {
-        assert.ok(prompt.includes(`read-only in the reviewed checkout ${JSON.stringify(f.root)}`));
+        assert.ok(prompt.includes(JSON.stringify(f.root)));
+        assert.doesNotMatch(prompt, /read.only/i);
+        assert.match(prompt, /proposed/);
         assert.match(prompt, /Auto-save learned rules is on/);
         assert.doesNotMatch(prompt, /make the smallest complete change in the working tree/);
     }
@@ -419,14 +421,75 @@ for (const approveBeforeEdit of [true, false]) {
     });
 }
 
-test("read-only comments cannot integrate edits and an interrupted host turn never runs serially", async t => {
+test("default parallel /learn keeps the guideline but never queues or claims an edit for a mixed request", async t => {
+    const f = await fixture(t, null);
+    const rule = "Put the summary first in text reports.";
+    for (const outcome of ["proposed", "changed"]) {
+        const comment = await f.service.createThread(f.reviewId, {
+            kind: "file", path: "a.txt", body: "/learn This should be on top. Plus we need to add an .editorconfig rule.",
+        });
+        await f.send(comment);
+        const run = f.runId();
+        const [job] = (await f.delivery.parallel.take(run)).jobs;
+        const result = await f.delivery.parallel.finish(run, job.jobId, {
+            outcome, body: "I edited .editorconfig.", verification: "Claimed verification",
+            lessons: [{ scope: "repo", rule, sourceMessageId: comment.message.messageId, status: "proposed" }],
+        });
+        assert.equal(result.outcome, "answered");
+        assert.deepEqual(await f.delivery.parallel.take(run), { done: true, jobs: [] });
+        const review = await f.service.getReview(f.reviewId);
+        const thread = review.threads.find(entry => entry.threadId === comment.thread.threadId)!;
+        assert.equal(thread.status, "active");
+        assert.equal(thread.messages.length, 2);
+        const reply = thread.messages[1];
+        assert.equal(reply.inReplyTo, comment.message.messageId);
+        assert.match(reply.body, /separate comment without `\/learn`/);
+        assert.doesNotMatch(reply.body, /I edited/);
+        assert.ok(!reply.verification);
+        const lesson = review.lessons.find(entry => entry.lessonId === reply.lessonIds?.[0]);
+        assert.deepEqual([lesson?.rule, lesson?.sourceMessageId, lesson?.status], [rule, comment.message.messageId, "proposed"]);
+    }
+});
+
+test("a /learn edit report without a rule can be corrected on the same job without inventing a lesson", async t => {
+    const f = await fixture(t, null);
+    const comment = await f.newThread("/learn Move this to the top.");
+    await f.send(comment);
+    const run = f.runId();
+    const [job] = (await f.delivery.parallel.take(run)).jobs;
+    await assert.rejects(f.delivery.parallel.finish(run, job.jobId, proposed), /\/learn.*answered.*lessons.*needs-input/);
+    const result = await f.delivery.parallel.finish(run, job.jobId, { outcome: "needs-input", body: "Which declaration should come first?" });
+    assert.equal(result.outcome, "needs-input");
+    const review = await f.service.getReview(f.reviewId);
+    assert.equal(review.threads[0].messages.length, 2);
+    assert.equal(review.lessons.length, 0);
+    assert.equal((await f.delivery.parallel.take(run)).done, true);
+});
+
+test("a coordinator can report a real blocker without requesting an edit", async t => {
+    const f = await fixture(t, null);
+    const comment = await f.newThread("Change a.txt.");
+    await f.send(comment);
+    const run = f.runId();
+    const [job] = (await f.delivery.parallel.take(run)).jobs;
+    const blocker = { outcome: "blocked", body: "The checkout is unavailable.", verification: "Coordinator could not access the checkout." };
+    await f.delivery.parallel.finish(run, job.jobId, blocker);
+    assert.deepEqual(await f.delivery.parallel.take(run), { done: true, jobs: [] });
+    const [thread] = (await f.service.getReview(f.reviewId)).threads;
+    assert.equal(thread.status, "active");
+    assert.equal(thread.messages[1].body, blocker.body);
+    assert.equal(thread.messages[1].outcome, "blocked");
+});
+
+test("/explain stays a question and an interrupted host turn never runs serially", async t => {
     const f = await fixture(t);
     const a = await f.newThread("/explain the edit");
     await f.send(a);
     const run = f.runId();
     const wave = await f.delivery.parallel.take(run);
     const [job] = wave.jobs;
-    assert.equal((await f.delivery.parallel.finish(run, job.jobId, proposed)).outcome, "blocked");
+    await assert.rejects(f.delivery.parallel.finish(run, job.jobId, proposed), /\/explain.*answered/);
+    assert.equal((await f.delivery.parallel.finish(run, job.jobId, answered)).outcome, "answered");
     assert.equal(await f.read("a.txt"), "user uncommitted");
     const waiting = await f.newThread("Another question");
     await f.send(waiting);

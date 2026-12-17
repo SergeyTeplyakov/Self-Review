@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("e444c692aee4c77cec5e8b5c51de54b8f97750ee58151cb83314b508f72ddab1");
+__selfReviewAssertBuild("ec83bf0e3a496b79a5d74c7928208798e404c1644dc98d5e0bb8df2fd0980f27");
 // Builds the message delivered to the agent for each review comment.
 import os from "node:os";
 import path from "node:path";
@@ -230,7 +230,7 @@ export function buildCommentPrompt({ review, thread, message, instanceId, excerp
     else {
         lines.push("1. Decide whether this is a question, a change request, or both. Answer questions directly; do not change code for a pure question.");
         lines.push(...guidelineSteps(autoSaveLearnedRules, personalInstructions));
-        lines.push(mode === "analysis" ? "3. For an explicit edit request, propose the smallest change and how to verify it. Do not edit anything."
+        lines.push(mode === "analysis" ? "3. For an explicit edit request, return the smallest change and how to verify it as a plan for the coordinator to apply. Leave the checkout unchanged during analysis."
             : "3. For a change request, make the smallest complete change in the working tree, following repo instructions, and run the narrowest relevant check. Do not commit, push, or publish PR edits without explicit authorization.");
         if (thread.kind === "overview" && mode === "direct")
             lines.push(DESCRIPTION_EDIT);

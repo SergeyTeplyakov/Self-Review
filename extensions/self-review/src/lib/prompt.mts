@@ -267,7 +267,7 @@ export function buildCommentPrompt({ review, thread, message, instanceId, excerp
     else {
         lines.push("1. Decide whether this is a question, a change request, or both. Answer questions directly; do not change code for a pure question.");
         lines.push(...guidelineSteps(autoSaveLearnedRules, personalInstructions));
-        lines.push(mode === "analysis" ? "3. For an explicit edit request, propose the smallest change and how to verify it. Do not edit anything."
+        lines.push(mode === "analysis" ? "3. For an explicit edit request, return the smallest change and how to verify it as a plan for the coordinator to apply. Leave the checkout unchanged during analysis."
             : "3. For a change request, make the smallest complete change in the working tree, following repo instructions, and run the narrowest relevant check. Do not commit, push, or publish PR edits without explicit authorization.");
         if (thread.kind === "overview" && mode === "direct") lines.push(DESCRIPTION_EDIT);
     }

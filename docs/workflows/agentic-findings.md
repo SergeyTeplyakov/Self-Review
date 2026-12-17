@@ -88,7 +88,7 @@ proof that a caller or dependency is unchanged. Otherwise the UI offers a
 current-code recheck. An anchor marked **Original code changed** is a location
 warning, not a semantic conclusion.
 
-In parallel comment mode, the approved request is analyzed read-only and enters
+In parallel comment mode, the approved request is analyzed and enters
 the coordinator's single-writer slot. Unlike ordinary stale comments, the exact
 approval message survives revision/anchor changes and is rechecked there.
 Check the requirement, affected method/module, callers, contracts, and
