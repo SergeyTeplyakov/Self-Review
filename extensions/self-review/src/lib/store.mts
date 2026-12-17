@@ -153,6 +153,17 @@ export class Store {
         return path.join(this.root, "settings.json");
     }
 
+    // The review still points to the source if either metadata write fails after the rename.
+    ruleMove(lesson: Lesson) {
+        const key = createHash("sha256").update(lesson.lessonId).digest("hex");
+        const file = path.join(this.reviewDir(lesson.reviewId), `move-${key}.json`);
+        return {
+            record: (digest: string) => writeJsonAtomic(file, digest),
+            matches: async (digest: string) => await readJson(file) === digest,
+            clear: () => withRetry(() => rm(file, { force: true })),
+        };
+    }
+
     // The exclusive file covers the entire transaction across provider processes.
     // Never steal an old lock: a slow or suspended owner may still be writing.
     // Windows can briefly refuse to create a lock that another process is still deleting

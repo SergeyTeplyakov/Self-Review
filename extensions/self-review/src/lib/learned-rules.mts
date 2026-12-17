@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { appendFile, lstat, mkdir, readFile, realpath, readdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { InstructionMapping } from "../../types/contracts.js";
@@ -377,7 +377,7 @@ export async function saveRepositoryRule(
     confirmedNewFile: boolean,
     lock: <T>(key: string, action: () => Promise<T>) => Promise<T>,
     expectedSavedTo?: string,
-    moveFrom?: string,
+    move?: { from: string; record(digest: string): Promise<boolean>; matches(digest: string): Promise<boolean> },
 ): Promise<{ savedTo: string; needsConfirmation: boolean; alreadyPresent?: boolean }> {
     const root = path.join(await realpath(repoRoot), ...safeRelativePath(mapping.instructionRoot));
     return await lock(`guideline-root:${pathKey(root)}`, async () => {
@@ -417,23 +417,34 @@ export async function saveRepositoryRule(
             if (!saved?.split(/\r?\n/).some((line) => line.trim().replace(/^(?:[-*+]|\d+\.)\s+/, "") === rule)) {
                 throw new ReviewError("conflict", "Could not verify the saved guideline.");
             }
-            return !containsRule;
+            return { inserted: !containsRule, saved };
         };
-        const save = () => lock(`guideline-file:${pathKey(lockFile)}`, writeDestination);
-        const source = moveFrom && path.join(await realpath(repoRoot), ...safeRelativePath(moveFrom));
-        if (!moveFrom || !source || pathKey(source) === pathKey(lockFile)) {
-            const inserted = await save();
+        const destinationLock = `guideline-file:${pathKey(lockFile)}`;
+        if (!move) {
+            const { inserted } = await lock(destinationLock, writeDestination);
             return { savedTo: resolved.savedTo, needsConfirmation: false, ...(!inserted ? { alreadyPresent: true } : {}) };
         }
+        const moveFrom = move.from;
+        const source = path.join(await realpath(repoRoot), ...safeRelativePath(moveFrom));
+        const digest = (remaining: string, saved: string) => createHash("sha256")
+            .update(JSON.stringify([moveFrom, resolved.savedTo, rule, remaining, saved])).digest("hex");
         // Settings serialize moves. Keep the source intact until the new copy is verified.
         return lock(`guideline-file:${pathKey(source)}`, async () => {
             await ensureSafeDirectory(repoRoot, path.posix.dirname(moveFrom), false);
             const before = await readInstructionFile(source);
             const lines = before?.split(/(?<=\n)/) ?? [];
             const matches = lines.filter(line => line.replace(/\r?\n$/, "") === `- ${rule}`);
+            const sameFile = pathKey(source) === pathKey(lockFile);
+            if (!sameFile && before !== null && !matches.length && await lock(destinationLock, async () => {
+                const saved = await readInstructionFile(file);
+                return saved !== null && move.matches(digest(before, saved));
+            })) {
+                return { savedTo: resolved.savedTo, needsConfirmation: false };
+            }
             if (before === null || matches.length !== 1) {
                 throw new ReviewError("conflict", `The saved rule in ${moveFrom} changed or is ambiguous. Check it before moving.`);
             }
+            if (sameFile) return { savedTo: resolved.savedTo, needsConfirmation: false };
             const index = lines.indexOf(matches[0]);
             lines.splice(index, 1);
             if (index > 0 && /^\r?\n$/.test(lines[index - 1])) lines.splice(index - 1, 1);
@@ -441,11 +452,14 @@ export async function saveRepositoryRule(
             const tmp = `${source}.${randomUUID()}.tmp`;
             try {
                 await writeFile(tmp, after, { flag: "wx", mode: (await lstat(source)).mode });
-                await save();
-                if (await readInstructionFile(source) !== before) {
-                    throw new ReviewError("conflict", `Saved to ${resolved.savedTo}, but ${moveFrom} changed. Both copies were kept.`);
-                }
-                await rename(tmp, source);
+                await lock(destinationLock, async () => {
+                    const { saved } = await writeDestination();
+                    await move.record(digest(after, saved));
+                    if (await readInstructionFile(source) !== before) {
+                        throw new ReviewError("conflict", `Saved to ${resolved.savedTo}, but ${moveFrom} changed. Both copies were kept.`);
+                    }
+                    await rename(tmp, source);
+                });
                 if (await readInstructionFile(source) !== after) throw new ReviewError("conflict", `Could not verify removal from ${moveFrom}.`);
             } finally {
                 await rm(tmp, { force: true });

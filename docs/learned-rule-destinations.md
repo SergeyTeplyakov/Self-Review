@@ -19,6 +19,8 @@ Without a matching mapping, Self-Review looks up from the reviewed file for the 
 
 To confirm or change that location, review the path prefix, instruction root, split setting and actual destination in the thread. Confirming remembers the mapping for later rules. A move verifies the new copy before removing the exact original bullet. Existing guidance is never offered for removal. If the original has been edited or is ambiguous, the move stops. A changed mapping, a stale destination preview or exceeding 100 mappings also blocks confirmation.
 
+If another saved guideline in the checkout uses the same bullet, you can confirm its location but cannot move it out of that file. If saving the mapping or review fails after the rule moves, retry the same mapping on the card. Self-Review checks both files against the recorded move before completing the metadata update without rewriting either file. If their contents no longer match, inspect the files before retrying.
+
 ## Split language-specific rules
 
 Each mapping has **Split language-specific rules into scoped files**, on by default:

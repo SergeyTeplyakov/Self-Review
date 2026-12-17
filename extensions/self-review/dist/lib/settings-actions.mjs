@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("ccb01720bd55c3b463f10f49b6e48efa112f03a3fa8758009a879f3b268e74ff");
+__selfReviewAssertBuild("aec65931d33110082eff77cf99ef5f21e3ca453066ffd2039854b02f6cab6174");
 import { isRecord, REVIEW_FOCUSES, SUGGESTED_REVIEWERS, TRIAGE_MODES } from "../web/contracts.mjs";
 export const agentReviewSettingsSchema = {
     type: "object",

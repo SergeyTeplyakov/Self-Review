@@ -441,6 +441,21 @@ function sameMapping(a: InstructionMapping | undefined, b: InstructionMapping | 
         && a?.splitLanguageSpecific === b?.splitLanguageSpecific;
 }
 
+async function hasSharedRule(store: Store, review: Review, lesson: Lesson, source: string): Promise<boolean> {
+    const shares = (other: Lesson) => other.lessonId !== lesson.lessonId && other.scope === "repo"
+        && other.status === "saved" && other.rule === lesson.rule && other.savedTo !== null
+        && pathKey(other.savedTo) === pathKey(source);
+    if (review.lessons.some(shares)) return true;
+    // The journal spans checkouts. Confirm matching entries against their current review.
+    const candidates = new Set((await store.readLessons()).filter(shares).map(item => item.reviewId));
+    candidates.delete(review.reviewId);
+    for (const id of candidates) {
+        const other = await store.readReview(id);
+        if (other && pathKey(other.repoRoot) === pathKey(review.repoRoot) && other.lessons.some(shares)) return true;
+    }
+    return false;
+}
+
 async function saveRule(
     store: Store,
     repoRoot: string,
@@ -465,7 +480,8 @@ async function saveRule(
             const result = await saveRepositoryRule(
                 repoRoot, mapping, reviewedPath, destination, lesson.rule, true,
                 (key, action) => store.lock(key, action),
-                expectedSavedTo, lesson.inferredMapping ? lesson.savedTo ?? undefined : undefined,
+                expectedSavedTo, lesson.inferredMapping && lesson.savedTo
+                    ? { from: lesson.savedTo, ...store.ruleMove(lesson) } : undefined,
             );
             lesson.status = "saved";
             lesson.savedTo = result.savedTo;
@@ -1368,6 +1384,10 @@ export class ReviewService extends EventEmitter {
             if (expectedSavedTo !== undefined && typeof expectedSavedTo !== "string") {
                 throw invalid("expectedSavedTo must be a string.");
             }
+            if (typeof moveFrom === "string" && expectedSavedTo && pathKey(moveFrom) !== pathKey(expectedSavedTo)
+                && await hasSharedRule(this.store, review, proposal, moveFrom)) {
+                throw new ReviewError("conflict", `Another saved guideline uses this rule in ${moveFrom}. Confirm its current location instead.`);
+            }
             if (expectedInstructionMappings !== undefined && mapping === undefined) {
                 throw invalid("expectedInstructionMappings requires mapping.");
             }
@@ -1406,6 +1426,11 @@ export class ReviewService extends EventEmitter {
             });
             return { review, value: { lesson: proposal, saved: didSave }, journalLessons: [proposal] };
         });
+        if (saved && moveFrom !== undefined) {
+            await this.store.ruleMove(lesson).clear().catch(error => {
+                this.log(`self-review: could not clear completed guideline move: ${errorMessage(error)}`, "warning");
+            });
+        }
         if (saved) this.changed(reviewId, "message");
         return lesson;
     }
