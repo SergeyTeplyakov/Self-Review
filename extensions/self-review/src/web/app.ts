@@ -29,7 +29,8 @@ type View =
 type Language = keyof typeof SOURCE_KEYWORDS | "css" | "xml" | "json" | "yaml" | "markdown";
 type LexicalState = {
     comment?: string | null;
-    stringDelimiter?: string;
+    rustCommentDepth?: number;
+    string?: { end: string; raw: boolean };
     shellParens?: ("substitution" | "group")[];
     tag?: boolean;
     fence?: { marker: string; language: Language | null; lexical: LexicalState } | null;
@@ -734,7 +735,22 @@ const SHELL_TOKENS = sourceTokens(/\\.|[#()]|\$'(?:\\.|[^'\\])*'|'[^']*'|"(?:\\.
 const GO_TOKENS = sourceTokens(/\/\*|\/\/|`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/);
 const PYTHON_TOKENS = sourceTokens(/#|"""|'''|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/);
 // Rust lifetime markers are not opening quotes. Only consume a complete character literal.
-const RUST_TOKENS = sourceTokens(/\/\*|\/\/|\b[bc]?r(?<rawHashes>#{0,255})"|"(?:\\.|[^"\\])*"|'(?:[^'\\\r\n\t]|\\(?:[nrt0'"\\]|x[\da-fA-F]{2}|u\{[\da-fA-F][\da-fA-F_]*\}))'/u);
+const RUST_TOKENS = sourceTokens(/\/\*|\/\/|\b[bc]?r(?<rawHashes>#{0,255})"|"|'(?:[^'\\\r\n\t]|\\(?:[nrt0'"\\]|x[\da-fA-F]{2}|u\{[\da-fA-F][\da-fA-F_]*\}))'/u);
+
+function rustCommentEnd(text: string, offset: number, lexical: LexicalState): number {
+    const markers = /\/\*|\*\//g;
+    markers.lastIndex = offset;
+    let depth = lexical.rustCommentDepth ?? 1;
+    for (let marker; (marker = markers.exec(text));) {
+        depth += marker[0] === "/*" ? 1 : -1;
+        if (depth === 0) {
+            lexical.rustCommentDepth = undefined;
+            return marker.index;
+        }
+    }
+    lexical.rustCommentDepth = depth;
+    return -1;
+}
 
 // Lexical highlighting only: escape every source fragment and preserve its exact text.
 function highlightLine(text: string, language: Language | null, lexical: LexicalState = {}): string {
@@ -761,17 +777,18 @@ function highlightLine(text: string, language: Language | null, lexical: Lexical
     let shellSubstitutionEnd = -1;
     let offset = 0;
     while (offset < text.length) {
-        const delimiter = lexical.stringDelimiter ?? lexical.comment;
+        const delimiter = lexical.string?.end ?? lexical.comment;
         if (delimiter) {
-            let end = text.indexOf(delimiter, offset);
-            while (language === "python" && end >= 0 && isEscaped(text, end, "\\")) {
+            let end = language === "rust" && lexical.comment
+                ? rustCommentEnd(text, offset, lexical) : text.indexOf(delimiter, offset);
+            while (lexical.string && !lexical.string.raw && end >= 0 && isEscaped(text, end, "\\")) {
                 end = text.indexOf(delimiter, end + 1);
             }
             const next = end < 0 ? text.length : end + delimiter.length;
-            emit(text.slice(offset, next), lexical.stringDelimiter ? "string" : "comment");
+            emit(text.slice(offset, next), lexical.string ? "string" : "comment");
             offset = next;
             if (end < 0) break;
-            lexical.stringDelimiter = undefined;
+            lexical.string = undefined;
             lexical.comment = null;
             continue;
         }
@@ -812,10 +829,11 @@ function highlightLine(text: string, language: Language | null, lexical: Lexical
             break;
         }
         if (match.groups?.rawHashes !== undefined) {
-            lexical.stringDelimiter = '"' + match.groups.rawHashes;
+            lexical.string = { end: '"' + match.groups.rawHashes, raw: true };
             emit(token, "string");
-        } else if ((language === "go" && token === "`") || (language === "python" && (token === '"""' || token === "'''"))) {
-            lexical.stringDelimiter = token;
+        } else if ((language === "go" && token === "`") || (language === "rust" && token === '"')
+            || (language === "python" && (token === '"""' || token === "'''"))) {
+            lexical.string = { end: token, raw: language === "go" };
             emit(token, "string");
         } else if (token === blockComment) {
             lexical.comment = token === "<!--" ? "-->" : token === "<#" ? "#>" : "*/";

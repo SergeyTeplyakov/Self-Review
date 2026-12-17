@@ -743,6 +743,19 @@ test("multiline strings keep comment markers literal across diff rows and Markdo
     assert.match(rust[3], /syn-string">\/\* still raw &quot;##<\/span>; .*syn-keyword">let.*syn-comment">\/\/ done/);
     const rawFence = render("README.md", ["```rust", 'let path = r"dir\\', '/*"; return;', "```"].map((s, i) => ({ n: i + 1, s })));
     assert.match(rawFence[2], /syn-string">\/\*&quot;<\/span>; .*syn-keyword">return/);
+    const quoted = render("sample.rs", [
+        { n: 1, s: 'let value = "first' },
+        { n: 2, s: 'not \\" closed /*' },
+        { n: 3, s: 'end"; return; // real' },
+        { n: 4, s: "fn next() {}" },
+    ]);
+    assert.match(quoted[1], /syn-string">not .*closed \/\*<\/span>$/);
+    assert.match(quoted[2], /syn-keyword">return.*syn-comment">\/\/ real/);
+    assert.match(quoted[3], /syn-keyword">fn/);
+    const nested = render("README.md", ["```rust", "/* outer /* inner", "*/ fn hidden() {}", "*/ fn visible() {}", "```"]
+        .map((s, i) => ({ n: i + 1, s })));
+    assert.match(nested[2], /syn-comment">\*\/ fn hidden/);
+    assert.match(nested[3], /syn-comment">\*\/<\/span> .*syn-keyword">fn/);
     const go = render("main.go", [
         { n: 1, s: "const patterns = `assets/*" },
         { o: 1, s: "func old() {}" },
