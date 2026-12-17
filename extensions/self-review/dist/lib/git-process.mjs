@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("3a46095e71d3a724d6873c564ffbe866c7261a93d7cd30b37640fd587d059986");
+__selfReviewAssertBuild("7f9e619e9c8ba1cfa4c02fa1c7d339c35c018c2664ca0283a8f1c0623cc05d2e");
 // Read-only Git process boundary shared by repository capture and settings identity.
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";

@@ -1,6 +1,6 @@
 export const REVIEW_COMMANDS = [
     { name: "explain", description: "Explain the selected review context without editing it." },
-    { name: "learn", description: "Turn settled feedback into a reusable guideline." },
+    { name: "learn", description: "Apply feedback across the current change, then remember the rule." },
 ] as const;
 
 export type ReviewCommand = typeof REVIEW_COMMANDS[number]["name"];
