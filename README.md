@@ -51,6 +51,8 @@ Select lines on either side of the diff to start a thread.
 
 The overview has the PR-style description the agent drafted, the overall discussion, and every thread with its delivery state. Revision snapshots still anchor threads and agent reviews but are not listed on the overview.
 
+When the diff is empty, **Previous overview** lets you expand a description from an earlier revision without presenting it as a current change. A description written for the empty revision appears as **Saved overview**. Discussions remain available. Filtering the file tree to zero matches does not change the Overview.
+
 A fixed-height footer shows when the review and Overview are loading or refreshing without moving the file tree, Overview, or controls. The last loaded review stays visible while updates arrive. Errors remain in the footer with **Retry**, without discarding your navigation or comment drafts. A missing description means no draft has been saved, not that generation is underway: ask Copilot in the Overview discussion to write one. Descriptions based on an earlier diff are explicitly labeled until the agent updates them.
 
 <picture>

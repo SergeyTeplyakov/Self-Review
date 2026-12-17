@@ -9,7 +9,7 @@ import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { Delivery, ReviewService, ReviewWatcher, SettingsService, Store, git as gitModule, runGit, startReviewServer, loadWebAssets } from "./modules.mjs";
+import { Delivery, ReviewService, ReviewWatcher, SettingsService, Store, git as gitModule, runGit, startReviewServer, loadWebAssets, rendererModuleExports } from "./modules.mjs";
 import type { FileContent, ReviewMessage, ReviewService as ReviewServiceType, ReviewThread } from "../src/lib/review-service.mjs";
 import type { SendOptions } from "../src/lib/delivery.mjs";
 import type { Store as StoreType } from "../src/lib/store.mjs";
@@ -517,9 +517,10 @@ test("HTTP server enforces token/host/origin and delivers posted comments", asyn
         assert.equal(page.status, 200);
         assert.match(page.text, /app\.js/);
         assert.equal((await request(port, { pathName: "/app.js" })).status, 200);
-        for (const asset of ["/contracts.mjs", "/settings-api.mjs", "/review-commands.mjs", "/agent-reviews-view.mjs", "/agent-run-models.mjs", "/markdown-inline.mjs", "/thread-view.mjs"]) {
-            const response = await request(port, { pathName: asset });
-            assert.equal(response.status, 200);
+        for (const specifier of Object.keys(rendererModuleExports)) {
+            const response = await request(port, { pathName: new URL(specifier, url).pathname });
+            assert.equal(response.status, 200, `Browser cannot load ${specifier}`);
+            assert.match(response.headers["content-type"] ?? "", /^text\/javascript\b/, specifier);
             assert.match(response.text, /export /);
         }
         assert.equal((await request(port, { pathName: "/../extension.mjs" })).status, 404);
