@@ -728,6 +728,8 @@ function sourceTokens(delimiters: RegExp): RegExp {
 
 const DEFAULT_TOKENS = sourceTokens(/\/\*|\/\/|#|--|@"(?:""|[^"])*"|\$?"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/);
 const POWERSHELL_TOKENS = sourceTokens(/`.|<#|#|"(?:`.|""|[^"`])*"|'(?:''|[^'])*'/);
+// Backslashes escape unquoted characters and ANSI-C quotes, but are literal inside ordinary single quotes.
+const SHELL_TOKENS = sourceTokens(/\\.|#|\$'(?:\\.|[^'\\])*'|'[^']*'|"(?:\\.|[^"\\])*"/);
 const GO_TOKENS = sourceTokens(/\/\*|\/\/|`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/);
 const PYTHON_TOKENS = sourceTokens(/#|"""|'''|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/);
 // Rust lifetime markers are not opening quotes. Only consume a complete character literal.
@@ -750,6 +752,7 @@ function highlightLine(text: string, language: Language | null, lexical: Lexical
         ? /<!--|<\/?[\w:.-]+|\/?>|[\w:.-]+(?=\s*=)|"(?:[^"]*)"|'(?:[^']*)'/g
         : language === "css" ? /\/\*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[{};]|[.#@]?[\w-]+/g
         : language === "powershell" ? POWERSHELL_TOKENS
+        : language === "shell" ? SHELL_TOKENS
         : language === "go" ? GO_TOKENS
         : language === "python" ? PYTHON_TOKENS
         : language === "rust" ? RUST_TOKENS : DEFAULT_TOKENS;

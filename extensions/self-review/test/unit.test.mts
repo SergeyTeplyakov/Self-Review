@@ -676,6 +676,10 @@ test("source files and Markdown fences use the same language-specific keywords a
         assert.match(highlight(`echo ok${separator}# if then`, "shell"), /syn-comment"># if then<\/span>$/);
     }
     assert.doesNotMatch(highlight("echo $# ${name#pattern} word#part ';#' a\\;#b", "shell"), /syn-comment/);
+    for (const args of [String.raw`\" "x # y"`, String.raw`\' 'x # y'`, String.raw`'path\'`, String.raw`$'it\'s # literal'`]) {
+        const html = highlight(`echo ${args}; if true; then echo 'ok'; fi # end`, "shell");
+        assert.match(html, /syn-keyword">if.*syn-keyword">fi.*syn-comment"># end<\/span>$/, args);
+    }
     assert.doesNotMatch(highlight("key: value;#part", "yaml"), /syn-comment/);
     const signature = "fn join<'a, 'b>(x: &'a str, y: &'b str) {}";
     assert.doesNotMatch(highlight(signature, "rust"), /syn-string/);
