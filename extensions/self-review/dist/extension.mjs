@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "./web/provider-build.mjs";
-__selfReviewAssertBuild("ec83bf0e3a496b79a5d74c7928208798e404c1644dc98d5e0bb8df2fd0980f27");
+__selfReviewAssertBuild("ccb01720bd55c3b463f10f49b6e48efa112f03a3fa8758009a879f3b268e74ff");
 // Extension: self-review
 // PR-style inline review of local git changes. Comments are delivered to the agent as
 // conversation messages; the agent answers in-thread with the `reply` action and, depending on the
@@ -285,7 +285,7 @@ const LINE_ESTIMATE_SCHEMA = { type: "object", properties: {
     }, required: ["ranges", "replacementLines"], additionalProperties: false };
 const lessonDestination = {
     type: "object",
-    description: "Suggested repository instruction destination; the reviewer confirms or edits it before saving.",
+    description: "Suggested repository instruction destination. Self-Review resolves the actual path and verifies saves.",
     properties: {
         kind: { type: "string", enum: ["general", "language"] },
         pathPrefix: { type: "string" },

@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("ec83bf0e3a496b79a5d74c7928208798e404c1644dc98d5e0bb8df2fd0980f27");
+__selfReviewAssertBuild("ccb01720bd55c3b463f10f49b6e48efa112f03a3fa8758009a879f3b268e74ff");
 // @ts-check
 // Per-repository user settings, kept in the extension's user-local data and never written into the repository.
 import path from "node:path";
@@ -16,6 +16,9 @@ function storedAutoSave(entry) {
     if (entry?.learning === "off" || entry?.learning === "suggest")
         return false;
     return undefined;
+}
+function autoSaveEnabled(entry) {
+    return storedAutoSave(entry) ?? (entry?.autoSaveLearnedRules === undefined && entry?.learning === undefined);
 }
 function storedInstructionMappings(entry) {
     const value = entry?.instructionMappings;
@@ -350,7 +353,7 @@ export class SettingsService {
         const instructionMappings = storedInstructionMappings(entry);
         return {
             repoName: identity.name,
-            autoSaveLearnedRules: autoSave ?? false,
+            autoSaveLearnedRules: settings !== null && autoSaveEnabled(entry),
             delivery: isDeliveryMode(entry?.delivery) ? entry.delivery : DEFAULT_DELIVERY,
             instructionMappings,
             ...(instructionMappings.length ? { pathCaseSensitive: pathCaseSensitive() } : {}),
@@ -407,5 +410,24 @@ export class SettingsService {
     }
     async withInstructionMappings(repoRoot, action) {
         return this.store.lock("settings", async () => action((await this.get(repoRoot)).instructionMappings));
+    }
+    async autoSaveRepositoryRule(repoRoot, action) {
+        const identity = await this.identity(repoRoot);
+        return this.store.updateSettings(async (settings) => {
+            const { key, existingKey } = await settingsKey(settings, identity, this.log);
+            const entry = { ...settings.repos[existingKey] };
+            if (!autoSaveEnabled(entry))
+                return false;
+            const offered = new Set(Array.isArray(entry.offeredInstructionPrefixes)
+                ? entry.offeredInstructionPrefixes.filter((p) => typeof p === "string") : []);
+            const count = offered.size;
+            const saved = await action(storedInstructionMappings(entry), offered);
+            if (saved && offered.size !== count) {
+                settings.repos[key] = { ...entry, name: identity.name, offeredInstructionPrefixes: [...offered], updatedAt: new Date().toISOString() };
+                if (existingKey !== key)
+                    delete settings.repos[existingKey];
+            }
+            return saved;
+        });
     }
 }

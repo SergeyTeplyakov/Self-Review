@@ -15,7 +15,7 @@ Use the reviewed location and existing instructions to infer the narrowest reusa
 
 ## Guardrails
 
-Read existing instructions before choosing a rule and destination. Refine equivalent guidance instead of duplicating it. If the intent or applicability is unclear, ask in-thread; do not invent a preference. Suggest a destination from the reviewed file and existing instruction files, then let the reviewer confirm or edit it in the proposal card. Do not implement the local code change or edit the review description as part of `/learn`.
+Read existing instructions before choosing a rule and destination. Refine equivalent guidance instead of duplicating it. If the intent or applicability is unclear, ask in-thread; do not invent a preference. Suggest the closest applicable instruction root, without asking for a mapping first. Do not implement the local code change or edit the review description as part of `/learn`.
 
 State the rule's applicability in the wording itself. Repository rules use the configured destination for the reviewed file; never assume a fixed repository instruction file or write directly to one. For each repository rule, include a destination suggestion in `lessons`: `pathPrefix` and `instructionRoot` inferred from the reviewed file and existing instructions, plus `kind: "general"` for repository-wide guidance or `kind: "language"`, `language`, and `applyTo` for language-specific guidance. Personal rules go to `{{personalFile}}`; choose personal scope only when the reviewer clearly intends it to apply across repositories.
 
@@ -25,7 +25,7 @@ Always post the reusable rule and its scope as a proposal. The reviewer can refi
 
 ## Auto-save on
 
-Always post the reusable rule and its scope. Self-Review saves only when a configured path mapping and a safe destination exist; otherwise it keeps the proposal and asks the reviewer to confirm a destination. Self-Review verifies every write; report the rule without claiming it was saved yourself.
+Always post the reusable rule and its scope. Self-Review saves immediately using the configured mapping or an inferred destination. State the generalization without claiming a save yourself. The card reports the verified path and offers a different mapping after the save, or explains why saving failed.
 
 ## Reporting
 

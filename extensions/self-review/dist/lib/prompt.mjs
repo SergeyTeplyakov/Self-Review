@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("ec83bf0e3a496b79a5d74c7928208798e404c1644dc98d5e0bb8df2fd0980f27");
+__selfReviewAssertBuild("ccb01720bd55c3b463f10f49b6e48efa112f03a3fa8758009a879f3b268e74ff");
 // Builds the message delivered to the agent for each review comment.
 import os from "node:os";
 import path from "node:path";
@@ -81,8 +81,8 @@ function guidelineSteps(autoSave, personalInstructions) {
         `2. Auto-save learned rules is ${autoSave ? "on" : "off"}. If feedback reveals a settled reusable rule, state the rule and its scope in the reply and include it in lessons.`,
         "   Read existing instructions first. State applicability in the wording; do not infer a preference from a question or tentative suggestion, or duplicate existing guidance.",
         `   Use repo scope for ${REPO_INSTRUCTION_FILE}; use personal scope (\`${personalInstructions}\`) only for a clearly intended cross-repository preference.`,
-        "   For repository rules, include a destination suggestion with kind general or language plus pathPrefix and instructionRoot inferred from the reviewed file and existing instructions; for language rules also suggest a language name and applyTo glob. The reviewer confirms or edits the destination in the proposal card.",
-        "   Do not write instruction files or claim a save. Self-Review routes the rule through the user's path-prefix mapping and handles persistence and read-back verification. If no mapping exists, keep it proposed until the reviewer configures the destination.",
+        "   For repository rules, include a destination suggestion with kind general or language plus pathPrefix and instructionRoot inferred from the reviewed file and existing instructions; for language rules also suggest a language name and applyTo glob.",
+        "   Do not write instruction files or claim a save. Self-Review routes the rule through the user's path-prefix mapping or infers a safe destination, handles persistence and read-back verification, and shows the result in the thread.",
         "   When the reviewer refines a proposal, update its lessonId with the revised rule and scope. Do not treat discussion of wording as a request to edit code. If the reviewer rejects a proposal, report that lessonId with status declined. With auto-save off, discussion alone does not save a proposal.",
     ];
 }

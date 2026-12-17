@@ -65,6 +65,7 @@ test("a busy canvas delivers a second independent reply while the first worker i
                     reply ? [[comment.messageId, reply]] : []);
             }
 
+            assert.equal((await invoke<{ autoSaveLearnedRules: boolean }>("get_review", {})).autoSaveLearnedRules, true);
             // Nothing saves a concurrency limit here: the provider's parallel default must admit both comments.
             await api("settings", { delivery: "immediate" });
             host.events.emit("assistant.turn_start");

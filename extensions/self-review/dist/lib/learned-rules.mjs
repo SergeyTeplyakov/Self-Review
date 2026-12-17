@@ -1,6 +1,7 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("ec83bf0e3a496b79a5d74c7928208798e404c1644dc98d5e0bb8df2fd0980f27");
-import { appendFile, lstat, mkdir, readFile, realpath, readdir } from "node:fs/promises";
+__selfReviewAssertBuild("ccb01720bd55c3b463f10f49b6e48efa112f03a3fa8758009a879f3b268e74ff");
+import { randomUUID } from "node:crypto";
+import { appendFile, lstat, mkdir, readFile, realpath, readdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { ReviewError } from "../web/contracts.mjs";
 import { pathKey } from "./settings.mjs";
@@ -254,6 +255,30 @@ async function readInstructionFile(file) {
         throw error;
     }
 }
+export async function inferInstructionMapping(repoRoot, reviewedPath, suggestion) {
+    validateDestination(suggestion, reviewedPath);
+    const parts = safeRelativePath(reviewedPath);
+    parts.pop();
+    const parent = parts.join("/");
+    let suggestedRoot;
+    for (;;) {
+        const root = parts.join("/");
+        const directory = await ensureSafeDirectory(repoRoot, root ? `${root}/.github` : ".github", false);
+        if (directory && await readInstructionFile(path.join(directory, "copilot-instructions.md")) !== null) {
+            return { pathPrefix: root || parent, instructionRoot: root, splitLanguageSpecific: false };
+        }
+        if (!root)
+            break;
+        // Agent hints can identify an existing scoped root, never authorize a new directory.
+        if (directory && pathKey(suggestion.instructionRoot ?? "") === pathKey(root)
+            && await ensureSafeDirectory(repoRoot, `${root}/.github/instructions`, false))
+            suggestedRoot = root;
+        parts.pop();
+    }
+    if (suggestedRoot)
+        return { pathPrefix: suggestedRoot, instructionRoot: suggestedRoot, splitLanguageSpecific: false };
+    return { pathPrefix: parent, instructionRoot: "", splitLanguageSpecific: false };
+}
 async function matchingScopedFile(directory, filePath, applyTo) {
     let entries;
     try {
@@ -273,7 +298,7 @@ async function matchingScopedFile(directory, filePath, applyTo) {
     }
     return null;
 }
-function validateDestination(destination) {
+function validateDestination(destination, reviewedPath) {
     if (destination.kind === "general")
         return destination;
     if (destination.kind !== "language" || !destination.language || !/^[a-z0-9][a-z0-9-]{0,39}$/i.test(destination.language)
@@ -281,13 +306,13 @@ function validateDestination(destination) {
         || /[\u0000-\u001f"\\]/.test(destination.applyTo) || destination.applyTo.startsWith("/")) {
         throw new ReviewError("invalid_input", "A language-specific guideline needs a language and a repository-relative applyTo pattern without quotes or backslashes.");
     }
+    if (reviewedPath && !appliesTo(destination.applyTo, reviewedPath)) {
+        throw new ReviewError("invalid_input", `The applyTo pattern does not cover ${reviewedPath}.`);
+    }
     return destination;
 }
 async function resolveRepositoryRuleDestination(repoRoot, mapping, reviewedPath, destinationInput, createDirectories) {
-    const destination = validateDestination(destinationInput);
-    if (destination.kind === "language" && reviewedPath && !appliesTo(destination.applyTo, reviewedPath)) {
-        throw new ReviewError("invalid_input", `The applyTo pattern does not cover ${reviewedPath}.`);
-    }
+    const destination = validateDestination(destinationInput, reviewedPath);
     const instructionRoot = safeRelativePath(mapping.instructionRoot).join("/");
     const rootLabel = instructionRoot ? `${instructionRoot}/` : "";
     const scopedDirectoryRelative = `${rootLabel}.github/instructions`;
@@ -339,7 +364,7 @@ export async function previewRepositoryRuleDestination(repoRoot, mapping, review
     const resolved = await resolveRepositoryRuleDestination(repoRoot, mapping, reviewedPath, destination, false);
     return { savedTo: resolved.savedTo, needsConfirmation: resolved.createScopedFile };
 }
-export async function saveRepositoryRule(repoRoot, mapping, reviewedPath, destination, rule, confirmedNewFile, lock, expectedSavedTo) {
+export async function saveRepositoryRule(repoRoot, mapping, reviewedPath, destination, rule, confirmedNewFile, lock, expectedSavedTo, moveFrom) {
     const root = path.join(await realpath(repoRoot), ...safeRelativePath(mapping.instructionRoot));
     return await lock(`guideline-root:${pathKey(root)}`, async () => {
         const resolved = await resolveRepositoryRuleDestination(repoRoot, mapping, reviewedPath, destination, false);
@@ -350,7 +375,7 @@ export async function saveRepositoryRule(repoRoot, mapping, reviewedPath, destin
         }
         const file = resolved.file;
         const lockFile = path.join(await realpath(repoRoot), ...safeRelativePath(resolved.savedTo));
-        await lock(`guideline-file:${pathKey(lockFile)}`, async () => {
+        const writeDestination = async () => {
             await ensureSafeDirectory(repoRoot, path.posix.dirname(resolved.savedTo));
             const current = await readInstructionFile(file);
             if (resolved.validateScopedFile) {
@@ -376,11 +401,47 @@ export async function saveRepositoryRule(repoRoot, mapping, reviewedPath, destin
                     await appendFile(file, `${text ? (text.endsWith("\n") ? newline : newline + newline) : ""}- ${rule}${newline}`, "utf8");
                 }
             }
-            const saved = await readFile(file, "utf8");
-            if (!saved.split(/\r?\n/).some((line) => line.trim().replace(/^(?:[-*+]|\d+\.)\s+/, "") === rule)) {
+            const saved = await readInstructionFile(file);
+            if (!saved?.split(/\r?\n/).some((line) => line.trim().replace(/^(?:[-*+]|\d+\.)\s+/, "") === rule)) {
                 throw new ReviewError("conflict", "Could not verify the saved guideline.");
             }
+            return !containsRule;
+        };
+        const save = () => lock(`guideline-file:${pathKey(lockFile)}`, writeDestination);
+        const source = moveFrom && path.join(await realpath(repoRoot), ...safeRelativePath(moveFrom));
+        if (!moveFrom || !source || pathKey(source) === pathKey(lockFile)) {
+            const inserted = await save();
+            return { savedTo: resolved.savedTo, needsConfirmation: false, ...(!inserted ? { alreadyPresent: true } : {}) };
+        }
+        // Settings serialize moves. Keep the source intact until the new copy is verified.
+        return lock(`guideline-file:${pathKey(source)}`, async () => {
+            await ensureSafeDirectory(repoRoot, path.posix.dirname(moveFrom), false);
+            const before = await readInstructionFile(source);
+            const lines = before?.split(/(?<=\n)/) ?? [];
+            const matches = lines.filter(line => line.replace(/\r?\n$/, "") === `- ${rule}`);
+            if (before === null || matches.length !== 1) {
+                throw new ReviewError("conflict", `The saved rule in ${moveFrom} changed or is ambiguous. Check it before moving.`);
+            }
+            const index = lines.indexOf(matches[0]);
+            lines.splice(index, 1);
+            if (index > 0 && /^\r?\n$/.test(lines[index - 1]))
+                lines.splice(index - 1, 1);
+            const after = lines.join("");
+            const tmp = `${source}.${randomUUID()}.tmp`;
+            try {
+                await writeFile(tmp, after, { flag: "wx", mode: (await lstat(source)).mode });
+                await save();
+                if (await readInstructionFile(source) !== before) {
+                    throw new ReviewError("conflict", `Saved to ${resolved.savedTo}, but ${moveFrom} changed. Both copies were kept.`);
+                }
+                await rename(tmp, source);
+                if (await readInstructionFile(source) !== after)
+                    throw new ReviewError("conflict", `Could not verify removal from ${moveFrom}.`);
+            }
+            finally {
+                await rm(tmp, { force: true });
+            }
+            return { savedTo: resolved.savedTo, needsConfirmation: false };
         });
-        return { savedTo: resolved.savedTo, needsConfirmation: false };
     });
 }

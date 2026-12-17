@@ -158,6 +158,7 @@ export interface Lesson {
     destination?: RuleDestination;
     status?: string;
     savedTo: string | null;
+    inferredMapping?: { pathPrefix: string; instructionRoot: string };
     createdAt: string;
     updatedAt?: string;
     saveError?: string;

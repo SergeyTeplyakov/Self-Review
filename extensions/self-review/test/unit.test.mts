@@ -212,7 +212,7 @@ test("command delivery separates explanations from edits and gives mode-specific
     const auto = buildPrompt({ ...fixture, message, autoSaveLearnedRules: true }).prompt;
     assert.match(off, /Always post the reusable rule and its scope as a proposal/);
     assert.match(off, /Save guideline/);
-    assert.match(auto, /Self-Review saves only when a configured path mapping and a safe destination exist/);
+    assert.match(auto, /Self-Review saves immediately using the configured mapping or an inferred destination/);
     for (const prompt of [off, auto]) {
         assert.match(prompt, /narrowest reusable scope/);
         assert.match(prompt, /ask in-thread; do not invent a preference/);

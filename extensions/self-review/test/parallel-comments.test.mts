@@ -447,7 +447,8 @@ test("default parallel /learn keeps the guideline but never queues or claims an 
         assert.doesNotMatch(reply.body, /I edited/);
         assert.ok(!reply.verification);
         const lesson = review.lessons.find(entry => entry.lessonId === reply.lessonIds?.[0]);
-        assert.deepEqual([lesson?.rule, lesson?.sourceMessageId, lesson?.status], [rule, comment.message.messageId, "proposed"]);
+        assert.deepEqual([lesson?.rule, lesson?.sourceMessageId, lesson?.status, lesson?.savedTo],
+            [rule, comment.message.messageId, "saved", ".github/copilot-instructions.md"]);
     }
 });
 

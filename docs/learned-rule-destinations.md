@@ -13,15 +13,17 @@ Mappings and their split setting are stored per user in Self-Review's existing s
 
 ## First use and saving
 
-When `/learn` or another repository-rule proposal has no applicable mapping, its proposal card stays unsaved and asks for a destination. The card starts with a suggestion based on the reviewed file and the agent's language, `applyTo`, and instruction-file analysis. Confirm or edit the path prefix, instruction root, rule kind, language, and glob; Self-Review resolves the actual destination through the provider and displays it before saving. A language rule's `applyTo` must cover the reviewed file before it can be saved. Self-Review remembers the confirmed mapping for that path prefix only together with a successful save, and refuses the save before writing the rule if the new mapping would exceed the limit of 100 mappings per repository. If another window changed the stored mapping for that prefix after the card was shown, the save is refused, nothing is written, and the card shows the current mapping so you can review it and save again. It never silently falls back to the repository-root instruction file.
+**Auto-save learned rules** is on by default. A previous opt-out stays in effect. With auto-save off, the thread shows a proposal. Confirm or edit the destination before saving. With auto-save on, `/learn` and other settled guidelines are saved immediately. Self-Review reads the rule back before reporting its location. If the write is unsafe or fails, the proposal shows the reason.
 
-With **Auto-save learned rules** on, a proposal is still held if no mapping applies. A language rule that would create a new scoped instruction file is also held for confirmation; Self-Review does not create that file automatically. Before writing, Self-Review verifies the provider-resolved destination still matches the one shown for confirmation. Once the mapped destination is configured and confirmed, Self-Review saves the rule and reads it back before marking it saved. Manual saves use the same routing and verification as auto-save. Existing rule deduplication and file locking continue to apply.
+Without a matching mapping, Self-Review looks up from the reviewed file for the nearest `.github/copilot-instructions.md`. If none exists, it accepts a suggested ancestor with an existing `.github/instructions` directory, otherwise it uses the repository root. It saves to the general file first, even for a language rule. The first new rule per inferred prefix offers a different mapping. A suggestion is not a binding mapping: a nested instruction file can still win on the next save.
+
+To confirm or change that location, review the path prefix, instruction root, split setting and actual destination in the thread. Confirming remembers the mapping for later rules. A move verifies the new copy before removing the exact original bullet. Existing guidance is never offered for removal. If the original has been edited or is ambiguous, the move stops. A changed mapping, a stale destination preview or exceeding 100 mappings also blocks confirmation.
 
 ## Split language-specific rules
 
 Each mapping has **Split language-specific rules into scoped files**, on by default:
 
-- **On:** For a language-specific rule, Self-Review uses only the exact `<language>.instructions.md` file under the mapped root's `.github/instructions`. If that file exists and its `applyTo` covers the reviewed file and every pattern in the rule's `applyTo`, Self-Review appends there. If it is missing, the proposal card asks you to confirm creating it with the suggested `applyTo`; topical files are not reused just because their `applyTo` matches. It does not write to ancestor or repository-root instruction files.
+- **On:** For a language-specific rule, Self-Review uses the exact `<language>.instructions.md` file under the mapped root's `.github/instructions`. If its `applyTo` covers the reviewed file and every pattern in the rule's `applyTo`, Self-Review appends there. If missing, it creates the file with the validated `applyTo`. Topical files are not reused just because their `applyTo` matches.
 - If the exact language file exists but its `applyTo` does not cover the reviewed file or the rule's full `applyTo` (for example, the file lists `**/*.ts` and the rule asks for `**/*.ts,**/*.tsx`), Self-Review proposes a separate extension-specific file (for example, `typescript-tsx.instructions.md`) rather than silently narrowing the rule or broadening the existing file's scope.
 - **Off:** Self-Review does not require the split. It appends to an existing instruction file under the mapped root whose `applyTo` covers the reviewed file and every pattern in the rule's `applyTo`, or uses that root's general instruction file when none does.
 - **Repository-wide rules:** These always go to the mapped root's general instruction file, regardless of the split setting.
@@ -32,7 +34,7 @@ An ancestor instruction file can inform the agent's suggestion and help avoid du
 
 ## Manage mappings
 
-Open **Settings → Manual review settings** in the canvas. The **Repository instruction destinations** list lets you view, edit, add, or remove mappings and change the split setting per entry. Use an empty path prefix to configure a root-default mapping. Removing a mapping does not delete any instruction files already written; future proposals for that path remain unsaved until another mapping is configured.
+Open **Settings → Manual review settings** in the canvas. The **Repository instruction destinations** list lets you view, edit, add, or remove mappings and change the split setting per entry. Use an empty path prefix to configure a root-default mapping. Removing a mapping leaves instruction files intact and restores automatic inference when no other mapping applies.
 
 ## Example: ErrorProne.NET
 
@@ -42,4 +44,4 @@ ErrorProne.NET has C# source under `src/ErrorProne.NET.CoreAnalyzers` and a trac
 | --- | --- | --- |
 | `src/ErrorProne.NET.CoreAnalyzers` | repository root (empty) | On |
 
-For a C# review comment under that project, Self-Review uses the longest matching prefix and proposes the exact `.github/instructions/csharp.instructions.md` destination. The existing `csharp-documentation.instructions.md` is not reused for unrelated C# guidance, even though its `applyTo` covers all C# files. If `csharp.instructions.md` is missing, Self-Review asks for confirmation before creating it with the suggested `applyTo`.
+With this mapping, Self-Review saves C# guidance to `.github/instructions/csharp.instructions.md`, creating it if needed. The existing `csharp-documentation.instructions.md` is not reused for unrelated C# guidance, even though its `applyTo` covers all C# files.

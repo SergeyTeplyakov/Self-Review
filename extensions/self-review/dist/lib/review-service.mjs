@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "../web/provider-build.mjs";
-__selfReviewAssertBuild("ec83bf0e3a496b79a5d74c7928208798e404c1644dc98d5e0bb8df2fd0980f27");
+__selfReviewAssertBuild("ccb01720bd55c3b463f10f49b6e48efa112f03a3fa8758009a879f3b268e74ff");
 // Review lifecycle: snapshots/revisions, threads, messages, delivery state, lessons.
 // Pure persistence + domain logic; agent delivery and HTTP live elsewhere.
 import { EventEmitter } from "node:events";
@@ -14,7 +14,7 @@ import { hunkExcerpt, selectedLines } from "./diff.mjs";
 import { ReviewError, FINDING_RECHECK_OUTCOMES, isAddressedOutcome, isFindingRecheckOutcome, isRecord, settingsPatch } from "../web/contracts.mjs";
 import { parseReviewCommand } from "../web/review-commands.mjs";
 import { checkBatchImageBudget, commentImageIds } from "./comment-images.mjs";
-import { inferRuleDestination, previewRepositoryRuleDestination, saveRepositoryRule } from "./learned-rules.mjs";
+import { inferInstructionMapping, inferRuleDestination, previewRepositoryRuleDestination, saveRepositoryRule } from "./learned-rules.mjs";
 import { pathKey, selectInstructionMapping, validateMappingPrefixes } from "./settings.mjs";
 import { readGitBlob, readGitBlobHashes } from "./git-process.mjs";
 import { DIFF_IMAGE_TYPES, diffImageType, MAX_IMAGE_BYTES } from "./image-format.mjs";
@@ -363,33 +363,43 @@ function sameMapping(a, b) {
     return a?.pathPrefix === b?.pathPrefix && a?.instructionRoot === b?.instructionRoot
         && a?.splitLanguageSpecific === b?.splitLanguageSpecific;
 }
-async function saveRule(store, repoRoot, lesson, settings, confirmedNewFile = false, expectedSavedTo, confirmedMapping) {
+async function saveRule(store, repoRoot, lesson, settings, manual = false, expectedSavedTo, confirmedMapping) {
     const personal = lesson.scope === "personal";
     if ((!personal && lesson.scope !== "repo") || !lesson.rule.trim() || RULE_CONTROL_CHARACTERS.test(lesson.rule)) {
         throw invalid("The guideline needs a valid scope and single-line rule.");
     }
     if (!personal) {
         const reviewedPath = lesson.reviewedPath;
-        const saveWithMapping = async (mapping) => {
+        const saveWithMapping = async (mapping, offered) => {
             if (reviewedPath === undefined || !mapping) {
                 lesson.saveError = "Choose an instruction destination before saving this repository guideline.";
                 return false;
             }
-            const destination = lesson.destination ?? inferRuleDestination(reviewedPath);
-            const result = await saveRepositoryRule(repoRoot, mapping, reviewedPath, destination, lesson.rule, confirmedNewFile, (key, action) => store.lock(key, action), expectedSavedTo);
-            if (result.needsConfirmation) {
-                lesson.saveError = `Confirm creating ${result.savedTo} before saving this guideline.`;
-                return false;
-            }
+            const destination = offered ? { kind: "general" } : lesson.destination ?? inferRuleDestination(reviewedPath);
+            const result = await saveRepositoryRule(repoRoot, mapping, reviewedPath, destination, lesson.rule, true, (key, action) => store.lock(key, action), expectedSavedTo, lesson.inferredMapping ? lesson.savedTo ?? undefined : undefined);
             lesson.status = "saved";
             lesson.savedTo = result.savedTo;
+            delete lesson.inferredMapping;
+            if (offered && !result.alreadyPresent && !offered.has(pathKey(mapping.pathPrefix))) {
+                const { pathPrefix, instructionRoot } = mapping;
+                lesson.inferredMapping = { pathPrefix, instructionRoot };
+                offered.add(pathKey(pathPrefix));
+            }
             lesson.updatedAt = nowIso();
             delete lesson.saveError;
             return true;
         };
         if (confirmedMapping || !settings || reviewedPath === undefined)
             return saveWithMapping(confirmedMapping);
-        return settings.withInstructionMappings(repoRoot, (mappings) => saveWithMapping(selectInstructionMapping(mappings, reviewedPath)));
+        if (manual)
+            return settings.withInstructionMappings(repoRoot, mappings => saveWithMapping(selectInstructionMapping(mappings, reviewedPath)));
+        return settings.autoSaveRepositoryRule(repoRoot, async (mappings, offered) => {
+            const selected = selectInstructionMapping(mappings, reviewedPath);
+            if (selected)
+                return saveWithMapping(selected);
+            const mapping = await inferInstructionMapping(repoRoot, reviewedPath, lesson.destination ?? inferRuleDestination(reviewedPath));
+            return saveWithMapping(mapping, offered);
+        });
     }
     const root = await realpath(os.homedir());
     const folder = path.join(root, ".copilot");
@@ -1278,6 +1288,10 @@ export class ReviewService extends EventEmitter {
                     }
                     catch (error) {
                         this.log(`self-review: could not read the auto-save setting; keeping guidelines proposed: ${errorMessage(error)}`, "warning");
+                        for (const lesson of touchedLessons.values()) {
+                            if (lesson.status === "proposed")
+                                lesson.saveError = `Could not read auto-save settings: ${errorMessage(error)}`;
+                        }
                     }
                 }
                 if (autoSave) {
@@ -1293,7 +1307,9 @@ export class ReviewService extends EventEmitter {
                         }
                         catch (error) {
                             this.log(`self-review: could not auto-save guideline: ${error instanceof Error ? error.message : String(error)}`, "warning");
-                            lesson.saveError = "Could not save guideline automatically. It is still a proposal.";
+                            lesson.saveError = lesson.savedTo
+                                ? `Saved, but could not record the mapping: ${errorMessage(error)}`
+                                : `Could not save guideline automatically: ${errorMessage(error)} It is still a proposal.`;
                         }
                     }
                 }
@@ -1304,7 +1320,7 @@ export class ReviewService extends EventEmitter {
         this.changed(reviewId, "message");
         return result;
     }
-    async saveLesson(reviewId, lessonId, { rule, scope, mapping, destination, expectedSavedTo, expectedInstructionMappings }) {
+    async saveLesson(reviewId, lessonId, { rule, scope, mapping, destination, expectedSavedTo, expectedInstructionMappings, moveFrom }) {
         if (typeof rule !== "string" || (scope !== "repo" && scope !== "personal"))
             throw invalid("Provide the displayed rule and scope.");
         const { lesson, saved } = await this.updateWithCheckout(reviewId, scope === "repo" ? "guidelines" : null, async (review, blocked) => {
@@ -1318,7 +1334,13 @@ export class ReviewService extends EventEmitter {
             if (proposal.rule !== rule || proposal.scope !== scope || (proposal.status !== "proposed" && proposal.status !== "saved")) {
                 throw new ReviewError("conflict", "This guideline changed. Review the current proposal before saving.");
             }
-            if (proposal.status === "saved") {
+            if (moveFrom !== undefined) {
+                if (scope !== "repo" || !proposal.inferredMapping || proposal.status !== "saved" || !proposal.savedTo
+                    || moveFrom !== proposal.savedTo || !mapping || !expectedSavedTo || !expectedInstructionMappings) {
+                    throw new ReviewError("conflict", "Review the current saved guideline and destination before moving it.");
+                }
+            }
+            else if (proposal.status === "saved") {
                 return { write: false, value: { lesson: proposal, saved: false }, journalLessons: [proposal] };
             }
             if (blocked)
@@ -1379,8 +1401,9 @@ export class ReviewService extends EventEmitter {
         const proposal = review.lessons.find((item) => item.lessonId === lessonId);
         if (!proposal)
             throw notFound(`Guideline ${lessonId} not found.`);
-        if (proposal.scope !== "repo" || (proposal.status ?? "saved") !== "proposed") {
-            throw invalid("Only proposed repository guidelines have a configurable destination.");
+        if (proposal.scope !== "repo"
+            || (proposal.status !== "proposed" && !(proposal.status === "saved" && proposal.inferredMapping))) {
+            throw invalid("Only proposed or newly inferred repository guidelines have a configurable destination.");
         }
         const reviewedPath = reviewedPathForLesson(review, proposal);
         if (reviewedPath === undefined)

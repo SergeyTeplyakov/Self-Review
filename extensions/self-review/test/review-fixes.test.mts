@@ -768,7 +768,7 @@ test("generic SSH home paths keep their user and never share auto-save settings 
     const { repo, store } = await fixture(t);
     let url = home;
     const settings = new SettingsService({ store, git: { runGit: async () => ({ ok: true, stdout: url, stderr: "" }) } });
-    await settings.update(repo, { autoSaveLearnedRules: true, delivery: "batch" });
+    await settings.update(repo, { autoSaveLearnedRules: false, delivery: "batch" });
     url = absolute;
-    assert.deepEqual([(await settings.get(repo)).autoSaveLearnedRules, (await settings.get(repo)).delivery], [false, "immediate"]);
+    assert.deepEqual([(await settings.get(repo)).autoSaveLearnedRules, (await settings.get(repo)).delivery], [true, "immediate"]);
 });

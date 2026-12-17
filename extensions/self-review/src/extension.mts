@@ -290,7 +290,7 @@ const LINE_ESTIMATE_SCHEMA: CanvasJsonSchema = { type: "object", properties: {
 }, required: ["ranges", "replacementLines"], additionalProperties: false };
 const lessonDestination: CanvasJsonSchema = {
     type: "object",
-    description: "Suggested repository instruction destination; the reviewer confirms or edits it before saving.",
+    description: "Suggested repository instruction destination. Self-Review resolves the actual path and verifies saves.",
     properties: {
         kind: { type: "string", enum: ["general", "language"] },
         pathPrefix: { type: "string" },
