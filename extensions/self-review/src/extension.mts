@@ -59,7 +59,7 @@ const log = (message: string, level: "info" | "warning" | "error" = "info"): voi
 const store = new Store();
 const settings = new SettingsService({ store, log });
 const autoSaveLearnedRules = async (repoRoot: string) => (await settings.get(repoRoot)).autoSaveLearnedRules;
-const service = new ReviewService({ store, settings, log, autoSaveLearnedRules });
+const service = new ReviewService({ store, settings, log, autoSaveLearnedRules: root => settings.autoSaveForWrite(root) });
 // instanceId -> { reviewId, server, ready }
 const instances = new Map<string, InstanceEntry>();
 const openReviewIds = (): Set<string> => new Set([...instances.values()].map((entry) => entry.reviewId));

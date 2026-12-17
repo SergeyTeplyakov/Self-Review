@@ -323,16 +323,24 @@ export class SettingsService {
         return this.read(await this.identity(repoRoot));
     }
 
+    async autoSaveForWrite(repoRoot: string): Promise<boolean> {
+        return (await this.read(await this.identity(repoRoot), "write")).autoSaveLearnedRules;
+    }
+
     private identity(repoRoot: string): Promise<RepoIdentity> {
         return resolveRepoIdentity(repoRoot, this.git, this.localIdentities);
     }
 
-    private async read(identity: RepoIdentity): Promise<RepoSettings> {
+    private async read(identity: RepoIdentity, purpose: "display" | "write" = "display"): Promise<RepoSettings> {
         let entry: StoredRepoSettings | null = null;
         let settings: SettingsDocument | null = null;
         try {
             settings = await this.store.readSettings();
         } catch (err) {
+            if (purpose === "write") {
+                if (err instanceof SyntaxError) throw new Error("settings.json contains invalid JSON.");
+                throw err;
+            }
             this.log(`settings unreadable: ${err instanceof Error ? err.message : String(err)}`);
         }
         if (settings) entry = settings.repos[(await settingsKey(settings, identity, this.log)).existingKey] ?? null;

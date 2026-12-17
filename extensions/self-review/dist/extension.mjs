@@ -1,5 +1,5 @@
 import { assertProviderBuild as __selfReviewAssertBuild } from "./web/provider-build.mjs";
-__selfReviewAssertBuild("aec65931d33110082eff77cf99ef5f21e3ca453066ffd2039854b02f6cab6174");
+__selfReviewAssertBuild("f12d269aa3d65838a09861f94039237c5fa184f2a488a12052b253f89deaca94");
 // Extension: self-review
 // PR-style inline review of local git changes. Comments are delivered to the agent as
 // conversation messages; the agent answers in-thread with the `reply` action and, depending on the
@@ -48,7 +48,7 @@ const log = (message, level = "info") => {
 const store = new Store();
 const settings = new SettingsService({ store, log });
 const autoSaveLearnedRules = async (repoRoot) => (await settings.get(repoRoot)).autoSaveLearnedRules;
-const service = new ReviewService({ store, settings, log, autoSaveLearnedRules });
+const service = new ReviewService({ store, settings, log, autoSaveLearnedRules: root => settings.autoSaveForWrite(root) });
 // instanceId -> { reviewId, server, ready }
 const instances = new Map();
 const openReviewIds = () => new Set([...instances.values()].map((entry) => entry.reviewId));

@@ -67,7 +67,7 @@ async function createFixture(t: TestContext, manual = false) {
     const settings = new SettingsService({ store });
     if (manual) await settings.update(repo, { autoSaveLearnedRules: false });
     const service = new ReviewService({
-        store, settings, autoSaveLearnedRules: async (repoRoot) => (await settings.get(repoRoot)).autoSaveLearnedRules,
+        store, settings, autoSaveLearnedRules: root => settings.autoSaveForWrite(root),
     });
     const reviewId = await service.ensureReview({ repoPath: repo, base: "main" });
     const delivery = new Delivery({ service, send: async () => "sm-1", reviewIds: () => [reviewId] });
@@ -117,6 +117,18 @@ async function createFixture(t: TestContext, manual = false) {
 
     return { repo, store, settings, service, reviewId, read, write, instructionFiles, lesson, propose, withApi };
 }
+
+test("an unreadable auto-save setting explains a proposal, an explicit opt-out does not", async t => {
+    const f = await createFixture(t, true);
+    const off = await f.lesson(await f.propose(SOURCES.script, "Keep types explicit."));
+    assert.equal(off.status, "proposed");
+    assert.equal(off.saveError, undefined);
+    await writeFile(f.store.settingsFile(), "{ not json");
+    const failed = await f.lesson(await f.propose(SOURCES.script, "Keep names short."));
+    assert.equal(failed.status, "proposed");
+    assert.match(required(failed.saveError), /could not read auto-save settings: .*invalid JSON/i);
+    assert.deepEqual(await f.instructionFiles(), [DOCUMENTATION]);
+});
 
 test("first /learn saves at the closest root, offers one move and remembers the confirmed mapping", async t => {
     const f = await createFixture(t);
